@@ -1323,9 +1323,7 @@ fn row_pass(
     let (cw, ch) = m.cell;
     let sel = marks.selection;
     // Memoized rows are flattened on their own, so each says again that it never animates:
-    // otherwise a glyph run that leaves a changed row fades out over its replacement. Its
-    // children are matched by position, so a run that takes another's place must not start
-    // from that one's colour.
+    // otherwise a glyph run that leaves a changed row fades out over its replacement.
     let mut row = el()
         .w_full()
         .h(ch)
@@ -1712,6 +1710,8 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook) -> El {
         return el()
             .w_full()
             .h_full()
+            .instant_changes()
+            .motion(STILL)
             .children(look.ime.map(|mode| ime_anchor(0., 0., mode)));
     };
     let visible = term.visible_rows(m.cell);
@@ -2916,10 +2916,8 @@ mod tests {
         }
     }
 
-    /// A program's side panel and a chat column share terminal rows. Scrolling the chat brings
-    /// its card into a row whose first background run was the panel's, so the positional
-    /// children of that row swap colours: none may paint the colour it held before, on the
-    /// frame the output lands or after, with or without Reduce Motion.
+    /// A chat card scrolls into a row that held only a side panel: no cell paints the colour its
+    /// position held before.
     #[test]
     fn scrolled_rows_never_paint_a_neighbours_colours() {
         use rex_rune::connection::{Connection, TerminalSender};

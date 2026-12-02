@@ -15,9 +15,13 @@ from expecting sibling Rune assets in Nix's flat vendor tree. `tooling` keeps `-
 both Linux and wasm. `x11` has been a feature of its own, on by default
 upstream, since `a3a375c8`; Rex names its features one by one, so without it
 there would be no X11 windows, X11 window menu or X11 drag-out. Since
-`4d7069f2` a Wayland window copies and pastes through its `wl_data_device`
-where the compositor has no data control (GNOME), so the clipboard no longer
-depends on `x11` there.
+`4d7069f2` a Wayland window can copy and paste through its `wl_data_device`
+where the compositor has no data control (GNOME). With `x11` on, as in Rex,
+that is the last resort (`LinuxBoard::open`): data control first, then the X11
+clipboard, then arboard. Through a reachable XWayland `DISPLAY` copy and paste
+still go over X11; the window's device takes over when `DISPLAY` is unset or,
+by reading the code (not run), set but unreachable, since both X11 clients
+connect when they open.
 
 To refresh the copy: replace `crates/rune` with upstream's at the new revision,
 expand `workspace = true` in its `Cargo.toml` from upstream's workspace table
@@ -80,7 +84,7 @@ follows whatever layout the desktop holds, so keep the bus out.
   No retries or changes to the Settings portal or notification workers. Files:
   `src/platform/preferences.rs` and its safety comments in `src/platform/text_scale.rs`
   and `src/platform/caret_blink.rs`.
-  Upstream's `leave_preferences_to_app()`, new at this revision, skips these reads
+  Upstream's `leave_preferences_to_app()` skips these reads
   altogether, but with them the desktop's appearance, contrast, text scale and
   blink rate that Rex follows, so Rex does not call it and the guard stays.
 - **Native titlebar interactions (partly upstream):** top-level mouse moves
