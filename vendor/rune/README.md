@@ -1,7 +1,7 @@
 # Vendored Rune
 
 `crates/rune` is [anomalyco/rune](https://github.com/anomalyco/rune) at
-`a3a375c81847042d1310409d5a563c3176d23728` (MIT, see `LICENSE`). Its `Cargo.toml`
+`4d7069f273a20e5e68065a5542f742a06577b30b` (MIT, see `LICENSE`). Its `Cargo.toml`
 expands inherited package fields and dependencies, pins internal dependencies
 to that revision, and drops the standalone crate's workspace lint reference.
 All other Rune crates and the nine upstream registry patches come from the
@@ -12,10 +12,12 @@ Rex Rune enables `accessibility`, `dbus`, `metal-backend`, `ogg-audio`, `svg`,
 The app supplies the OpenCode theme's fonts; this also keeps `rune-text`
 from expecting sibling Rune assets in Nix's flat vendor tree. `tooling` keeps `--snap`,
 `--script`, and `--tree` available in release builds. Hunspell is opt-in on
-both Linux and wasm at this revision. `x11` is new at this revision and on by
-default upstream; Rex names its features one by one, so without it there would
-be no X11 windows, X11 window menu or X11 drag-out, and the clipboard would
-need a compositor with data control.
+both Linux and wasm. `x11` has been a feature of its own, on by default
+upstream, since `a3a375c8`; Rex names its features one by one, so without it
+there would be no X11 windows, X11 window menu or X11 drag-out. Since
+`4d7069f2` a Wayland window copies and pastes through its `wl_data_device`
+where the compositor has no data control (GNOME), so the clipboard no longer
+depends on `x11` there.
 
 To refresh the copy: replace `crates/rune` with upstream's at the new revision,
 expand `workspace = true` in its `Cargo.toml` from upstream's workspace table
@@ -52,7 +54,10 @@ a Close-only layout, and passed without one.
   `SurfaceParams` in `src/window/surface/setup.rs` scope it: native windows set
   it in `src/window/host/create/{gpu,surface}.rs` and
   `src/window/host/gpu_loss.rs`, overlays clear it in `src/overlay/surface.rs`,
-  and `src/window/win32/handover{.rs,/thread.rs}` asks for it directly.
+  and `src/window/win32/handover{.rs,/thread.rs}` asks for it directly. In
+  `handover.rs` that is only the `surface_config_scoped` import, beside
+  upstream's `CpuLastFrame` and the two-argument `should_count_drift` from
+  `4d7069f2`; the call in `handover/thread.rs` passes `top_level = true`.
   `src/window/mod.rs` and `src/lib.rs` expose `PresentChoice` and
   `choose_present` for Rex's tests. `present_mode` and
   `present_mode_with`, and the `ALLOW_NO_VSYNC` constant they read (already
