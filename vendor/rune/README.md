@@ -17,11 +17,10 @@ upstream, since `a3a375c8`; Rex names its features one by one, so without it
 there would be no X11 windows, X11 window menu or X11 drag-out. Since
 `4d7069f2` a Wayland window can copy and paste through its `wl_data_device`
 where the compositor has no data control (GNOME). With `x11` on, as in Rex,
-that is the last resort (`LinuxBoard::open`): data control first, then the X11
-clipboard, then arboard. Through a reachable XWayland `DISPLAY` copy and paste
-still go over X11; the window's device takes over when `DISPLAY` is unset or,
-by reading the code (not run), set but unreachable, since both X11 clients
-connect when they open.
+Rune skips the window clipboard hold whenever `DISPLAY` is set without checking
+reachability (`window/host/stepping.rs`), so Rex can use the window clipboard
+on Wayland without data control when `DISPLAY` is unset; a stale `DISPLAY`
+skips that fallback.
 
 To refresh the copy: replace `crates/rune` with upstream's at the new revision,
 expand `workspace = true` in its `Cargo.toml` from upstream's workspace table
