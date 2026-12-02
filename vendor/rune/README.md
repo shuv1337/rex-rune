@@ -28,8 +28,10 @@ checkout with this `src/` copied over it: `cargo test -p rune --lib` filtered to
 `platform::preferences`, `caret_blink` and `text_scale`. Run them without the
 desktop's session bus (`env -u DBUS_SESSION_BUS_ADDRESS`): upstream's
 `the_desktops_layout_is_kept_and_a_new_one_is_reported` expects the default
-button layout. At this revision it failed with a session bus in reach, holding
-a Close-only layout, and passed without one.
+button layout. At `a3a375c8` it failed with a session bus in reach, holding
+a Close-only layout, and passed without one. At `4d7069f2` the 90 filtered
+tests passed without the bus, and that test passed with it too; the outcome
+follows whatever layout the desktop holds, so keep the bus out.
 
 ## Local patches
 
