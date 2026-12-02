@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- **Colours no longer bleed across a terminal row while a program scrolls (Refs #242):** Where two parts of a program's screen share terminal rows, such as OpenCode's side panel and its chat, fast scrolling could paint a row's new chat background in the side panel's colour on the frame the output arrived. With Reduce Motion that colour faded out over about 0.18 s, so the panel's header and progress bar smeared across the chat. Text also took at least 0.1 s to reach its new colour, and with Reduce Motion cells that appeared or left faded in and out. The terminal's spring for "never animates" was 1 ms long rather than Rune's `Spring::NONE`, the only spring Rune lands at once. Terminal colours, entrances and exits now land on the frame the output arrives, with or without Reduce Motion. The same goes for a program's own background behind the grid, the Settings terminal previews, and the chrome that was already meant to change at once: the focus outline, drag and drop cues, the find bar, sliding highlights' own entrance and exit, and UI zoom. A headless test reproduces the report's row before and after the scroll, with and without Reduce Motion, on the commit frame and the frame after. #242 stays open until it is confirmed on a release. Thanks to @adrienlemasle for the report and the recording.
+
 ### Changed
 
 - **Upgraded Rune to `4d7069f2`:** Pins Rune, `rune-kit`, `rune-theme-opencode` and the nine upstream registry patches to `4d7069f273a20e5e68065a5542f742a06577b30b`, 40 upstream commits on, and updates the Nix `rune-kit` hash. None of the five local patches is upstream yet, so all are kept: `Tx::system_dark`, the top-level `RUNE_PRESENT_MODE` override, the read-only `Runtime::ime_purpose`, the GSettings bus-loss guard (#79) and the 3 pt native titlebar drag threshold. The Windows hand-over part of the presentation override sits beside upstream's new `CpuLastFrame` unchanged. `x11` stays named among Rex's Rune features. No Rex code had to change for it.

@@ -233,11 +233,10 @@ pub const POP: Spring = Spring {
     duration: 0.32,
     bounce: 0.12,
 };
-/// For things that must not move (terminal content).
-pub const STILL: Spring = Spring {
-    duration: 0.001,
-    bounce: 0.,
-};
+/// For things that must not move (terminal content). Only `Spring::NONE` lands at once: any
+/// other spring, however short, paints the old colour on the frame a change commits, text
+/// eases over at least 0.1 s, and Reduce Motion turns colours and presence into a fade.
+pub const STILL: Spring = Spring::NONE;
 
 /// A sliding highlight's own entrance and exit: none, so one highlight shows even when its
 /// matched partner isn't mounted (Reduce Motion, a row scrolled in).
