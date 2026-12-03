@@ -397,8 +397,9 @@ jobs:
 
   # After the signed release is published, in the `cachix` environment and never beside the
   # `release` environment's signing keys. cachix-action only adds the substituter (skipPush,
-  # no daemon, no token), so master's store path substitutes in seconds when it is cached.
-  # One explicit step pushes ./result and moves the rolling release-<system> pin.
+  # no daemon, no token) with the Cachix CLI from flake.lock's nixpkgs, so master's store
+  # path substitutes in seconds when it is cached. One explicit step pushes ./result and
+  # moves the rolling release-<system> pin, unless a newer release is already latest.
   nix-cachix:
     name: Pin Nix release on Cachix (${{ matrix.system }})
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -429,12 +430,23 @@ jobs:
           github_access_token: ${{ github.token }}
           extra_nix_config: |
             sandbox = true
+      - name: Verify Nix sandbox is active
+        run: test "$(nix config show sandbox)" = "true"
+      - name: Build pinned Cachix CLI from flake.lock nixpkgs
+        id: cachix-cli
+        run: |
+          cachix_out="$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#cachix)"
+          cachix_bin="$cachix_out/bin/cachix"
+          test -x "$cachix_bin"
+          "$cachix_bin" --version
+          echo "bin=$cachix_bin" >> "$GITHUB_OUTPUT"
       - uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
         with:
           name: rex-rune
+          cachixBin: ${{ steps.cachix-cli.outputs.bin }}
           skipPush: true
           useDaemon: false
-      - name: Verify Nix sandbox is active
+      - name: Verify Nix sandbox is still active
         run: test "$(nix config show sandbox)" = "true"
       - name: Substitute or build packaged output
         run: nix build --print-build-logs .#packages.${{ matrix.system }}.rex-rune
@@ -447,10 +459,29 @@ jobs:
       - name: Push and pin release on Cachix
         env:
           CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          CACHIX_BIN: ${{ steps.cachix-cli.outputs.bin }}
           SYSTEM: ${{ matrix.system }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           test -n "$CACHIX_AUTH_TOKEN"
           out="$(readlink -f ./result)"
           nix path-info -Sh "$out"
-          cachix push rex-rune "$out"
-          cachix pin rex-rune "release-$SYSTEM" "$out" --keep-revisions 10
+          "$CACHIX_BIN" push rex-rune "$out"
+          # Pin revisions are kept in write order, so a rerun of an older tag must not move
+          # the rolling pin back.
+          latest_tag="$(gh api "repos/${GH_REPO}/releases/latest" --jq .tag_name)"
+          decision="$(python3 -c '
+          import re, sys
+          def parse(tag):
+              m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", tag)
+              if not m:
+                  sys.exit(f"not a vX.Y.Z tag: {tag!r}")
+              return tuple(map(int, m.groups()))
+          print("pin" if parse(sys.argv[1]) >= parse(sys.argv[2]) else "skip")
+          ' "$GITHUB_REF_NAME" "$latest_tag")"
+          if [ "$decision" = pin ]; then
+            "$CACHIX_BIN" pin rex-rune "release-$SYSTEM" "$out" --keep-revisions 10
+          else
+            echo "$GITHUB_REF_NAME is older than the latest release $latest_tag: pushed, release-$SYSTEM pin left unchanged."
+          fi

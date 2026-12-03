@@ -16,7 +16,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -109,6 +109,14 @@ jobs:
             sandbox = true
       - name: Verify Nix sandbox is active
         run: test "$(nix config show sandbox)" = "true"
+      # nix-cachix runs this Cachix CLI on master; resolving it here checks every flake.lock
+      # bump on both architectures before merge.
+      - name: Check pinned Cachix CLI from flake.lock nixpkgs
+        run: |
+          cachix_out="$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#cachix)"
+          cachix_bin="$cachix_out/bin/cachix"
+          test -x "$cachix_bin"
+          "$cachix_bin" --version
       - name: Build and check the package
         run: nix build --print-build-logs .#checks.${{ matrix.system }}.rex-rune
       - name: Check packaged binaries
@@ -118,9 +126,11 @@ jobs:
           test "$(./result/bin/rex-linux --version)" = "rex-linux $version"
           ./result/bin/rex-rune --help > /dev/null
 
-  # cachix-action only adds the substituter here (skipPush, no daemon, no token). The token
-  # reaches one explicit step that pushes ./result after its smoke check, so the Zig,
-  # Ghostty and vendored build-time derivations never fill the cache's 5 GB free tier.
+  # cachix-action only adds the substituter here (skipPush, no daemon, no token), using the
+  # Cachix CLI from flake.lock's nixpkgs instead of its mutable installer, since that binary
+  # later receives the token. The token reaches one explicit step that pushes ./result after
+  # its smoke check, so the only root pushed is the package's runtime closure and build-time
+  # inputs (Zig, Ghostty sources, vendored crates) stay out of the cache.
   nix-cachix:
     name: Nix + Cachix (${{ matrix.system }})
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
@@ -144,13 +154,24 @@ jobs:
           github_access_token: ${{ github.token }}
           extra_nix_config: |
             sandbox = true
+      - name: Verify Nix sandbox is active
+        run: test "$(nix config show sandbox)" = "true"
+      - name: Build pinned Cachix CLI from flake.lock nixpkgs
+        id: cachix-cli
+        run: |
+          cachix_out="$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#cachix)"
+          cachix_bin="$cachix_out/bin/cachix"
+          test -x "$cachix_bin"
+          "$cachix_bin" --version
+          echo "bin=$cachix_bin" >> "$GITHUB_OUTPUT"
       - uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
         with:
           name: rex-rune
+          cachixBin: ${{ steps.cachix-cli.outputs.bin }}
           skipPush: true
           useDaemon: false
-      # After cachix-action, so `cachix use` is shown not to have weakened the sandbox.
-      - name: Verify Nix sandbox is active
+      # Again after cachix-action, so `cachix use` is shown not to have weakened the sandbox.
+      - name: Verify Nix sandbox is still active
         run: test "$(nix config show sandbox)" = "true"
       - name: Build and check the package
         run: nix build --print-build-logs .#checks.${{ matrix.system }}.rex-rune
@@ -163,11 +184,12 @@ jobs:
       - name: Push packaged output to Cachix
         env:
           CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          CACHIX_BIN: ${{ steps.cachix-cli.outputs.bin }}
         run: |
           test -n "$CACHIX_AUTH_TOKEN"
           out="$(readlink -f ./result)"
           nix path-info -Sh "$out"
-          cachix push rex-rune "$out"
+          "$CACHIX_BIN" push rex-rune "$out"
 
   macos:
     name: macOS

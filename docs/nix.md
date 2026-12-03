@@ -23,13 +23,7 @@ The package's check phase runs rustfmt, Clippy with warnings denied, the Rust un
 
 Prebuilt packages are in the public `rex-rune` Cachix cache. Using it is an explicit opt-in: `flake.nix` intentionally has no `nixConfig`, so Nix never asks to trust a substituter on your behalf, and without the cache everything builds from source.
 
-With the `cachix` CLI:
-
-```sh
-cachix use rex-rune
-```
-
-Declaratively, in a NixOS or Home Manager configuration:
+On an ordinary multi-user install the Nix daemon decides which caches to trust, so configure the cache at the system level. On NixOS, in `configuration.nix`:
 
 ```nix
 nix.settings = {
@@ -38,16 +32,22 @@ nix.settings = {
 };
 ```
 
-Or in `nix.conf` (system-wide, or as a trusted user):
+On other Linux distributions, in `/etc/nix/nix.conf`, then restart the Nix daemon:
 
 ```text
 extra-substituters = https://rex-rune.cachix.org
 extra-trusted-public-keys = rex-rune.cachix.org-1:a4YAUumUdnqntmKL5x1x7tg5v6JQ7Th2S8oBIZlO71E=
 ```
 
+Home Manager's `nix.settings` writes a per-user `nix.conf` (and needs `nix.package` set), and a multi-user daemon ignores `extra-substituters` there unless the system already trusts the cache, so use the system-level configuration above instead.
+
+`cachix use rex-rune` writes the same settings. On multi-user Nix it needs root (`sudo cachix use rex-rune`) or an existing trusted user. Do not add ordinary users to `trusted-users` just to enable this cache: a trusted user can make the daemon trust any substituter.
+
 Cache hits need the flake's own `nixpkgs` pin. Overriding `nixpkgs` (for example with `inputs.rex-rune.inputs.nixpkgs.follows`) changes the derivation hashes, and Nix builds from source instead.
 
-Only the final `rex-rune` package outputs for `x86_64-linux` and `aarch64-linux` are cached. CI pushes them on every push to `master`, and the release workflow pins each published `v*` release per architecture (`release-x86_64-linux`, `release-aarch64-linux`), keeping the last 10 against garbage collection. The development shells and build-time intermediates (the Zig toolchain, Ghostty sources, vendored crates) are not cached. The public key is also recorded in [`packaging/keys/README.md`](../packaging/keys/README.md).
+The only root CI pushes is `./result`, the `packages.<system>.rex-rune` output for `x86_64-linux` and `aarch64-linux`. Cachix uploads the paths in its runtime closure that `cache.nixos.org` does not already serve, so build-time dependencies (the Zig toolchain, Ghostty sources, Cargo vendor trees) and the development shells are not pushed. CI pushes on every push to `master`. Each published `v*` release updates a rolling pin per architecture (`release-x86_64-linux`, `release-aarch64-linux`) that keeps its last 10 revisions.
+
+Publishing from `master` is best effort: when pushes land back to back, GitHub Actions concurrency lets a newer queued run replace an older one that has not started, so that older commit may never be cached. A `v*` tag whose commit was not cached is built from source by the release workflow and then pushed. The public key is also recorded in [`packaging/keys/README.md`](../packaging/keys/README.md).
 
 ## Staying current
 
