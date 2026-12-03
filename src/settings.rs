@@ -287,8 +287,12 @@ pub struct Settings {
     /// What this process last read or wrote, serialized. Another window may share the file,
     /// so [`Self::save_merged`] writes only the fields that changed here since then.
     #[serde(skip)]
-    pub saved_base: Option<Map<String, Value>>,
+    pub saved_base: SettingsBaseline,
 }
+
+/// What a [`Settings`] last read or wrote, opaque outside this module.
+#[derive(Clone, Debug, Default)]
+pub struct SettingsBaseline(Option<Map<String, Value>>);
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -338,7 +342,7 @@ impl Default for Settings {
             recent_paths: HashMap::new(),
             recorded_shortcuts: recorded::Recorded::default(),
             shortcut_file: shortcuts::Shortcuts::default(),
-            saved_base: None,
+            saved_base: SettingsBaseline::default(),
         }
     }
 }
@@ -362,7 +366,7 @@ impl Settings {
     }
     pub fn load(path: &Path) -> Result<Self> {
         let mut settings = Self::load_unbased(path)?;
-        settings.saved_base = Some(settings.to_object()?);
+        settings.saved_base = SettingsBaseline(Some(settings.to_object()?));
         Ok(settings)
     }
     fn load_unbased(path: &Path) -> Result<Self> {
@@ -411,7 +415,9 @@ impl Settings {
         }
         Ok(settings)
     }
-    /// Writes every field, replacing whatever the file holds.
+    /// A full, untracked write of every field, replacing whatever the file holds, for
+    /// fixtures and standalone files. It does not advance the baseline [`Self::save_merged`]
+    /// diffs against.
     pub fn save(&self, path: &Path) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(self)?;
         write_locked(path, || Ok(bytes))
@@ -419,23 +425,22 @@ impl Settings {
 
     /// Writes what changed in this process since it loaded or last saved, over what the file
     /// holds now, so another window's changes to other fields (or keys this version doesn't
-    /// know) survive. With no baseline, or a file that is missing or not a JSON object, it
-    /// writes every field.
+    /// know) survive, then advances the baseline. With no baseline, or a file that is missing
+    /// or not a JSON object, it writes every field; a file that can't be read is an error.
     pub fn save_merged(&mut self, path: &Path) -> Result<()> {
         let next = self.to_object()?;
         write_locked(path, || {
-            if let Some(base) = &self.saved_base
-                && let Ok(bytes) = std::fs::read(path)
-                && let Ok(Value::Object(mut disk)) = serde_json::from_slice(&bytes)
+            if let Some(base) = &self.saved_base.0
+                && let Some(mut disk) = read_object(path)?
             {
-                merge_object(&mut disk, base, &next);
+                merge_settings(&mut disk, base, &next);
                 return Ok(serde_json::to_vec_pretty(&disk)?);
             }
             Ok(serde_json::to_vec_pretty(self)?)
         })?;
         // The baseline is what this process wanted, not the merge: a later save would
         // otherwise see another window's change as one to undo.
-        self.saved_base = Some(next);
+        self.saved_base = SettingsBaseline(Some(next));
         Ok(())
     }
 
@@ -443,7 +448,7 @@ impl Settings {
     /// startup rather than chosen, so the next [`Self::save_merged`] leaves them alone.
     pub fn rebase(&mut self, keys: &[&str]) -> Result<()> {
         let now = self.to_object()?;
-        if let Some(base) = &mut self.saved_base {
+        if let Some(base) = &mut self.saved_base.0 {
             for key in keys {
                 match now.get(*key) {
                     Some(value) => base.insert((*key).to_owned(), value.clone()),
@@ -463,9 +468,156 @@ impl Settings {
     }
 }
 
+/// The file's current object; none when it is missing, not JSON or not an object, which a
+/// full write replaces. Any other read failure is an error, never a reason to overwrite.
+fn read_object(path: &Path) -> Result<Option<Map<String, Value>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(match serde_json::from_slice(&bytes) {
+            Ok(Value::Object(map)) => Some(map),
+            _ => None,
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("Unable to read {}", path.display())),
+    }
+}
+
+/// Lists merged item by item: `hosts` by endpoint, so a host's own fields merge and another
+/// window's consent changes stay; `muted_tabs` as a set.
+/// What makes a list item the same one across windows; none for an item it can't key.
+type Identity = fn(&Value) -> Option<Value>;
+
+const KEYED_LISTS: [(&str, Identity); 2] = [
+    ("hosts", |host| {
+        host.get("endpoint").filter(|e| e.is_string()).cloned()
+    }),
+    ("muted_tabs", |tab| Some(tab.clone())),
+];
+
+fn merge_settings(
+    disk: &mut Map<String, Value>,
+    base: &Map<String, Value>,
+    next: &Map<String, Value>,
+) {
+    let (mut base, mut next) = (base.clone(), next.clone());
+    for (key, identity) in KEYED_LISTS {
+        let (old, new) = (base.remove(key), next.remove(key));
+        if old != new && !merge_list(disk, key, old.as_ref(), new.as_ref(), identity) {
+            match new {
+                Some(value) => disk.insert(key.to_owned(), value),
+                None => disk.remove(key),
+            };
+        }
+    }
+    merge_object(disk, &base, &next);
+    // History off anywhere means none on disk, whoever turned it off and whatever a stale
+    // window still holds.
+    if disk
+        .get("terminal")
+        .and_then(|terminal| terminal.get("show_recent_paths"))
+        == Some(&Value::Bool(false))
+    {
+        disk.remove("recent_paths");
+    }
+}
+
+/// Merges one list by item identity: drops what this window removed, merges what it changed
+/// into the file's copy, adds what it added after its predecessor, and keeps the rest of the
+/// file's items in their order. False, for the caller to write this window's list, when an
+/// item has no identity or a repeated one, the file's value is not a list, or no host is left.
+fn merge_list(
+    disk: &mut Map<String, Value>,
+    key: &str,
+    base: Option<&Value>,
+    next: Option<&Value>,
+    identity: Identity,
+) -> bool {
+    fn keyed(list: Option<&Value>, identity: Identity) -> Option<Vec<(Value, &Value)>> {
+        let items = match list {
+            None => return Some(Vec::new()),
+            Some(Value::Array(items)) => items,
+            Some(_) => return None,
+        };
+        let mut keyed: Vec<(Value, &Value)> = Vec::new();
+        for item in items {
+            let id = identity(item)?;
+            if keyed.iter().any(|(seen, _)| *seen == id) {
+                return None;
+            }
+            keyed.push((id, item));
+        }
+        Some(keyed)
+    }
+    fn find<'a>(list: &[(Value, &'a Value)], id: &Value) -> Option<&'a Value> {
+        list.iter()
+            .find(|(seen, _)| seen == id)
+            .map(|(_, item)| *item)
+    }
+    let (Some(base), Some(next)) = (keyed(base, identity), keyed(next, identity)) else {
+        return false;
+    };
+    let on_disk = match disk.remove(key) {
+        None => Vec::new(),
+        Some(Value::Array(items)) => items,
+        Some(other) => {
+            disk.insert(key.to_owned(), other);
+            return false;
+        }
+    };
+    let mut merged: Vec<(Option<Value>, Value)> = Vec::new();
+    for mut item in on_disk {
+        let Some(id) = identity(&item) else {
+            merged.push((None, item));
+            continue;
+        };
+        if merged.iter().any(|(seen, _)| seen.as_ref() == Some(&id)) {
+            continue;
+        }
+        match (find(&base, &id), find(&next, &id)) {
+            (Some(_), None) => continue,
+            (old, Some(new)) if old != Some(new) => match (old, new, &mut item) {
+                (Some(Value::Object(old)), Value::Object(new), Value::Object(item)) => {
+                    merge_object(item, old, new)
+                }
+                (None, Value::Object(new), Value::Object(item)) => {
+                    merge_object(item, &Map::new(), new)
+                }
+                _ => item = new.clone(),
+            },
+            _ => {}
+        }
+        merged.push((Some(id), item));
+    }
+    for (index, (id, item)) in next.iter().enumerate() {
+        if find(&base, id).is_some() || merged.iter().any(|(seen, _)| seen.as_ref() == Some(id)) {
+            continue;
+        }
+        let at = next[..index]
+            .iter()
+            .rev()
+            .find_map(|(before, _)| {
+                merged
+                    .iter()
+                    .position(|(seen, _)| seen.as_ref() == Some(before))
+            })
+            .map_or(0, |position| position + 1);
+        merged.insert(at, (Some(id.clone()), (*item).clone()));
+    }
+    if merged.is_empty() {
+        // A file needs a host: two windows removing different ones keep this window's list.
+        // `muted_tabs` is omitted when empty.
+        return key != "hosts";
+    }
+    disk.insert(
+        key.to_owned(),
+        Value::Array(merged.into_iter().map(|(_, item)| item).collect()),
+    );
+    true
+}
+
 /// Applies this process's changes from `base` to `next` onto `disk`. A key whose value is the
 /// same in both is someone else's to change; one gone from `next` was reset to an omitted
-/// default and leaves `disk`; objects merge key by key.
+/// default and leaves `disk`; objects merge key by key, so an object this window empties or
+/// changes keeps the keys another window added and doesn't bring back ones it removed.
 fn merge_object(
     disk: &mut Map<String, Value>,
     base: &Map<String, Value>,
@@ -483,18 +635,33 @@ fn merge_object(
             (Some(Value::Object(base)), Value::Object(next), Some(Value::Object(disk))) => {
                 merge_object(disk, base, next)
             }
+            (Some(Value::Object(base)), Value::Object(next), None) => {
+                let mut delta = Map::new();
+                merge_object(&mut delta, base, next);
+                if !delta.is_empty() {
+                    disk.insert(key.clone(), Value::Object(delta));
+                }
+            }
             _ => {
                 disk.insert(key.clone(), value.clone());
             }
         }
     }
-    for key in base.keys().filter(|key| !next.contains_key(*key)) {
+    for (key, old) in base.iter().filter(|(key, _)| !next.contains_key(*key)) {
+        if let (Value::Object(old), Some(Value::Object(current))) = (old, disk.get_mut(key)) {
+            merge_object(current, old, &Map::new());
+            if !current.is_empty() {
+                continue;
+            }
+        }
         disk.remove(key);
     }
 }
 
-/// Writes `path` atomically while holding an exclusive lock on a sibling `.lock` file, so
-/// two processes never interleave a read-merge-write or share a temporary file.
+/// Writes `path` atomically while holding an exclusive lock on a sibling `.lock` file, so two
+/// processes never interleave a read-merge-write or share a temporary file. Where the
+/// filesystem has no locks it writes unlocked: the rename still never leaves a torn file, but
+/// two windows' merges can then race.
 fn write_locked(path: &Path, contents: impl FnOnce() -> Result<Vec<u8>>) -> Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -519,20 +686,29 @@ fn write_locked(path: &Path, contents: impl FnOnce() -> Result<Vec<u8>>) -> Resu
         return Err(error).context("Unable to lock preferences");
     }
     let bytes = contents()?;
-    let temporary = path.with_file_name(format!(
-        "{name}.{}.{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let written = (|| {
-        let mut file = OpenOptions::new()
+    let mut attempts = 0;
+    let (temporary, mut file) = loop {
+        let temporary = path.with_file_name(format!(
+            "{name}.{}.{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&temporary)?;
-        file.write_all(&bytes)?;
-        drop(file);
-        std::fs::rename(&temporary, path)
-    })();
+            .open(&temporary)
+        {
+            Ok(file) => break (temporary, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && attempts < 64 => {
+                attempts += 1;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
+    // Only a file this call created is ever removed.
+    let written = file.write_all(&bytes);
+    drop(file);
+    let written = written.and_then(|()| std::fs::rename(&temporary, path));
     if written.is_err() {
         let _ = std::fs::remove_file(&temporary);
     }
@@ -1213,6 +1389,236 @@ mod tests {
         assert_eq!(on_disk(&path), Value::Object(a.to_object().unwrap()));
         assert_eq!(on_disk(&path)["ui_scale"], 1.2);
         assert_eq!(Settings::load(&path).unwrap().ui_scale, 1.2);
+    }
+
+    fn host(endpoint: &str, remote_control: bool) -> Host {
+        Host {
+            label: "host".into(),
+            endpoint: endpoint.into(),
+            remote_control,
+            prompts: true,
+            collapsed: false,
+            shell: None,
+            shared: None,
+        }
+    }
+
+    const E1: &str = "unix:///run/rex-one.sock";
+    const E2: &str = "unix:///run/rex-two.sock";
+
+    fn two_hosts() -> Settings {
+        Settings {
+            hosts: vec![host(E1, false), host(E2, false)],
+            ..Settings::default()
+        }
+    }
+
+    fn recent(paths: &[&str]) -> Vec<recent_paths::RecentPath> {
+        paths
+            .iter()
+            .map(|path| recent_paths::RecentPath {
+                path: (*path).into(),
+                directory: true,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_stale_window_never_brings_back_revoked_consent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        Settings {
+            hosts: vec![host(E1, true), host(E2, false)],
+            ..Settings::default()
+        }
+        .save(&path)
+        .unwrap();
+        let mut a = Settings::load(&path).unwrap();
+        let mut b = Settings::load(&path).unwrap();
+
+        a.hosts[0].remote_control = false;
+        a.save_merged(&path).unwrap();
+        b.hosts[0].collapsed = true;
+        b.hosts[1].label = "renamed".into();
+        b.save_merged(&path).unwrap();
+        let saved = Settings::load(&path).unwrap();
+        assert!(!saved.hosts[0].remote_control);
+        assert!(saved.hosts[0].collapsed);
+        assert_eq!(saved.hosts[1].label, "renamed");
+
+        a.hosts.push(host("unix:///run/rex-three.sock", false));
+        a.save_merged(&path).unwrap();
+        b.hosts.remove(1);
+        b.save_merged(&path).unwrap();
+        let saved = Settings::load(&path).unwrap();
+        let endpoints: Vec<_> = saved.hosts.iter().map(|h| h.endpoint.as_str()).collect();
+        assert_eq!(endpoints, [E1, "unix:///run/rex-three.sock"]);
+        assert!(!saved.hosts[0].remote_control);
+
+        b.hosts.clear();
+        b.hosts.push(host(E2, false));
+        a.hosts.retain(|h| h.endpoint == E1);
+        a.save_merged(&path).unwrap();
+        b.save_merged(&path).unwrap();
+        assert_eq!(
+            Settings::load(&path).unwrap().hosts[0].endpoint,
+            E2,
+            "two windows removing different hosts never leave the file without one"
+        );
+    }
+
+    #[test]
+    fn muted_tabs_merge_as_a_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let tab = |window: &str| MutedTab {
+            endpoint: E1.into(),
+            session: "work".into(),
+            window: window.into(),
+        };
+        Settings {
+            muted_tabs: vec![tab("y")],
+            ..two_hosts()
+        }
+        .save(&path)
+        .unwrap();
+        let mut a = Settings::load(&path).unwrap();
+        let mut b = Settings::load(&path).unwrap();
+        a.muted_tabs.push(tab("x"));
+        a.save_merged(&path).unwrap();
+        b.muted_tabs.retain(|t| t.window != "y");
+        b.save_merged(&path).unwrap();
+        assert_eq!(Settings::load(&path).unwrap().muted_tabs, [tab("x")]);
+
+        a.muted_tabs.clear();
+        a.save_merged(&path).unwrap();
+        assert!(on_disk(&path).get("muted_tabs").is_none());
+    }
+
+    #[test]
+    fn emptied_and_missing_objects_keep_other_windows_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        Settings {
+            recent_paths: HashMap::from([(E1.into(), recent(&["/one"]))]),
+            ..two_hosts()
+        }
+        .save(&path)
+        .unwrap();
+        let mut a = Settings::load(&path).unwrap();
+        let mut b = Settings::load(&path).unwrap();
+        b.remember_path(E2, "/two".into(), true);
+        b.save_merged(&path).unwrap();
+        a.recent_paths.clear();
+        a.save_merged(&path).unwrap();
+        let saved = Settings::load(&path).unwrap();
+        assert_eq!(
+            saved.recent_paths,
+            HashMap::from([(E2.into(), recent(&["/two"]))])
+        );
+
+        let mut raw = on_disk(&path);
+        raw["ssh"] = json!({"agent": "/run/agent.sock", "from_the_future": 1});
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let mut a = Settings::load(&path).unwrap();
+        assert_eq!(a.ssh.agent.socket(), Some("/run/agent.sock"));
+        a.ssh.agent = ssh::SshAgent::System;
+        a.save_merged(&path).unwrap();
+        assert_eq!(on_disk(&path)["ssh"], json!({"from_the_future": 1}));
+
+        let mut raw = on_disk(&path);
+        raw["recent_paths"] = json!({E1: [{"path": "/one", "directory": true}], E2: [{"path": "/two", "directory": true}]});
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let mut a = Settings::load(&path).unwrap();
+        let mut b = Settings::load(&path).unwrap();
+        b.recent_paths.clear();
+        b.save_merged(&path).unwrap();
+        assert!(on_disk(&path).get("recent_paths").is_none());
+        a.remember_path(E1, "/three".into(), true);
+        a.save_merged(&path).unwrap();
+        assert_eq!(
+            Settings::load(&path).unwrap().recent_paths,
+            HashMap::from([(E1.into(), recent(&["/three", "/one"]))]),
+            "another window's cleared paths stay cleared"
+        );
+    }
+
+    #[test]
+    fn turning_history_off_clears_it_on_disk_for_every_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        two_hosts().save(&path).unwrap();
+        let mut disabler = Settings::load(&path).unwrap();
+        let mut a = Settings::load(&path).unwrap();
+        a.remember_path(E1, "/one".into(), true);
+        a.save_merged(&path).unwrap();
+        let mut stale = Settings::load(&path).unwrap();
+        assert_eq!(stale.recent_paths.len(), 1);
+
+        disabler.terminal.show_recent_paths = false;
+        disabler.recent_paths.clear();
+        disabler.save_merged(&path).unwrap();
+        let saved = on_disk(&path);
+        assert_eq!(saved["terminal"]["show_recent_paths"], false);
+        assert!(
+            saved.get("recent_paths").is_none(),
+            "history the disabling window never saw is gone"
+        );
+
+        stale.remember_path(E1, "/two".into(), true);
+        stale.save_merged(&path).unwrap();
+        let saved = on_disk(&path);
+        assert!(saved.get("recent_paths").is_none());
+        assert_eq!(saved["terminal"]["show_recent_paths"], false);
+        assert!(
+            !String::from_utf8(std::fs::read(&path).unwrap())
+                .unwrap()
+                .contains("/two")
+        );
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_an_error_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        assert!(read_object(&path).unwrap().is_none(), "missing");
+        std::fs::write(&path, b"[1]").unwrap();
+        assert!(read_object(&path).unwrap().is_none(), "not an object");
+        std::fs::remove_file(&path).unwrap();
+
+        let mut a = Settings::load(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("kept"), b"x").unwrap();
+        assert!(read_object(&path).is_err());
+        a.font_size = 20.;
+        assert!(a.save_merged(&path).is_err());
+        assert_eq!(std::fs::read(path.join("kept")).unwrap(), b"x");
+    }
+
+    #[test]
+    fn concurrent_merged_saves_keep_every_windows_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        Settings::default().save(&path).unwrap();
+        let windows: Vec<Settings> = (0..8).map(|_| Settings::load(&path).unwrap()).collect();
+        std::thread::scope(|scope| {
+            for (index, mut window) in windows.into_iter().enumerate() {
+                let path = &path;
+                scope.spawn(move || {
+                    window
+                        .sessions
+                        .insert(format!("unix:///host-{index}"), format!("s{index}"));
+                    window.save_merged(path).unwrap();
+                });
+            }
+        });
+        let saved = on_disk(&path);
+        for index in 0..8 {
+            assert_eq!(
+                saved["sessions"][format!("unix:///host-{index}")],
+                format!("s{index}")
+            );
+        }
     }
 
     #[test]

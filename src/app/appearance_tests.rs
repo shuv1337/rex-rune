@@ -161,6 +161,59 @@ fn a_background_save_in_another_window_keeps_the_chosen_theme() {
 }
 
 #[test]
+fn a_window_that_fell_back_to_a_host_keeps_another_windows_choice() {
+    let scratch = crate::app::scratch::Folder::new("rebase");
+    let path = scratch.join("workspace.json");
+    let endpoint = |i: usize| format!("unix:///nonexistent/rex-rebase-{i}.sock");
+    Settings {
+        hosts: (0..2)
+            .map(|i| Host {
+                label: format!("test-{i}"),
+                endpoint: endpoint(i),
+                remote_control: false,
+                prompts: true,
+                collapsed: false,
+                shell: None,
+                shared: None,
+            })
+            .collect(),
+        last_host: Some("unix:///nonexistent/removed.sock".into()),
+        sidebar_width: 250.4,
+        chrome_theme: ChromeTheme::from_id("ghostty:Iceberg Dark"),
+        ..Settings::default()
+    }
+    .save(&path)
+    .unwrap();
+    let launch = || {
+        offline_launch(
+            &["rex-rune"],
+            Settings::load(&path).unwrap(),
+            path.clone(),
+            None,
+        )
+        .0
+    };
+    let mut chooser = launch();
+    let mut idle = launch();
+    assert_eq!(idle.active, 0, "the removed host falls back to the first");
+
+    chooser.active = 1;
+    chooser.set_chrome(ChromeTheme::from_id("s2-dark"), &mut rune::Tx::default());
+    for _ in 0..2 {
+        idle.save();
+    }
+
+    let saved = Settings::load(&path).unwrap();
+    assert_eq!(saved.last_host, Some(endpoint(1)));
+    assert_eq!(saved.chrome_theme.id(), "s2-dark");
+    let raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        raw["sidebar_width"], 250.4,
+        "the rounded width is not a change"
+    );
+}
+
+#[test]
 fn system_appearance_switches_palette_and_pair_in_the_same_frame() {
     let mut ws = workspace();
     ws.theme_dirs = ThemeDirs {
