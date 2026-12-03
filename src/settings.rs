@@ -8,9 +8,13 @@ pub mod typography;
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::{
     collections::HashMap,
+    fs::OpenOptions,
+    io::Write,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 /// Links a saved host row to a record in a Rex server's shared host list.
@@ -280,6 +284,10 @@ pub struct Settings {
     /// Read-only sibling file, never serialized into workspace.json.
     #[serde(skip)]
     pub shortcut_file: shortcuts::Shortcuts,
+    /// What this process last read or wrote, serialized. Another window may share the file,
+    /// so [`Self::save_merged`] writes only the fields that changed here since then.
+    #[serde(skip)]
+    pub saved_base: Option<Map<String, Value>>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -330,6 +338,7 @@ impl Default for Settings {
             recent_paths: HashMap::new(),
             recorded_shortcuts: recorded::Recorded::default(),
             shortcut_file: shortcuts::Shortcuts::default(),
+            saved_base: None,
         }
     }
 }
@@ -352,6 +361,11 @@ impl Settings {
         Ok((settings, path))
     }
     pub fn load(path: &Path) -> Result<Self> {
+        let mut settings = Self::load_unbased(path)?;
+        settings.saved_base = Some(settings.to_object()?);
+        Ok(settings)
+    }
+    fn load_unbased(path: &Path) -> Result<Self> {
         if !path.exists() {
             return Ok(Self {
                 shortcut_file: shortcuts::Shortcuts::load(path),
@@ -397,15 +411,134 @@ impl Settings {
         }
         Ok(settings)
     }
+    /// Writes every field, replacing whatever the file holds.
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
-        }
-        let temporary = path.with_extension("json.tmp");
-        std::fs::write(&temporary, serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(temporary, path)?;
+        let bytes = serde_json::to_vec_pretty(self)?;
+        write_locked(path, || Ok(bytes))
+    }
+
+    /// Writes what changed in this process since it loaded or last saved, over what the file
+    /// holds now, so another window's changes to other fields (or keys this version doesn't
+    /// know) survive. With no baseline, or a file that is missing or not a JSON object, it
+    /// writes every field.
+    pub fn save_merged(&mut self, path: &Path) -> Result<()> {
+        let next = self.to_object()?;
+        write_locked(path, || {
+            if let Some(base) = &self.saved_base
+                && let Ok(bytes) = std::fs::read(path)
+                && let Ok(Value::Object(mut disk)) = serde_json::from_slice(&bytes)
+            {
+                merge_object(&mut disk, base, &next);
+                return Ok(serde_json::to_vec_pretty(&disk)?);
+            }
+            Ok(serde_json::to_vec_pretty(self)?)
+        })?;
+        // The baseline is what this process wanted, not the merge: a later save would
+        // otherwise see another window's change as one to undo.
+        self.saved_base = Some(next);
         Ok(())
     }
+
+    /// Takes these top-level fields' current values as already saved, for values derived at
+    /// startup rather than chosen, so the next [`Self::save_merged`] leaves them alone.
+    pub fn rebase(&mut self, keys: &[&str]) -> Result<()> {
+        let now = self.to_object()?;
+        if let Some(base) = &mut self.saved_base {
+            for key in keys {
+                match now.get(*key) {
+                    Some(value) => base.insert((*key).to_owned(), value.clone()),
+                    None => base.remove(*key),
+                };
+            }
+        }
+        Ok(())
+    }
+
+    /// Through text, as the file has it: `to_value` widens an `f32` 1.2 to 1.2000000476837158.
+    fn to_object(&self) -> Result<Map<String, Value>> {
+        match serde_json::from_slice(&serde_json::to_vec(self)?)? {
+            Value::Object(map) => Ok(map),
+            _ => anyhow::bail!("settings did not serialize to an object"),
+        }
+    }
+}
+
+/// Applies this process's changes from `base` to `next` onto `disk`. A key whose value is the
+/// same in both is someone else's to change; one gone from `next` was reset to an omitted
+/// default and leaves `disk`; objects merge key by key.
+fn merge_object(
+    disk: &mut Map<String, Value>,
+    base: &Map<String, Value>,
+    next: &Map<String, Value>,
+) {
+    for (key, value) in next {
+        let old = base.get(key);
+        if old == Some(value) {
+            continue;
+        }
+        match (old, value, disk.get_mut(key)) {
+            (None, Value::Object(next), Some(Value::Object(disk))) => {
+                merge_object(disk, &Map::new(), next)
+            }
+            (Some(Value::Object(base)), Value::Object(next), Some(Value::Object(disk))) => {
+                merge_object(disk, base, next)
+            }
+            _ => {
+                disk.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    for key in base.keys().filter(|key| !next.contains_key(*key)) {
+        disk.remove(key);
+    }
+}
+
+/// Writes `path` atomically while holding an exclusive lock on a sibling `.lock` file, so
+/// two processes never interleave a read-merge-write or share a temporary file.
+fn write_locked(path: &Path, contents: impl FnOnce() -> Result<Vec<u8>>) -> Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let name = path
+        .file_name()
+        .context("settings path has no file name")?
+        .to_string_lossy()
+        .into_owned();
+    // The lock file stays: removing it would let a newcomer lock a fresh file while an
+    // older writer still holds the unlinked one.
+    let lock = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path.with_file_name(format!("{name}.lock")))?;
+    if let Err(error) = lock.lock()
+        && error.kind() != std::io::ErrorKind::Unsupported
+    {
+        return Err(error).context("Unable to lock preferences");
+    }
+    let bytes = contents()?;
+    let temporary = path.with_file_name(format!(
+        "{name}.{}.{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(&bytes)?;
+        drop(file);
+        std::fs::rename(&temporary, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written?;
+    drop(lock);
+    Ok(())
 }
 
 pub fn hostname() -> String {
@@ -500,6 +633,7 @@ pub fn endpoint_label(endpoint: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn local_host_labels_trim_and_fall_back_when_blank() {
@@ -958,5 +1092,157 @@ mod tests {
         let back: Settings = serde_json::from_value(saved).unwrap();
         assert!(!back.sync_shared_hosts);
         assert_eq!(back.hosts[0].shared, modified.hosts[0].shared);
+    }
+
+    fn on_disk(path: &Path) -> Value {
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_stale_window_saving_keeps_another_windows_theme() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        Settings {
+            chrome_theme: ChromeTheme::from_id("ghostty:Iceberg Dark"),
+            ..Settings::default()
+        }
+        .save(&path)
+        .unwrap();
+        let mut a = Settings::load(&path).unwrap();
+        let mut b = Settings::load(&path).unwrap();
+
+        b.chrome_theme = ChromeTheme::from_id("s2-dark");
+        b.save_merged(&path).unwrap();
+        a.sessions
+            .insert("unix:///run/rex.sock".into(), "work".into());
+        a.save_merged(&path).unwrap();
+        a.window_size = Some([1200., 800.]);
+        a.save_merged(&path).unwrap();
+
+        let saved = on_disk(&path);
+        assert_eq!(saved["chrome_theme"], "s2-dark");
+        assert_eq!(saved["sessions"]["unix:///run/rex.sock"], "work");
+        assert_eq!(saved["window_size"], json!([1200., 800.]));
+        assert_eq!(Settings::load(&path).unwrap().chrome_theme.id(), "s2-dark");
+
+        a.chrome_theme = ChromeTheme::Midnight;
+        a.save_merged(&path).unwrap();
+        assert_eq!(on_disk(&path)["chrome_theme"], "midnight");
+    }
+
+    #[test]
+    fn nested_changes_from_two_windows_both_survive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let mut a = Settings::load(&path).unwrap();
+        let mut b = Settings::load(&path).unwrap();
+        a.interface.tab_numbers = true;
+        a.save_merged(&path).unwrap();
+        b.interface.pane_padding_vertical = Some(12.);
+        b.save_merged(&path).unwrap();
+        let saved = Settings::load(&path).unwrap();
+        assert!(saved.interface.tab_numbers);
+        assert_eq!(saved.interface.pane_padding_vertical, Some(12.));
+
+        let mut disk = json!({"ssh": {"agent": "one"}, "kept": 1})
+            .as_object()
+            .cloned()
+            .unwrap();
+        let next = json!({"ssh": {"other": true}})
+            .as_object()
+            .cloned()
+            .unwrap();
+        merge_object(&mut disk, &Map::new(), &next);
+        assert_eq!(
+            Value::Object(disk),
+            json!({"ssh": {"agent": "one", "other": true}, "kept": 1}),
+            "an object this window first adds joins the one another window added"
+        );
+    }
+
+    #[test]
+    fn a_reset_to_an_omitted_default_leaves_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let mut a = Settings::load(&path).unwrap();
+        a.match_system_appearance = true;
+        a.save_merged(&path).unwrap();
+        let mut b = Settings::load(&path).unwrap();
+        assert!(b.match_system_appearance);
+        b.match_system_appearance = false;
+        b.save_merged(&path).unwrap();
+        assert!(on_disk(&path).get("match_system_appearance").is_none());
+        assert!(!Settings::load(&path).unwrap().match_system_appearance);
+    }
+
+    #[test]
+    fn keys_from_a_newer_version_survive_a_merged_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        Settings::default().save(&path).unwrap();
+        let mut saved = on_disk(&path);
+        saved["from_the_future"] = json!({"x": 1});
+        std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let mut a = Settings::load(&path).unwrap();
+        a.ui_scale = 1.3;
+        a.save_merged(&path).unwrap();
+        let saved = on_disk(&path);
+        assert_eq!(saved["from_the_future"], json!({"x": 1}));
+        assert_eq!(saved["ui_scale"], 1.3);
+    }
+
+    #[test]
+    fn a_missing_or_corrupt_file_is_written_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let mut a = Settings::load(&path).unwrap();
+        a.font_size = 18.;
+        a.save_merged(&path).unwrap();
+
+        std::fs::remove_file(&path).unwrap();
+        a.save_merged(&path).unwrap();
+        assert_eq!(
+            on_disk(&path),
+            Value::Object(a.to_object().unwrap()),
+            "a deleted file comes back whole"
+        );
+
+        std::fs::write(&path, b"{not json").unwrap();
+        a.ui_scale = 1.2;
+        a.save_merged(&path).unwrap();
+        assert_eq!(on_disk(&path), Value::Object(a.to_object().unwrap()));
+        assert_eq!(on_disk(&path)["ui_scale"], 1.2);
+        assert_eq!(Settings::load(&path).unwrap().ui_scale, 1.2);
+    }
+
+    #[test]
+    fn concurrent_saves_never_fail_or_leave_a_broken_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        Settings::default().save(&path).unwrap();
+        std::thread::scope(|scope| {
+            for writer in 0..8 {
+                let path = &path;
+                scope.spawn(move || {
+                    let mut settings = Settings::load(path).unwrap();
+                    for round in 0..25 {
+                        settings.window_size = Some([writer as f32 * 100., round as f32]);
+                        if round % 2 == 0 {
+                            settings.save_merged(path).unwrap();
+                        } else {
+                            settings.save(path).unwrap();
+                        }
+                        Settings::load(path).unwrap();
+                    }
+                });
+            }
+        });
+        Settings::load(&path).unwrap();
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(left.is_empty(), "temporary files left: {left:?}");
     }
 }

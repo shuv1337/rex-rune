@@ -138,6 +138,29 @@ fn chrome_picker_refreshes_both_file_sources_and_follows_their_terminal_colours(
 }
 
 #[test]
+fn a_background_save_in_another_window_keeps_the_chosen_theme() {
+    let mut seed = workspace();
+    seed.settings.chrome_theme = ChromeTheme::from_id("ghostty:Iceberg Dark");
+    seed.settings.save(&seed.settings_path).unwrap();
+    let mut chooser = relaunch_owning(&mut seed);
+    drop(seed);
+    let mut idle = relaunch(&chooser);
+    assert_eq!(idle.settings.chrome_theme.id(), "ghostty:Iceberg Dark");
+
+    chooser.set_chrome(ChromeTheme::from_id("s2-dark"), &mut rune::Tx::default());
+    for _ in 0..2 {
+        idle.viewport = [900., 600.];
+        idle.resized = Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
+        assert_eq!(idle.save_window_size(), None);
+        idle.save();
+    }
+
+    let saved = Settings::load(&chooser.settings_path).unwrap();
+    assert_eq!(saved.chrome_theme.id(), "s2-dark");
+    assert_eq!(saved.window_size, Some([900., 600.]));
+}
+
+#[test]
 fn system_appearance_switches_palette_and_pair_in_the_same_frame() {
     let mut ws = workspace();
     ws.theme_dirs = ThemeDirs {
