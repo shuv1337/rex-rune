@@ -434,7 +434,7 @@ impl Settings {
             if let Some(base) = &self.saved_base.0
                 && let Some(mut disk) = disk
             {
-                merge_settings(&mut disk, base, &next);
+                merge_settings(&mut disk, base, &next)?;
                 return Ok(serde_json::to_vec_pretty(&disk)?);
             }
             Ok(serde_json::to_vec_pretty(self)?)
@@ -501,7 +501,7 @@ fn merge_settings(
     disk: &mut Map<String, Value>,
     base: &Map<String, Value>,
     next: &Map<String, Value>,
-) {
+) -> Result<()> {
     let (mut base, mut next) = (base.clone(), next.clone());
     for (key, identity) in KEYED_LISTS {
         let (old, new) = (base.remove(key), next.remove(key));
@@ -515,11 +515,19 @@ fn merge_settings(
         {
             disk.insert(key.to_owned(), hosts);
         }
-        if !merge_list(disk, key, old.as_ref(), new.as_ref(), identity) {
-            match new {
-                Some(value) => disk.insert(key.to_owned(), value),
-                None => disk.remove(key),
-            };
+        match merge_list(disk, key, old.as_ref(), new.as_ref(), identity) {
+            Listed::Merged => {}
+            // Writing this window's hosts whole could bring back consent another window
+            // revoked, so a hand-edited list two hosts share an endpoint in is not saved.
+            Listed::Ambiguous if key == "hosts" => {
+                anyhow::bail!("Unable to merge saved hosts with duplicate or missing endpoints")
+            }
+            Listed::Ambiguous | Listed::Replace => {
+                match new {
+                    Some(value) => disk.insert(key.to_owned(), value),
+                    None => disk.remove(key),
+                };
+            }
         }
     }
     merge_object(disk, &base, &next);
@@ -532,19 +540,27 @@ fn merge_settings(
     {
         disk.remove("recent_paths");
     }
+    Ok(())
+}
+
+enum Listed {
+    Merged,
+    /// For the caller to write this window's list.
+    Replace,
+    /// An item in this window's lists or the file's has no identity or a repeated one.
+    Ambiguous,
 }
 
 /// Merges one list by item identity: drops what this window removed, merges the fields it
 /// changed into the file's copy, adds what it added after its predecessor, and keeps the rest
-/// of the file's items in their order. False, for the caller to write this window's list,
-/// when an item has no identity or a repeated one, or the file's value is not a list.
+/// of the file's items in their order.
 fn merge_list(
     disk: &mut Map<String, Value>,
     key: &str,
     base: Option<&Value>,
     next: Option<&Value>,
     identity: Identity,
-) -> bool {
+) -> Listed {
     fn keyed(list: Option<&Value>, identity: Identity) -> Option<Vec<(Value, &Value)>> {
         let items = match list {
             None => return Some(Vec::new()),
@@ -566,27 +582,20 @@ fn merge_list(
             .find(|(seen, _)| seen == id)
             .map(|(_, item)| *item)
     }
-    let (Some(base), Some(next)) = (keyed(base, identity), keyed(next, identity)) else {
-        return false;
+    if disk.get(key).is_some_and(|list| !list.is_array()) {
+        return Listed::Replace;
+    }
+    let (Some(base), Some(next), Some(on_disk)) = (
+        keyed(base, identity),
+        keyed(next, identity),
+        keyed(disk.get(key), identity),
+    ) else {
+        return Listed::Ambiguous;
     };
-    let on_disk = match disk.remove(key) {
-        None => Vec::new(),
-        Some(Value::Array(items)) => items,
-        Some(other) => {
-            disk.insert(key.to_owned(), other);
-            return false;
-        }
-    };
-    let unmerged = on_disk.clone();
-    let mut merged: Vec<(Option<Value>, Value)> = Vec::new();
-    for mut item in on_disk {
-        let Some(id) = identity(&item) else {
-            merged.push((None, item));
-            continue;
-        };
-        if merged.iter().any(|(seen, _)| seen.as_ref() == Some(&id)) {
-            continue;
-        }
+    let unmerged: Vec<Value> = on_disk.iter().map(|(_, item)| (*item).clone()).collect();
+    let mut merged: Vec<(Value, Value)> = Vec::new();
+    for (id, item) in on_disk {
+        let mut item = item.clone();
         match (find(&base, &id), find(&next, &id)) {
             (Some(_), None) => continue,
             (old, Some(new)) if old != Some(new) => match (old, new, &mut item) {
@@ -600,41 +609,36 @@ fn merge_list(
             },
             _ => {}
         }
-        merged.push((Some(id), item));
+        merged.push((id, item));
     }
     for (index, (id, item)) in next.iter().enumerate() {
-        if find(&base, id).is_some() || merged.iter().any(|(seen, _)| seen.as_ref() == Some(id)) {
+        if find(&base, id).is_some() || merged.iter().any(|(seen, _)| seen == id) {
             continue;
         }
         let at = next[..index]
             .iter()
             .rev()
-            .find_map(|(before, _)| {
-                merged
-                    .iter()
-                    .position(|(seen, _)| seen.as_ref() == Some(before))
-            })
+            .find_map(|(before, _)| merged.iter().position(|(seen, _)| seen == before))
             .map_or(0, |position| position + 1);
-        merged.insert(at, (Some(id.clone()), (*item).clone()));
+        merged.insert(at, (id.clone(), (*item).clone()));
     }
+    let merged: Vec<Value> = merged.into_iter().map(|(_, item)| item).collect();
     if merged.is_empty() {
         // A file needs a host. When two windows removed different ones, the file's list is
         // the one with current consent; this window's would bring back a host removed there.
         // `muted_tabs` is omitted when empty.
         if key != "hosts" {
-            return true;
+            disk.remove(key);
+            return Listed::Merged;
         }
         if unmerged.is_empty() {
-            return false;
+            return Listed::Replace;
         }
         disk.insert(key.to_owned(), Value::Array(unmerged));
-        return true;
+        return Listed::Merged;
     }
-    disk.insert(
-        key.to_owned(),
-        Value::Array(merged.into_iter().map(|(_, item)| item).collect()),
-    );
-    true
+    disk.insert(key.to_owned(), Value::Array(merged));
+    Listed::Merged
 }
 
 /// One level of [`merge_object`], for list items: a host's `shared` link is one value, never
@@ -1523,6 +1527,46 @@ mod tests {
             [E2],
             "the removed host with its old consent stays gone"
         );
+    }
+
+    #[test]
+    fn hosts_sharing_an_endpoint_are_not_saved_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        Settings {
+            hosts: vec![host(E1, true), host(E1, false), host(E2, false)],
+            ..Settings::default()
+        }
+        .save(&path)
+        .unwrap();
+        let mut stale = Settings::load(&path).unwrap();
+        let mut other = Settings::load(&path).unwrap();
+        assert_eq!(stale.hosts.len(), 3, "load keeps a hand-edited repeat");
+        let mut raw = on_disk(&path);
+        raw["hosts"][0]["remote_control"] = json!(false);
+        raw["hosts"][0]["prompts"] = json!(false);
+        std::fs::write(&path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+        let revoked = std::fs::read(&path).unwrap();
+
+        let before = stale.saved_base.0.clone();
+        stale.hosts[2].collapsed = true;
+        let error = stale.save_merged(&path).unwrap_err();
+        assert!(format!("{error:#}").contains("duplicate"), "{error:#}");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            revoked,
+            "the file is untouched"
+        );
+        assert_eq!(stale.saved_base.0, before, "the baseline is not advanced");
+
+        other.font_size = 19.;
+        other.save_merged(&path).unwrap();
+        let saved = on_disk(&path);
+        assert_eq!(
+            saved["hosts"], raw["hosts"],
+            "unchanged hosts are left alone"
+        );
+        assert_eq!(saved["font_size"], 19.);
     }
 
     #[test]
