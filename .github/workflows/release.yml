@@ -399,12 +399,16 @@ jobs:
   # `release` environment's signing keys. cachix-action only adds the substituter (skipPush,
   # no daemon, no token) with the Cachix CLI from flake.lock's nixpkgs, so master's store
   # path substitutes in seconds when it is cached. One explicit step pushes ./result and
-  # moves the rolling release-<system> pin, unless a newer release is already latest.
+  # moves the rolling release-<system> pin, unless a newer release is already published.
   nix-cachix:
     name: Pin Nix release on Cachix (${{ matrix.system }})
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [publish]
     environment: cachix
+    # Overlapping tag runs for one architecture must not interleave the check and the pin.
+    concurrency:
+      group: cachix-release-pin-${{ matrix.system }}
+      cancel-in-progress: false
     permissions:
       contents: read
     strategy:
@@ -468,20 +472,36 @@ jobs:
           out="$(readlink -f ./result)"
           nix path-info -Sh "$out"
           "$CACHIX_BIN" push rex-rune "$out"
-          # Pin revisions are kept in write order, so a rerun of an older tag must not move
-          # the rolling pin back.
-          latest_tag="$(gh api "repos/${GH_REPO}/releases/latest" --jq .tag_name)"
-          decision="$(python3 -c '
-          import re, sys
+          # Pin revisions are kept in write order, and GitHub's Latest is whichever tag published
+          # last, so the pin only moves for a tag at or above every published stable release.
+          gh api --paginate --slurp "repos/${GH_REPO}/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          result="$(python3 -c '
+          import json, re, sys
+          TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
           def parse(tag):
-              m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", tag)
-              if not m:
-                  sys.exit(f"not a vX.Y.Z tag: {tag!r}")
-              return tuple(map(int, m.groups()))
-          print("pin" if parse(sys.argv[1]) >= parse(sys.argv[2]) else "skip")
-          ' "$GITHUB_REF_NAME" "$latest_tag")"
+              m = TAG.match(tag)
+              return tuple(map(int, m.groups())) if m else None
+          current = parse(sys.argv[1])
+          if current is None:
+              sys.exit(f"not a vX.Y.Z tag: {sys.argv[1]!r}")
+          with open(sys.argv[2]) as f:
+              pages = json.load(f)
+          published = [
+              (version, r["tag_name"])
+              for page in pages
+              for r in page
+              if not r.get("draft") and not r.get("prerelease")
+              and (version := parse(r["tag_name"])) is not None
+          ]
+          if not published:
+              print("pin none")
+          else:
+              version, tag = max(published)
+              print("pin" if current >= version else "skip", tag)
+          ' "$GITHUB_REF_NAME" "$RUNNER_TEMP/releases.json")"
+          read -r decision highest <<< "$result"
           if [ "$decision" = pin ]; then
             "$CACHIX_BIN" pin rex-rune "release-$SYSTEM" "$out" --keep-revisions 10
           else
-            echo "$GITHUB_REF_NAME is older than the latest release $latest_tag: pushed, release-$SYSTEM pin left unchanged."
+            echo "$GITHUB_REF_NAME is older than the highest published release $highest: pushed, release-$SYSTEM pin left unchanged."
           fi
