@@ -430,8 +430,9 @@ impl Settings {
     pub fn save_merged(&mut self, path: &Path) -> Result<()> {
         let next = self.to_object()?;
         write_locked(path, || {
+            let disk = read_object(path)?;
             if let Some(base) = &self.saved_base.0
-                && let Some(mut disk) = read_object(path)?
+                && let Some(mut disk) = disk
             {
                 merge_settings(&mut disk, base, &next);
                 return Ok(serde_json::to_vec_pretty(&disk)?);
@@ -481,16 +482,19 @@ fn read_object(path: &Path) -> Result<Option<Map<String, Value>>> {
     }
 }
 
-/// Lists merged item by item: `hosts` by endpoint, so a host's own fields merge and another
-/// window's consent changes stay; `muted_tabs` as a set.
 /// What makes a list item the same one across windows; none for an item it can't key.
 type Identity = fn(&Value) -> Option<Value>;
 
+/// Lists merged item by item: `hosts` by endpoint, so another window's consent changes stay,
+/// and `muted_tabs` by endpoint and window, as `Workspace::tab_muted` matches them.
 const KEYED_LISTS: [(&str, Identity); 2] = [
     ("hosts", |host| {
         host.get("endpoint").filter(|e| e.is_string()).cloned()
     }),
-    ("muted_tabs", |tab| Some(tab.clone())),
+    ("muted_tabs", |tab| {
+        let field = |name| tab.get(name).filter(|v| v.is_string()).cloned();
+        Some(Value::Array(vec![field("endpoint")?, field("window")?]))
+    }),
 ];
 
 fn merge_settings(
@@ -501,7 +505,17 @@ fn merge_settings(
     let (mut base, mut next) = (base.clone(), next.clone());
     for (key, identity) in KEYED_LISTS {
         let (old, new) = (base.remove(key), next.remove(key));
-        if old != new && !merge_list(disk, key, old.as_ref(), new.as_ref(), identity) {
+        if old == new {
+            continue;
+        }
+        // `load` reads a file without hosts as the default local host.
+        if key == "hosts"
+            && !disk.contains_key(key)
+            && let Ok(hosts) = serde_json::to_value(Settings::default().hosts)
+        {
+            disk.insert(key.to_owned(), hosts);
+        }
+        if !merge_list(disk, key, old.as_ref(), new.as_ref(), identity) {
             match new {
                 Some(value) => disk.insert(key.to_owned(), value),
                 None => disk.remove(key),
@@ -520,10 +534,10 @@ fn merge_settings(
     }
 }
 
-/// Merges one list by item identity: drops what this window removed, merges what it changed
-/// into the file's copy, adds what it added after its predecessor, and keeps the rest of the
-/// file's items in their order. False, for the caller to write this window's list, when an
-/// item has no identity or a repeated one, the file's value is not a list, or no host is left.
+/// Merges one list by item identity: drops what this window removed, merges the fields it
+/// changed into the file's copy, adds what it added after its predecessor, and keeps the rest
+/// of the file's items in their order. False, for the caller to write this window's list,
+/// when an item has no identity or a repeated one, or the file's value is not a list.
 fn merge_list(
     disk: &mut Map<String, Value>,
     key: &str,
@@ -563,6 +577,7 @@ fn merge_list(
             return false;
         }
     };
+    let unmerged = on_disk.clone();
     let mut merged: Vec<(Option<Value>, Value)> = Vec::new();
     for mut item in on_disk {
         let Some(id) = identity(&item) else {
@@ -576,10 +591,10 @@ fn merge_list(
             (Some(_), None) => continue,
             (old, Some(new)) if old != Some(new) => match (old, new, &mut item) {
                 (Some(Value::Object(old)), Value::Object(new), Value::Object(item)) => {
-                    merge_object(item, old, new)
+                    merge_fields(item, old, new)
                 }
                 (None, Value::Object(new), Value::Object(item)) => {
-                    merge_object(item, &Map::new(), new)
+                    merge_fields(item, &Map::new(), new)
                 }
                 _ => item = new.clone(),
             },
@@ -603,15 +618,40 @@ fn merge_list(
         merged.insert(at, (Some(id.clone()), (*item).clone()));
     }
     if merged.is_empty() {
-        // A file needs a host: two windows removing different ones keep this window's list.
+        // A file needs a host. When two windows removed different ones, the file's list is
+        // the one with current consent; this window's would bring back a host removed there.
         // `muted_tabs` is omitted when empty.
-        return key != "hosts";
+        if key != "hosts" {
+            return true;
+        }
+        if unmerged.is_empty() {
+            return false;
+        }
+        disk.insert(key.to_owned(), Value::Array(unmerged));
+        return true;
     }
     disk.insert(
         key.to_owned(),
         Value::Array(merged.into_iter().map(|(_, item)| item).collect()),
     );
     true
+}
+
+/// One level of [`merge_object`], for list items: a host's `shared` link is one value, never
+/// one window's `id` with another's `from`.
+fn merge_fields(
+    disk: &mut Map<String, Value>,
+    base: &Map<String, Value>,
+    next: &Map<String, Value>,
+) {
+    for (key, value) in next {
+        if base.get(key) != Some(value) {
+            disk.insert(key.clone(), value.clone());
+        }
+    }
+    for key in base.keys().filter(|key| !next.contains_key(*key)) {
+        disk.remove(key);
+    }
 }
 
 /// Applies this process's changes from `base` to `next` onto `disk`. A key whose value is the
@@ -1454,17 +1494,86 @@ mod tests {
         let endpoints: Vec<_> = saved.hosts.iter().map(|h| h.endpoint.as_str()).collect();
         assert_eq!(endpoints, [E1, "unix:///run/rex-three.sock"]);
         assert!(!saved.hosts[0].remote_control);
+    }
 
-        b.hosts.clear();
-        b.hosts.push(host(E2, false));
-        a.hosts.retain(|h| h.endpoint == E1);
+    #[test]
+    fn two_windows_removing_each_others_last_hosts_restore_no_consent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        Settings {
+            hosts: vec![host(E1, true), host(E2, false)],
+            ..Settings::default()
+        }
+        .save(&path)
+        .unwrap();
+        let mut a = Settings::load(&path).unwrap();
+        let mut stale = Settings::load(&path).unwrap();
+        a.hosts[0].remote_control = false;
+        a.hosts[0].prompts = false;
         a.save_merged(&path).unwrap();
-        b.save_merged(&path).unwrap();
+        a.hosts.remove(0);
+        a.save_merged(&path).unwrap();
+
+        stale.hosts.remove(1);
+        stale.save_merged(&path).unwrap();
+        let saved = Settings::load(&path).unwrap();
+        let endpoints: Vec<_> = saved.hosts.iter().map(|h| h.endpoint.as_str()).collect();
         assert_eq!(
-            Settings::load(&path).unwrap().hosts[0].endpoint,
-            E2,
-            "two windows removing different hosts never leave the file without one"
+            endpoints,
+            [E2],
+            "the removed host with its old consent stays gone"
         );
+    }
+
+    #[test]
+    fn a_host_link_changes_as_one_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let link = |id: &str| SharedLink {
+            id: id.into(),
+            from: "unix:///run/rex/server.sock".into(),
+        };
+        let mut linked = host(E1, false);
+        linked.shared = Some(link("host:one"));
+        Settings {
+            hosts: vec![linked, host(E2, false)],
+            ..Settings::default()
+        }
+        .save(&path)
+        .unwrap();
+        let mut a = Settings::load(&path).unwrap();
+        let mut b = Settings::load(&path).unwrap();
+        b.hosts[0].shared = None;
+        b.save_merged(&path).unwrap();
+        a.hosts[0].shared = Some(link("host:two"));
+        a.save_merged(&path).unwrap();
+        assert_eq!(
+            Settings::load(&path).unwrap().hosts[0].shared,
+            Some(link("host:two"))
+        );
+
+        let mut raw = on_disk(&path);
+        raw["hosts"][0]["shared"]["from_the_future"] = json!(1);
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let mut a = Settings::load(&path).unwrap();
+        a.hosts[0].shared = None;
+        a.save_merged(&path).unwrap();
+        assert!(on_disk(&path)["hosts"][0].get("shared").is_none());
+        assert_eq!(Settings::load(&path).unwrap().hosts[0].shared, None);
+    }
+
+    #[test]
+    fn a_file_without_hosts_keeps_its_implicit_local_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        std::fs::write(&path, b"{}").unwrap();
+        let mut a = Settings::load(&path).unwrap();
+        let local = a.hosts[0].endpoint.clone();
+        a.hosts.push(host(E2, false));
+        a.save_merged(&path).unwrap();
+        let saved = Settings::load(&path).unwrap();
+        let endpoints: Vec<_> = saved.hosts.iter().map(|h| h.endpoint.as_str()).collect();
+        assert_eq!(endpoints, [local.as_str(), E2]);
     }
 
     #[test]
@@ -1493,6 +1602,21 @@ mod tests {
         a.muted_tabs.clear();
         a.save_merged(&path).unwrap();
         assert!(on_disk(&path).get("muted_tabs").is_none());
+
+        let mut raw = on_disk(&path);
+        raw["muted_tabs"] = json!([
+            {"endpoint": E1, "session": "work", "window": "z", "future": true},
+            {"endpoint": E1, "session": "work", "window": "kept", "future": true}
+        ]);
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let mut a = Settings::load(&path).unwrap();
+        a.muted_tabs.retain(|t| t.window != "z");
+        a.save_merged(&path).unwrap();
+        assert_eq!(
+            on_disk(&path)["muted_tabs"],
+            json!([{"endpoint": E1, "session": "work", "window": "kept", "future": true}]),
+            "unmuting matches by endpoint and window, whatever else a newer client wrote"
+        );
     }
 
     #[test]
@@ -1586,13 +1710,25 @@ mod tests {
         assert!(read_object(&path).unwrap().is_none(), "not an object");
         std::fs::remove_file(&path).unwrap();
 
-        let mut a = Settings::load(&path).unwrap();
+        let based = Settings::load(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
         std::fs::write(path.join("kept"), b"x").unwrap();
         assert!(read_object(&path).is_err());
-        a.font_size = 20.;
-        assert!(a.save_merged(&path).is_err());
-        assert_eq!(std::fs::read(path.join("kept")).unwrap(), b"x");
+        for (name, mut settings) in [("based", based), ("unbased", Settings::default())] {
+            settings.font_size = 20.;
+            let error = settings.save_merged(&path).unwrap_err();
+            assert!(
+                format!("{error:#}").starts_with("Unable to read"),
+                "{name}: {error:#}"
+            );
+            assert_eq!(std::fs::read(path.join("kept")).unwrap(), b"x");
+            let names: Vec<_> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.ends_with(".tmp"))
+                .collect();
+            assert!(names.is_empty(), "{name}: {names:?}");
+        }
     }
 
     #[test]

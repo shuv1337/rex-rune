@@ -214,6 +214,27 @@ fn a_window_that_fell_back_to_a_host_keeps_another_windows_choice() {
 }
 
 #[test]
+fn a_launch_endpoint_joins_the_implicit_local_host_of_an_empty_file() {
+    let scratch = crate::app::scratch::Folder::new("implicit-host");
+    let path = scratch.join("workspace.json");
+    fs::write(&path, b"{}").unwrap();
+    let settings = Settings::load(&path).unwrap();
+    let local = settings.hosts[0].endpoint.clone();
+    let endpoint = "unix:///nonexistent/rex-launched.sock";
+    let (mut ws, _) = offline_launch(
+        &["rex-rune", "--endpoint", endpoint],
+        settings,
+        path.clone(),
+        None,
+    );
+    ws.save();
+    let saved = Settings::load(&path).unwrap();
+    let endpoints: Vec<_> = saved.hosts.iter().map(|h| h.endpoint.as_str()).collect();
+    assert_eq!(endpoints, [local.as_str(), endpoint]);
+    assert_eq!(saved.last_host.as_deref(), Some(endpoint));
+}
+
+#[test]
 fn system_appearance_switches_palette_and_pair_in_the_same_frame() {
     let mut ws = workspace();
     ws.theme_dirs = ThemeDirs {
