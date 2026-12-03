@@ -1,6 +1,6 @@
 # Linux Nix packaging
 
-The flake exposes `packages.<system>.rex-rune` (also `default`), a development shell, a formatter and a package check for `x86_64-linux` and `aarch64-linux`. CI builds the `x86_64-linux` flake check on pull requests and pushes to `master`; `aarch64-linux` is not built in CI, so an output being exposed does not mean it has been built on that architecture.
+The flake exposes `packages.<system>.rex-rune` (also `default`), a development shell, a formatter and a package check for `x86_64-linux` and `aarch64-linux`. CI builds both the `x86_64-linux` and `aarch64-linux` flake checks on pull requests and pushes to `master`, publishes the final package outputs to the `rex-rune` [binary cache](#binary-cache-cachix) on `master`, and pins tagged releases there.
 
 From a checkout:
 
@@ -18,6 +18,36 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 The package installs `rex-rune` and the `rex-probe` / `rex-workspace-probe` / `rex-update-probe` diagnostic binaries, plus the desktop entry and icons. It wraps the GUI with the Linux graphics and input libraries and font discovery. The development shell puts the same runtime libraries, including the Vulkan loader, in `LD_LIBRARY_PATH` so `cargo run --locked --bin rex-rune` can load them. Your system must still provide a working Vulkan graphics driver. After a flake change, exit and enter `nix develop` again to update the environment. Run the probes only against disposable servers: they create and remove their own sessions.
 
 The package's check phase runs rustfmt, Clippy with warnings denied, the Rust unit and headless UI tests, and `scripts/connection-only-smoke.py`, which checks that a missing or stale socket never makes the client execute `rex`. The icon has its own provenance and licensing notice in `resources/icons/README.md`; the application's MIT license does not cover that artwork.
+
+## Binary cache (Cachix)
+
+Prebuilt packages are in the public `rex-rune` Cachix cache. Using it is an explicit opt-in: `flake.nix` intentionally has no `nixConfig`, so Nix never asks to trust a substituter on your behalf, and without the cache everything builds from source.
+
+With the `cachix` CLI:
+
+```sh
+cachix use rex-rune
+```
+
+Declaratively, in a NixOS or Home Manager configuration:
+
+```nix
+nix.settings = {
+  extra-substituters = [ "https://rex-rune.cachix.org" ];
+  extra-trusted-public-keys = [ "rex-rune.cachix.org-1:a4YAUumUdnqntmKL5x1x7tg5v6JQ7Th2S8oBIZlO71E=" ];
+};
+```
+
+Or in `nix.conf` (system-wide, or as a trusted user):
+
+```text
+extra-substituters = https://rex-rune.cachix.org
+extra-trusted-public-keys = rex-rune.cachix.org-1:a4YAUumUdnqntmKL5x1x7tg5v6JQ7Th2S8oBIZlO71E=
+```
+
+Cache hits need the flake's own `nixpkgs` pin. Overriding `nixpkgs` (for example with `inputs.rex-rune.inputs.nixpkgs.follows`) changes the derivation hashes, and Nix builds from source instead.
+
+Only the final `rex-rune` package outputs for `x86_64-linux` and `aarch64-linux` are cached. CI pushes them on every push to `master`, and the release workflow pins each published `v*` release per architecture (`release-x86_64-linux`, `release-aarch64-linux`), keeping the last 10 against garbage collection. The development shells and build-time intermediates (the Zig toolchain, Ghostty sources, vendored crates) are not cached. The public key is also recorded in [`packaging/keys/README.md`](../packaging/keys/README.md).
 
 ## Staying current
 
