@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.16.4 - 2026-12-04
+
+Wayland Restart to finish crash fix (#256), Rune upgraded to `3b6bef2b` (dropping `vendor/winit` and local XKB patches, Rust 1.99.1), DEC 1007 alternate-screen wheel scrolling (#263), optional post-cancel prompt cool-down toggle (#265), plus installer/CI download retry, Xvfb isolation, and Settings search/probe fixes (#257, #258, #259).
+
 ### Added
 
 - **Optional prompt cool-down (#265):** Settings → Interface → Prompts can turn off the default 10-second per-host wait after cancelling a script prompt. Turning it off clears active timers. Contributed by [@jaycem-dev](https://github.com/jaycem-dev).
