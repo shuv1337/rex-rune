@@ -172,10 +172,20 @@ impl Shared {
     }
 }
 
-/// Joined only after Rune's event loop has exited, never while drawing or handling input.
+/// Joined only as the process ends (`exit`), never while drawing or handling input.
 #[derive(Clone, Default)]
 pub struct Shutdown(Arc<Shared>);
 impl Shutdown {
+    /// Asks the worker to stop a player and end, without waiting for it.
+    pub fn stop(&self) {
+        self.0.stop();
+    }
+
+    #[cfg(test)]
+    pub fn stopped(&self) -> bool {
+        self.0.gate.lock().unwrap().stopped
+    }
+
     pub fn finish(&self) {
         self.0.stop();
         let Some(thread) = self.0.thread.lock().unwrap().take() else {
