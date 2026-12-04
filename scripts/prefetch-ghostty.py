@@ -156,6 +156,13 @@ def download(url, destination):
         with urllib.request.urlopen(url, timeout=DOWNLOAD_TIMEOUT) as response:
             with open(destination, 'wb') as file:
                 shutil.copyfileobj(response, file)
+            expected = response.headers.get('Content-Length') if response.headers else None
+            if expected is not None and expected.strip().isdecimal():
+                actual = destination.stat().st_size
+                if actual != int(expected.strip()):
+                    raise Transient(
+                        f'truncated download: got {actual} of {expected.strip()} bytes'
+                    )
     # URLError, HTTPError, timeouts and resets are OSErrors; a stream cut short
     # (IncompleteRead) is an HTTPException.
     except (OSError, http.client.HTTPException) as error:
@@ -193,18 +200,20 @@ def fetch_tarball(lock, work_dir, attempts, delay, fetch=download, sleep=time.sl
 def entry_parts(name, root):
     """The path components of a tarball entry below `root`, or `Fatal`.
 
-    Names are checked on every platform as Windows would read them too: a backslash, a
-    drive (`C:`) or any other colon, `.` or `..` is refused, not just a leading `/`.
+    Names are checked raw on every platform as Windows would read them too: a backslash, a
+    drive (`C:`) or any other colon, `.`, `..`, empty segment or leading `/` is refused.
     """
     if '\\' in name:
         raise Fatal(f'tarball entry {name!r} has a backslash')
-    path = PurePosixPath(name)
-    if path.is_absolute() or not path.parts or path.parts[0] != root:
+    if not name or name.startswith('/'):
         raise Fatal(f'tarball entry {name!r} is outside {root}/')
-    for part in path.parts:
-        if part in ('.', '..') or ':' in part or PureWindowsPath(part).drive:
+    raw_parts = name.rstrip('/').split('/')
+    if not raw_parts or raw_parts[0] != root:
+        raise Fatal(f'tarball entry {name!r} is outside {root}/')
+    for part in raw_parts:
+        if not part or part in ('.', '..') or ':' in part or PureWindowsPath(part).drive:
             raise Fatal(f'tarball entry {name!r} is outside {root}/')
-    return path.parts[1:]
+    return tuple(raw_parts[1:])
 
 
 def extract(tarball, root, destination):

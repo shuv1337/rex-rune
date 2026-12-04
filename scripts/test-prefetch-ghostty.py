@@ -207,6 +207,20 @@ def urllib_errors(temp):
         def read(self, *args):
             raise http.client.IncompleteRead(b'partial', 100)
 
+    class ShortResponse:
+        def __init__(self, body, declared):
+            self.chunks = [body]
+            self.headers = {'Content-Length': str(declared)}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self, *args):
+            return self.chunks.pop(0) if self.chunks else b''
+
     failures = [ConnectionResetError('reset'), http.client.RemoteDisconnected('closed'),
                 None]
     try:
@@ -218,6 +232,23 @@ def urllib_errors(temp):
                 return Response()
             prefetch.urllib.request.urlopen = opener
             raises(prefetch.Transient, lambda: prefetch.download('https://x/', temp / 'part'))
+
+        # A clean early EOF with fewer bytes than Content-Length must retry as Transient,
+        # not fail fatally on sha256 mismatch.
+        calls = 0
+
+        def short_then_full(url, timeout):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return ShortResponse(SOURCE[:3], len(SOURCE))
+            return ShortResponse(SOURCE, len(SOURCE))
+
+        prefetch.urllib.request.urlopen = short_then_full
+        work = temp / 'short-eof'
+        work.mkdir()
+        got = prefetch.fetch_tarball(LOCK, work, 2, 0, sleep=lambda _: None)
+        assert calls == 2 and got.read_bytes() == SOURCE
     finally:
         prefetch.shutil.which, prefetch.urllib.request.urlopen = which, urlopen
 
@@ -251,8 +282,10 @@ def extraction(temp):
         raises(prefetch.Fatal, lambda: prefetch.extract(tarball, ROOT_NAME, destination), text)
     assert not (temp / 'escape').exists()
 
-    assert prefetch.entry_parts(f'{ROOT_NAME}/a/./b', ROOT_NAME) == ('a', 'b')
+    assert prefetch.entry_parts(f'{ROOT_NAME}/', ROOT_NAME) == ()
+    assert prefetch.entry_parts(f'{ROOT_NAME}/a/b', ROOT_NAME) == ('a', 'b')
     for name in (f'{ROOT_NAME}\\x', f'{ROOT_NAME}/a\\b', f'{ROOT_NAME}/D:', f'{ROOT_NAME}/a:b',
+                 f'{ROOT_NAME}/a/./b', f'{ROOT_NAME}/.', f'{ROOT_NAME}/a//b',
                  f'{ROOT_NAME}/..', f'{ROOT_NAME}/a/../../x', '..', '', '/x', 'C:/x'):
         raises(prefetch.Fatal, lambda name=name: prefetch.entry_parts(name, ROOT_NAME))
 
