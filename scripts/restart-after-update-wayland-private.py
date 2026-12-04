@@ -11,17 +11,21 @@ still be running afterwards.
 
 Requires sway and Mesa software rendering. REX_BIN can override the path to the native test
 entry point. Nothing reaches the person's desktop or settings: sway and the client get their
-own HOME, XDG directories and runtime directory, no X11 display, and the folder is removed
+own HOME, XDG directories and runtime directory, no X11 display and no Xwayland, and the folder is removed
 at the end.
 """
 
 import os
+import re
 import subprocess
 import tempfile
 import time
 from pathlib import Path
 
 from restart_after_update import base_env, binary, check_all
+
+# One WAYLAND_DEBUG=client request line: "[time]  -> xdg_toplevel#45.destroy()".
+TOPLEVEL_DESTROYED = re.compile(r"^\[[^\]]*\]\s+-> xdg_toplevel#\d+\.destroy\(\)$", re.MULTILINE)
 
 
 def wait(predicate, message, seconds=10):
@@ -44,7 +48,9 @@ def main():
             path.mkdir(mode=0o700)
             env[name] = str(path)
         runtime = private / "runtime"
-        (private / "sway.conf").write_text("output HEADLESS-1 resolution 1280x800\n")
+        # No Xwayland: it would reserve a display socket in the shared /tmp/.X11-unix.
+        (private / "sway.conf").write_text(
+            "xwayland disable\noutput HEADLESS-1 resolution 1280x800\n")
         with (private / "sway.log").open("w") as log:
             sway = subprocess.Popen(
                 ["sway", "-c", str(private / "sway.conf")],
@@ -69,10 +75,10 @@ def main():
                 )
                 if sway.poll() is not None:
                     raise SystemExit(f"sway ended (exit {sway.returncode}) during a case")
-                # There is no X11 display: the client was a Wayland one, and its window's
-                # toplevel was destroyed before the process ended or was replaced.
-                if "-> xdg_toplevel" not in result.stderr or ".destroy()" not in result.stderr:
-                    raise SystemExit(f"no Wayland window was opened and destroyed:\n{result.stderr[-4000:]}")
+                # There is no X11 display: the client was a Wayland one, and it sent its
+                # window's xdg_toplevel.destroy request before the process ended or was replaced.
+                if not TOPLEVEL_DESTROYED.search(result.stderr):
+                    raise SystemExit(f"no xdg_toplevel was destroyed:\n{result.stderr[-4000:]}")
                 return result
 
             check_all(run, private, "wayland")

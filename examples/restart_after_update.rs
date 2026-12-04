@@ -58,7 +58,8 @@ fn main() -> anyhow::Result<()> {
         },
         restart,
     )?;
-    // Only a headless run or an error exit gets here, and neither restarts.
+    // Only a headless run, or a loop that ended without a quit, gets here; neither restarts.
+    // A startup or display error exits 1 inside app::run.
     anyhow::bail!("app::run returned instead of ending the process")
 }
 

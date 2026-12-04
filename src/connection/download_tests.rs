@@ -1498,6 +1498,44 @@ fn shutting_hosts_down_reaches_a_host_that_is_still_connecting() {
     drop(host);
 }
 
+#[tokio::test]
+async fn shutdown_ends_the_host_even_when_its_server_goes_at_the_same_moment() {
+    // The connection resets as Shutdown arrives: whichever the worker sees first, closing the
+    // control connection is best effort, and the worker ends without reconnecting.
+    let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    for round in 0..20 {
+        let server = tokio::spawn({
+            let listener = listener.clone();
+            async move { control(&listener, 13).await }
+        });
+        let host = HostConnection::spawn(endpoint.clone(), None, None, None, false, None);
+        let address = Arc::as_ptr(&host.model) as usize;
+        connected(&host).await;
+        let ws = server.await.unwrap();
+        ws.get_ref().set_zero_linger().unwrap();
+        drop(ws);
+        shut_down_hosts_where(|other| other == address);
+        let ended = tokio::time::timeout(Duration::from_secs(2), async {
+            while running_hosts().contains(&address) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(
+            ended.is_ok(),
+            "round {round}: the host thread is still running"
+        );
+        let again = tokio::time::timeout(Duration::from_millis(300), listener.accept()).await;
+        assert!(
+            again.is_err(),
+            "round {round}: the host reconnected after Shutdown"
+        );
+        // As at a fast exit, the connection is never dropped.
+        std::mem::forget(host);
+    }
+}
+
 async fn shut_down_during_a_transfer(end: impl FnOnce(HostConnection)) {
     let f = Fixture::new().await;
     let (id, command) = f.request(f.config());

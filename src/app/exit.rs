@@ -61,9 +61,11 @@ fn at_fast_exit() {
     }
 }
 
-/// After `App::run` returned instead of ending the process: a headless run, or an exit Rune
-/// took for an error. Ends what is left, but never restarts: the quit that asked for it did
-/// not finish.
+/// After `App::run` returned instead of ending the process: a headless tooling run, or an
+/// event loop that ended without a quit and without an error. Ends what is left, but never
+/// restarts: no quit finished. A startup or display error never gets here: `App::run`
+/// prints it and exits 1 itself, so neither this nor the fast exit's last step runs, and
+/// nothing restarts.
 pub(super) fn after_run() {
     if let Some(pending) = take() {
         pending.finish(false, end_hosts);
@@ -259,7 +261,7 @@ mod tests {
 
     #[test]
     fn a_run_that_returned_never_restarts() {
-        // Headless, or an error exit: the restart asked for is dropped, the hosts still end.
+        // A run that returned (headless): the restart asked for is dropped, the hosts still end.
         let log = Log::default();
         assert_eq!(
             finish(pending(Some("/usr/bin/rex-rune"), &log), false, &log),

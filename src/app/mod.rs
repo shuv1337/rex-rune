@@ -418,9 +418,11 @@ pub enum StartupNotice {
 }
 
 /// Runs the app until it quits, which ends the process (`exit`): Restart to finish hands the
-/// installed binary to `restart` there. Returns only from a headless run or an error exit,
-/// and never restarts then. `prepare_workspace` lets the native fixture seed a completed update
-/// before the first frame.
+/// installed binary to `restart` there. Returns only from a headless tooling run or an event
+/// loop that ended without a quit or an error (`exit::after_run`, which never restarts). On a
+/// startup or display error Rune's `App::run` prints the error and exits 1 itself: nothing
+/// here runs after it and nothing restarts. `prepare_workspace` lets the native fixture seed a
+/// completed update before the first frame.
 pub fn run(
     mut options: Options,
     recovery_notice: Option<StartupNotice>,
@@ -501,7 +503,8 @@ pub fn run(
         let mut frames = stats::FrameStats::default();
         app = app.on_frame_encoded(move |f| frames.record(f));
     }
-    // A quit ends the process inside `run` (`exit`); this returns only otherwise.
+    // A quit ends the process inside `run` (`exit`), and a startup or display error exits 1
+    // inside it too. Only a headless run, or a loop that ended on its own, returns here.
     app.run();
     exit::after_run();
     Ok(())

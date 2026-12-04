@@ -15,6 +15,7 @@ Nothing installs or runs a real client.
 """
 
 import os
+import shlex
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -72,7 +73,7 @@ def check_all(run, private, display):
     record = private / "restarted-args"
     stand_in = private / "stand-in-client"
     stand_in.write_text(
-        f"#!/bin/sh\nprintf '%s\\n' \"$@\" > '{record}'\necho 'stand-in client started'\n"
+        f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {shlex.quote(str(record))}\necho 'stand-in client started'\n"
     )
     stand_in.chmod(0o700)
     result = run(args, {"REX_RESTART_INTO": str(stand_in)})

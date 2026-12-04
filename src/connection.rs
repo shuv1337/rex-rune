@@ -2846,8 +2846,10 @@ async fn run_host(
                             commands.recv_async().await
                         }
                     } => {
-                        let Ok(mut command) = command else { control.close().await?; return Ok(true); };
-                        if matches!(command, HostCommand::Shutdown) { control.close().await?; return Ok(true); }
+                        // Closing is best effort: the Shutdown is spent, so a server already
+                        // gone must not send the worker into a reconnect.
+                        let Ok(mut command) = command else { let _ = control.close().await; return Ok(true); };
+                        if matches!(command, HostCommand::Shutdown) { let _ = control.close().await; return Ok(true); }
                         if matches!(command, HostCommand::Reconnect) { return Ok(false); }
                         if let HostCommand::Prompts(enabled) = command {
                             prompts_enabled = enabled;
