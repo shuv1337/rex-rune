@@ -70,6 +70,16 @@ jobs:
         run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
           test "$GITHUB_REF_NAME" = "v$version"
+      # The Ghostty source and Zig packages, fetched with retries before Cargo runs, as in
+      # ci.yml. A release restores no Actions cache: --fresh-cache insists on an empty Zig
+      # cache, so every package is downloaded here and checked against GHOSTTY.lock and
+      # build.zig.zon, and a dropped connection costs a retry, not the release.
+      - name: Ghostty source and Zig packages
+        env:
+          ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
+        run: |
+          python3 scripts/test-prefetch-ghostty.py
+          python3 scripts/prefetch-ghostty.py --fresh-cache
       - name: Formatting, lint, and tests
         run: |
           cargo fmt --all -- --check
