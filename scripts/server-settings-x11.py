@@ -34,7 +34,7 @@ BINARY = os.environ.get("REX_BIN", str(ROOT / "target/release/rex-rune"))
 evidence = Path.home() / ".cache/agent-ws/rex-m33-controls"
 evidence.mkdir(parents=True, exist_ok=True)
 work = Path(tempfile.mkdtemp(prefix="native-", dir=evidence))
-for tool in ("rex", "Xvfb", "openbox", "xdotool", "import", "zbarimg", "dbus-daemon"):
+for tool in ("rex", "Xvfb", "openbox", "xdotool", "import", "zbarimg", "dbus-daemon", "dbus-send"):
     assert shutil.which(tool), f"{tool} required"
 
 
@@ -82,7 +82,10 @@ for index in range(desktop.get_child_count()):
 for name in ("home", "config", "state", "runtime", "cache", "captures"):
     (work / name).mkdir(mode=0o700)
 for name in list(os.environ):
-    if name.startswith(("REX_", "HERDR_")) or name in ("DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"):
+    # AccessKit and libatspi try AT_SPI_BUS_ADDRESS before the session bus, and NO_AT_BRIDGE
+    # turns the bridge off: neither may lead away from this run's private buses.
+    if name.startswith(("REX_", "HERDR_")) or name in ("DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS",
+                                                        "AT_SPI_BUS_ADDRESS", "NO_AT_BRIDGE"):
         del os.environ[name]
 endpoints = ["unix://" + str(work / f"server-{i}.sock") for i in range(2)]
 os.environ.update(HOME=str(work / "home"), XDG_CONFIG_HOME=str(work / "config"),
@@ -298,8 +301,8 @@ try:
         words = capture(f"host-{i}-top", want=[label])
         assert label in words.splitlines(), words
         search("Server version")
-        nodes = read(f"host-{i}-version", want=[version["rex_version"]])
-        assert version["rex_version"] in [node["name"] for node in nodes], nodes
+        nodes = read(f"host-{i}-version", want=["Server version", version["rex_version"]])
+        assert fact(nodes, "Server version") == version["rex_version"], nodes
         search("Process ID")
         nodes = read(f"host-{i}-process", want=["Process ID", "Session count"])
         assert fact(nodes, "Process ID") == str(before["pid"]), nodes
@@ -435,10 +438,12 @@ try:
     search("Server")
     nodes = read("minimum-disconnected", want=["Connection"])
     assert fact(nodes, "Connection").startswith("disconnected"), nodes
-    search("Running for")
-    nodes = read("controls-no-uptime")
-    assert "Running for" not in [node["name"] for node in nodes] or not re.fullmatch(
-        r"now|[0-9]+[mhd]\b.*", fact(nodes, "Running for")), nodes
+    # The Server controls section is still there, with its Stop row, and has no running time.
+    search("Stop server")
+    nodes = read("controls-no-uptime", want=["Server controls", "Stop server"])
+    names = [node["name"] for node in nodes]
+    assert "Server controls" in names and any(name.startswith("Stop server") for name in names), names
+    assert "Running for" not in names, names
     search("Server")
     words = capture("minimum-disconnected-final", want=["Disconnected:", "last reported"])
     print("PASS uptime; Cancel/Escape preserve private sessions; confirmed Stop exits Beta; disconnected; no replacement server; Alpha unchanged", flush=True)

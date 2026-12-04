@@ -157,6 +157,9 @@ def run():
             copied("echo X11_CLIPBOARD_OK", "The rename field's copy never reached the clipboard")
             key("Escape")
             key("ctrl+shift+v")
+            # The paste reads the clipboard on its own time: run the line only once it is whole.
+            wait_for(lambda: any(line.endswith("echo X11_CLIPBOARD_OK") for line in screen(sid).splitlines()),
+                     "The paste never reached the prompt")
             key("Return")
             wait_for(lambda: "X11_CLIPBOARD_OK" in screen(sid).splitlines(),
                      "The pasted command did not run")
@@ -201,6 +204,8 @@ def run():
             copied("POINTER_COPY_OK", "The pointer selection's copy never reached the clipboard")
             text("echo ")
             key("ctrl+shift+v")
+            wait_for(lambda: any(line.endswith("echo POINTER_COPY_OK") for line in screen(sid).splitlines()),
+                     "The pointer copy's paste never reached the prompt")
             key("Return")
             # With no tailnet to list, the only row is the endpoint form.
             command("Add host")

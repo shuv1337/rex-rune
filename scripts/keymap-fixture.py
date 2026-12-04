@@ -13,6 +13,10 @@ import sys
 import tempfile
 import time
 
+# The shared helper beside this script, also under `python3 -P` or runpy.
+SCRIPTS = Path(__file__).resolve().parent
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
 import rex_probe
 
 ROOT = Path(__file__).resolve().parents[1]

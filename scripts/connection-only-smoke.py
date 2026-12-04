@@ -9,8 +9,13 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import tempfile
 
+# The shared helper beside this script, also under `python3 -P` or runpy.
+SCRIPTS = Path(__file__).resolve().parent
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
 import rex_probe
 
 
