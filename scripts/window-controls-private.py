@@ -33,9 +33,12 @@ import sys
 import tempfile
 import time
 
+SCRIPTS = Path(__file__).resolve().parent
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
 from private_xvfb import start_xvfb
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = SCRIPTS.parent
 BINARY = os.environ.get("REX_BIN", str(ROOT / "target/debug/rex-rune"))
 VPTR = os.environ.get("REX_VPTR", str(ROOT / "tools/vptr/target/release/vptr"))
 

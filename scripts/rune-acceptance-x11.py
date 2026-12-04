@@ -27,9 +27,13 @@ default does.
 import json, os, re, shlex, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 
+# Callers such as tests/private/session-bus-loss-x11.py load this file by path.
+SCRIPTS = Path(__file__).resolve().parent
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
 from private_xvfb import start_xvfb
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = SCRIPTS.parent
 BIN = os.environ.get("REX_BIN", str(ROOT / "target/debug/rex-rune"))
 OUT = Path(os.environ.get("REX_CAPTURE_OUT", Path(tempfile.gettempdir()) / "rex-rune-acceptance"))
 SHELL = {"block": {"flavor": "com.superlogical.terminal.shell"}}

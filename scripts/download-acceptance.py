@@ -54,9 +54,12 @@ import tempfile
 import threading
 import time
 
+SCRIPTS = Path(__file__).resolve().parent
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
 from private_xvfb import start_xvfb
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = SCRIPTS.parent
 APP = os.environ.get("REX_BIN", str(ROOT / "target/release/rex-rune"))
 REX = shutil.which("rex")
 REX12 = os.environ.get("REX12_BIN") or str(Path.home() / ".cache/agent-ws/rex-preview14/bin/rex")

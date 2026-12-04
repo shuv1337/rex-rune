@@ -12,12 +12,16 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
+import sys
 import tempfile
 import time
 
+SCRIPTS = Path(__file__).resolve().parent
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
 from private_xvfb import start_xvfb
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = SCRIPTS.parent
 # Layout the pointer steps assume, pinned into the client's private workspace.json rather than
 # inherited from its defaults: the toolbar is 52 pt, a single pane is full-bleed with no header
 # row (pinned; by default it has one), and the grid

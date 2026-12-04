@@ -7,9 +7,12 @@ native GTK window menu (Openbox does not advertise that protocol).
 import os, re, subprocess, sys, tempfile, time
 from pathlib import Path
 
+SCRIPTS = Path(__file__).resolve().parent
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
 from private_xvfb import start_xvfb
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = SCRIPTS.parent
 BIN = Path(os.environ.get("SPIKE_BIN", ROOT / "target/debug/examples/chrome_spike"))
 WM = os.environ.get("SPIKE_WM", "openbox")
 assert WM in ("openbox", "xfwm4")

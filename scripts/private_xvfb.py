@@ -73,4 +73,5 @@ def start_xvfb(size, *, failure="Xvfb did not start", **popen_options):
             if process is not None and not ready:
                 _stop(process)
 
-    raise AssertionError(f"{failure}: no ready display in :{FIRST_DISPLAY}..:{LAST_DISPLAY}")
+    raise AssertionError(f"{failure}: no ready display in :{FIRST_DISPLAY}..:{LAST_DISPLAY}"
+                         f" (launch attempts: {attempts})")

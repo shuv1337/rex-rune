@@ -12,6 +12,7 @@ Covers:
   - a constructor that fails part-way releases the Xvfb and stub directory it already made;
   - the Xvfb helper skips occupied high displays, retries collisions, and releases failed starts;
   - fixture scripts route Xvfb readiness through the shared helper;
+  - the shared Desktop can be loaded by a script outside scripts/;
   - `floating-layers-private.py` gives itself a private XDG_DATA_HOME instead of inheriting
     the caller's, and still removes its run root when a tool is missing.
 
@@ -27,6 +28,7 @@ from pathlib import Path
 import runpy
 import shutil
 import subprocess
+import sys
 import tempfile
 from unittest.mock import patch
 
@@ -43,6 +45,23 @@ def load(name):
 
 
 accept = load('rune-acceptance-x11')
+
+
+def check_desktop_import_from_outside_scripts():
+    subprocess.run([sys.executable, '-IB', '-c', """
+import importlib.util
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+assert str(path.parent) not in sys.path
+spec = importlib.util.spec_from_file_location('accept', path)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+assert callable(module.Desktop)
+assert module.start_xvfb is sys.modules['private_xvfb'].start_xvfb
+""", str(ROOT / 'scripts/rune-acceptance-x11.py')],
+                   cwd=ROOT / 'tests/private', check=True, timeout=10)
 
 
 class Process:
@@ -341,6 +360,7 @@ def check_xvfb_exhaustion_releases_every_attempt():
             private_xvfb.start_xvfb('640x480x24')
         except AssertionError as error:
             assert 'no ready display' in str(error), error
+            assert f'launch attempts: {private_xvfb.MAX_ATTEMPTS}' in str(error), error
         else:
             raise AssertionError('exhausted Xvfb attempts must fail')
     assert len(attempts) == private_xvfb.MAX_ATTEMPTS
@@ -453,6 +473,7 @@ def check_float_fixture_supplies_its_own_data_directory():
 
 
 def main():
+    check_desktop_import_from_outside_scripts()
     check_close_keeps_reaped_handles_for_its_borrowers()
     check_every_borrower_reaches_its_remaining_cleanup()
     check_timeout_kill_is_waited_for()
