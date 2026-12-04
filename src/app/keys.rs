@@ -204,7 +204,7 @@ pub fn option_composed(payload: &mut Value) {
     });
 }
 
-/// Explicit, layout-free pane.send_key: use the regular payload builder for both edges,
+/// Layout-free key press and release: use the regular payload builder for both edges,
 /// never a US shifted-character table. Physical spellings carry no invented text.
 pub fn synthesize(spelling: &str) -> Option<[Value; 2]> {
     use rex_rune::keymap::{Chord, Key as K};

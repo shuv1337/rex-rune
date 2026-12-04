@@ -64,7 +64,11 @@ Preferences are stored as JSON in `$XDG_CONFIG_HOME/rex-rune/workspace.json`
   terminal theme yourself (`terminal_theme_chosen`) and whether this client has
   ever declared one (`terminal_theme_declared`);
 - interface zoom (`ui_scale`), the corner notices appear in (`notice_position`),
-  the activity and notification choices (`notifications`), the Activity popup's
+  and the prompt cool-down (`prompt_cancel_cooldown`, on by default and omitted
+  when on). Set it to `false` or turn off **Prompt cool-down** in Settings →
+  Interface → Prompts to skip the 10-second per-host wait after cancelling a
+  script prompt;
+- the activity and notification choices (`notifications`), the Activity popup's
   last view (`activity_view`: `"session"` or `"priority"`, the default, omitted
   when saved), the tabs muted on this client (`muted_tabs`), automatic update
   checks (`updates.check`, default `true`), automatic installation for eligible

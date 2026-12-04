@@ -8,6 +8,8 @@ mod activity_chip_capture_tests;
 mod activity_chip_tests;
 #[path = "activity_list_tests.rs"]
 mod activity_list_tests;
+#[path = "alternate_scroll_tests.rs"]
+mod alternate_scroll_tests;
 #[path = "bindings_integration_tests.rs"]
 mod bindings_integration_tests;
 #[path = "command_tests.rs"]

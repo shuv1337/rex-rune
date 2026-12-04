@@ -823,6 +823,37 @@ impl Term {
         self.send(Command::Mouse(payload));
     }
 
+    /// Route whole wheel lines to the program or local history. Shift always stays local.
+    pub fn scroll_wheel(&mut self, at: (u16, u16), lines: i32, shift: bool) {
+        if lines == 0 {
+            return;
+        }
+        if !shift && self.status().live {
+            if self.tracking() {
+                self.send_wheel(at, lines);
+                return;
+            }
+            if self
+                .frame
+                .as_ref()
+                .is_some_and(|f| f.alt_screen && f.alternate_scroll)
+            {
+                let key = if lines < 0 { "up" } else { "down" };
+                if let Some(payloads) = keys::synthesize(key) {
+                    // Use ordinary key input so server bindings and terminal key modes apply.
+                    // Match the mouse-report limit for a single large wheel event.
+                    for _ in 0..lines.unsigned_abs().min(8) {
+                        for payload in &payloads {
+                            self.send(Command::Key(payload.clone()));
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        self.send(Command::Scroll(lines as isize));
+    }
+
     /// A wheel turn of whole lines at a cell: negative scrolls up, positive down.
     pub fn send_wheel(&mut self, at: (u16, u16), lines: i32) {
         let step = lines.signum();

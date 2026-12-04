@@ -398,6 +398,9 @@ impl Workspace {
     }
 
     fn prompt_in_cooldown(&self, host: HostId, now: Instant) -> bool {
+        if !self.settings.prompt_cancel_cooldown {
+            return false;
+        }
         self.prompts
             .cooldowns
             .get(&host)
@@ -907,7 +910,7 @@ impl Workspace {
     }
 
     /// Cancel the open prompt (Escape, Cancel button, close-X): sends `Cancelled`, records
-    /// the 10-second per-host cool-down, removes the prompt from the queue, and closes it.
+    /// the 10-second per-host cool-down if enabled, removes the prompt, and closes it.
     pub fn cancel_open_prompt(&mut self, tx: Option<&mut Tx>) {
         self.cancel_open_prompt_at(tx, Instant::now());
     }
@@ -935,9 +938,13 @@ impl Workspace {
                 true
             }
         });
-        self.prompts
-            .cooldowns
-            .insert(open_key.host, now + CANCEL_COOLDOWN);
+        if self.settings.prompt_cancel_cooldown {
+            self.prompts
+                .cooldowns
+                .insert(open_key.host, now + CANCEL_COOLDOWN);
+        } else {
+            self.prompts.cooldowns.remove(&open_key.host);
+        }
         if found
             && let Some(host_index) = self.host_index(open_key.host)
             && self.hosts[host_index].model.connected

@@ -38,7 +38,7 @@ program so it can handle its own selection.
 | Ctrl Shift X | Enter Vim copy mode on the focused pane (local scrollback navigation, visual selection, `/` and `?` search, and yank) | `pane.copy_mode` |
 | Ctrl Shift F | Search the focused terminal's screen and scrollback | `client.search` |
 | Ctrl Shift R | Resume the focused terminal's data stream | `pane.reconnect` |
-| Shift PageUp / PageDown, wheel | Scroll local history | `pane.scroll`, `{"lines":-20}` / `{"lines":20}` (wheel is pointer input) |
+| Shift PageUp / PageDown, wheel, Shift+wheel | Scroll local history. Use plain wheel on the primary screen when mouse reporting is off, or Shift+wheel to keep scrolling locally on the alternate screen or while mouse reporting is on. | `pane.scroll`, `{"lines":-20}` / `{"lines":20}` (wheel is pointer input) |
 | Ctrl + / Ctrl − / Ctrl 0 | Enlarge / shrink / reset the whole interface | `client.zoom.in` / `client.zoom.out` / `client.zoom.reset` |
 
 These are the client defaults on Linux and Windows; [on macOS they are on the

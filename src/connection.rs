@@ -4061,19 +4061,11 @@ fn fail_copy_mode(
     });
 }
 
-fn sample_echo_facts<E>(
-    rtt: &Rtt,
-    frame: &mut Frame,
-    position: u64,
-    ack: u64,
-    screen: impl FnOnce() -> Result<ghostty_vt::screen::Screen, E>,
-) -> Result<(), E> {
+fn sample_echo_facts(rtt: &Rtt, frame: &mut Frame, position: u64, ack: u64) {
     if rtt.enabled() {
-        frame.alt_screen = screen()? == ghostty_vt::screen::Screen::Alternate;
         frame.output_position = position;
         frame.acked_input = ack;
     }
-    Ok(())
 }
 
 async fn run_data(
@@ -4338,7 +4330,7 @@ async fn run_data(
                             let mut frame = renderer.frame(terminal)?;
                             frame.viewport_active = terminal.is_viewport_active()?;
                             if frame.viewport_active { prompt_anchor = false; }
-                            sample_echo_facts(&rtt, &mut frame, stream.received, output_ack, || terminal.active_screen())?;
+                            sample_echo_facts(&rtt, &mut frame, stream.received, output_ack);
                             frame.prompt_anchor = prompt_anchor;
                             frame.selection_revision = selection_revision;
                             frame.copy = match copy_mode.view(terminal) {

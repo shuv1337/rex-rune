@@ -272,6 +272,9 @@ pub struct Settings {
     pub terminal_theme_declared: bool,
     /// Prefer foreground program and directory over shell-set titles. Display only.
     pub generated_titles: bool,
+    /// Wait 10 s after a cancelled script prompt before another may auto-open.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub prompt_cancel_cooldown: bool,
     /// Tabs muted from their menu, until unmuted or closed.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub muted_tabs: Vec<MutedTab>,
@@ -338,6 +341,7 @@ impl Default for Settings {
             terminal_theme_chosen: false,
             terminal_theme_declared: false,
             generated_titles: false,
+            prompt_cancel_cooldown: true,
             muted_tabs: Vec::new(),
             recent_paths: HashMap::new(),
             recorded_shortcuts: recorded::Recorded::default(),
@@ -1311,6 +1315,51 @@ mod tests {
 
     fn on_disk(path: &Path) -> Value {
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn prompt_cancel_cooldown_defaults_on_and_round_trips() {
+        let mut settings: Settings = serde_json::from_str("{}").unwrap();
+        assert!(settings.prompt_cancel_cooldown);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+
+        settings.prompt_cancel_cooldown = false;
+        settings.save(&path).unwrap();
+        let mut settings = Settings::load(&path).unwrap();
+        assert!(!settings.prompt_cancel_cooldown);
+        assert_eq!(on_disk(&path)["prompt_cancel_cooldown"], false);
+
+        settings.prompt_cancel_cooldown = true;
+        settings.save(&path).unwrap();
+        assert!(Settings::load(&path).unwrap().prompt_cancel_cooldown);
+        assert!(on_disk(&path).get("prompt_cancel_cooldown").is_none());
+    }
+
+    #[test]
+    fn merged_prompt_cancel_cooldown_reset_omits_key_and_keeps_other_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        std::fs::write(&path, r#"{"from_the_future":{"x":1}}"#).unwrap();
+        let mut settings = Settings::load(&path).unwrap();
+        settings.prompt_cancel_cooldown = false;
+        settings.save_merged(&path).unwrap();
+        let mut settings = Settings::load(&path).unwrap();
+        assert!(!settings.prompt_cancel_cooldown);
+        assert_eq!(on_disk(&path)["prompt_cancel_cooldown"], false);
+
+        let mut other = Settings::load(&path).unwrap();
+        other.sidebar_open = true;
+        other.save_merged(&path).unwrap();
+
+        settings.prompt_cancel_cooldown = true;
+        settings.save_merged(&path).unwrap();
+        let saved = on_disk(&path);
+        assert!(saved.get("prompt_cancel_cooldown").is_none());
+        assert_eq!(saved["from_the_future"], json!({"x": 1}));
+        let reloaded = Settings::load(&path).unwrap();
+        assert!(reloaded.prompt_cancel_cooldown);
+        assert!(reloaded.sidebar_open);
     }
 
     #[test]
