@@ -98,6 +98,20 @@ jobs:
         with:
           persist-credentials: false
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+      # ghostty-vt builds even without default features. The Linux job's Zig packages,
+      # restored only (Linux saves them on master under the same key), then the prefetch.
+      - name: Restore Zig packages
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/zig-global-cache/p
+            ${{ runner.temp }}/ghostty-prefetch/*.tar.gz
+          key: zig-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'mise.toml') }}
+          restore-keys: zig-${{ runner.os }}-${{ runner.arch }}-
+      - name: Ghostty source and Zig packages
+        env:
+          ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
+        run: python3 scripts/prefetch-ghostty.py
       - name: Provision sshd binary without installing or starting a service
         run: |
           if ! command -v sshd >/dev/null; then

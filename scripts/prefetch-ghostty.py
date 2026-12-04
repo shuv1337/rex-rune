@@ -30,9 +30,10 @@ Standard library only; runs on Linux, macOS and Windows (from Git Bash or PowerS
 """
 import argparse
 import hashlib
+import http.client
 import json
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
 import subprocess
@@ -155,8 +156,10 @@ def download(url, destination):
         with urllib.request.urlopen(url, timeout=DOWNLOAD_TIMEOUT) as response:
             with open(destination, 'wb') as file:
                 shutil.copyfileobj(response, file)
-    except OSError as error:  # URLError, HTTPError, timeouts and resets are all OSErrors.
-        raise Transient(str(error)) from error
+    # URLError, HTTPError, timeouts and resets are OSErrors; a stream cut short
+    # (IncompleteRead) is an HTTPException.
+    except (OSError, http.client.HTTPException) as error:
+        raise Transient(str(error) or type(error).__name__) from error
 
 
 def fetch_tarball(lock, work_dir, attempts, delay, fetch=download, sleep=time.sleep):
@@ -172,7 +175,11 @@ def fetch_tarball(lock, work_dir, attempts, delay, fetch=download, sleep=time.sl
     def attempt():
         if partial.exists():
             partial.unlink()
-        fetch(lock['url'], partial)
+        try:
+            fetch(lock['url'], partial)
+        except Transient:
+            partial.unlink(missing_ok=True)
+            raise
         actual = sha256_file(partial)
         if actual != lock['sha256']:
             partial.unlink()
@@ -181,6 +188,23 @@ def fetch_tarball(lock, work_dir, attempts, delay, fetch=download, sleep=time.sl
     retry(attempt, attempts, delay, f'downloading {lock["url"]}', sleep=sleep)
     os.replace(partial, tarball)
     return tarball
+
+
+def entry_parts(name, root):
+    """The path components of a tarball entry below `root`, or `Fatal`.
+
+    Names are checked on every platform as Windows would read them too: a backslash, a
+    drive (`C:`) or any other colon, `.` or `..` is refused, not just a leading `/`.
+    """
+    if '\\' in name:
+        raise Fatal(f'tarball entry {name!r} has a backslash')
+    path = PurePosixPath(name)
+    if path.is_absolute() or not path.parts or path.parts[0] != root:
+        raise Fatal(f'tarball entry {name!r} is outside {root}/')
+    for part in path.parts:
+        if part in ('.', '..') or ':' in part or PureWindowsPath(part).drive:
+            raise Fatal(f'tarball entry {name!r} is outside {root}/')
+    return path.parts[1:]
 
 
 def extract(tarball, root, destination):
@@ -192,18 +216,18 @@ def extract(tarball, root, destination):
     if destination.exists():
         shutil.rmtree(destination)
     destination.mkdir(parents=True)
+    inside = destination.resolve()
     with tarfile.open(tarball, 'r:gz') as archive:
         for member in archive:
-            path = PurePosixPath(member.name)
-            if path.is_absolute() or '..' in path.parts or not path.parts \
-                    or path.parts[0] != root:
-                raise Fatal(f'tarball entry {member.name!r} is outside {root}/')
+            relative = entry_parts(member.name, root)
             if not (member.isfile() or member.isdir()):
                 raise Fatal(f'tarball entry {member.name!r} is not a file or directory')
-            relative = path.parts[1:]
             if not relative:
                 continue
             target = destination.joinpath(*relative)
+            resolved = target.resolve()
+            if os.path.commonpath([inside, resolved]) != str(inside):
+                raise Fatal(f'tarball entry {member.name!r} is outside {root}/')
             if member.isdir():
                 target.mkdir(parents=True, exist_ok=True)
                 continue

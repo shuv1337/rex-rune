@@ -7,6 +7,8 @@ use std::sync::{
 
 /// How long the loopback server waits for each request before it gives up on its own.
 const SERVE_DEADLINE: Duration = Duration::from_secs(30);
+/// How often the loopback server looks for a stop while it waits.
+const SERVE_POLL: Duration = Duration::from_millis(10);
 
 /// A loopback HTTP server that answers one request with each body, in order.
 ///
@@ -72,26 +74,55 @@ fn serve(bodies: Vec<Vec<u8>>) -> Server {
                                 served + 1
                             ));
                         }
-                        std::thread::sleep(Duration::from_millis(5));
+                        std::thread::sleep(SERVE_POLL);
                     }
                     Err(error) => return Err(format!("accept failed: {error}")),
                 }
             };
-            let answer = (|| -> io::Result<()> {
+            // Short reads, so a client that connected and then went quiet cannot hold
+            // `finish` or a drop for the whole deadline.
+            let answer = (|| -> io::Result<bool> {
                 stream.set_nonblocking(false)?;
-                stream.set_read_timeout(Some(SERVE_DEADLINE))?;
+                stream.set_read_timeout(Some(SERVE_POLL))?;
+                stream.set_write_timeout(Some(SERVE_DEADLINE))?;
+                let deadline = Instant::now() + SERVE_DEADLINE;
                 let mut request = [0; 4096];
-                if stream.read(&mut request)? == 0 {
-                    return Err(io::Error::other("empty request"));
+                loop {
+                    match stream.read(&mut request) {
+                        Ok(0) => return Err(io::Error::other("empty request")),
+                        Ok(_) => break,
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            if stopped.load(Ordering::SeqCst) {
+                                return Ok(false);
+                            }
+                            if Instant::now() >= deadline {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    format!("no request within {SERVE_DEADLINE:?}"),
+                                ));
+                            }
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
                 write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 )?;
-                stream.write_all(&body)
+                stream.write_all(&body)?;
+                Ok(true)
             })();
-            answer.map_err(|error| format!("request {} of {expected}: {error}", served + 1))?;
+            match answer {
+                Ok(true) => {}
+                Ok(false) => return Ok(served),
+                Err(error) => return Err(format!("request {} of {expected}: {error}", served + 1)),
+            }
         }
         Ok(expected)
     });
@@ -141,6 +172,26 @@ fn the_loopback_server_stops_promptly_when_requests_never_arrive() {
     let start = Instant::now();
     drop(serve(vec![b"a".to_vec()]));
     assert!(start.elapsed() < Duration::from_secs(5));
+
+    // Nor does a client that connected and then sent nothing hold it for the deadline.
+    for finish in [true, false] {
+        let server = serve(vec![b"a".to_vec()]);
+        let idle = std::net::TcpStream::connect(server.base.trim_start_matches("http://")).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let start = Instant::now();
+        if finish {
+            let error = server.finish().unwrap_err();
+            assert!(error.contains("answered 0 of 1"), "{error}");
+        } else {
+            drop(server);
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+        drop(idle);
+    }
 }
 
 /// When `TMPDIR` runs through a symlink (`~/.cache/agent-ws` to another disk, say), the

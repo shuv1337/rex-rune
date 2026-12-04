@@ -7,6 +7,7 @@ output on any platform in well under a second. Every file is made inside this pr
 `TemporaryDirectory`, which is removed before exit.
 """
 import hashlib
+import http.client
 import importlib.util
 import io
 import json
@@ -183,6 +184,43 @@ def tarball_download(temp):
            'GHOSTTY.lock pins')
     assert len(fetches) == 1 and list(work.iterdir()) == []
 
+    # A download that fails every time leaves no partial file behind.
+    fetches.clear()
+    raises(prefetch.Fatal,
+           lambda: prefetch.fetch_tarball(LOCK, work, 3, 0, served(SOURCE, failures=9),
+                                          sleep=lambda _: None),
+           'failed after 3 attempts')
+    assert len(fetches) == 3 and list(work.iterdir()) == [], list(work.iterdir())
+
+
+def urllib_errors(temp):
+    """Without curl, a stream cut short (not an OSError) is retried like a reset."""
+    which, urlopen = prefetch.shutil.which, prefetch.urllib.request.urlopen
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self, *args):
+            raise http.client.IncompleteRead(b'partial', 100)
+
+    failures = [ConnectionResetError('reset'), http.client.RemoteDisconnected('closed'),
+                None]
+    try:
+        prefetch.shutil.which = lambda name: None
+        for failure in failures:
+            def opener(url, timeout, failure=failure):
+                if failure is not None:
+                    raise failure
+                return Response()
+            prefetch.urllib.request.urlopen = opener
+            raises(prefetch.Transient, lambda: prefetch.download('https://x/', temp / 'part'))
+    finally:
+        prefetch.shutil.which, prefetch.urllib.request.urlopen = which, urlopen
+
 
 def extraction(temp):
     tarball = temp / 'source.tar.gz'
@@ -200,6 +238,10 @@ def extraction(temp):
         ('outside', [('other/build.zig', b'', tarfile.REGTYPE)], 'outside'),
         ('parent', [(f'{ROOT_NAME}/../escape', b'', tarfile.REGTYPE)], 'outside'),
         ('absolute', [(f'/{ROOT_NAME}/x', b'', tarfile.REGTYPE)], 'outside'),
+        ('backslash', [(f'{ROOT_NAME}/sub\\..\\..\\escape', b'', tarfile.REGTYPE)],
+         'backslash'),
+        ('drive', [(f'{ROOT_NAME}/C:/escape', b'', tarfile.REGTYPE)], 'outside'),
+        ('drive-relative', [(f'{ROOT_NAME}/C:escape', b'', tarfile.REGTYPE)], 'outside'),
         ('link', [(f'{ROOT_NAME}/link', None, tarfile.SYMTYPE)], 'not a file'),
         ('fifo', [(f'{ROOT_NAME}/fifo', None, tarfile.FIFOTYPE)], 'not a file'),
         ('no build.zig', [(f'{ROOT_NAME}/README', b'', tarfile.REGTYPE)], 'no '),
@@ -208,6 +250,11 @@ def extraction(temp):
         tarball.write_bytes(archive(entries))
         raises(prefetch.Fatal, lambda: prefetch.extract(tarball, ROOT_NAME, destination), text)
     assert not (temp / 'escape').exists()
+
+    assert prefetch.entry_parts(f'{ROOT_NAME}/a/./b', ROOT_NAME) == ('a', 'b')
+    for name in (f'{ROOT_NAME}\\x', f'{ROOT_NAME}/a\\b', f'{ROOT_NAME}/D:', f'{ROOT_NAME}/a:b',
+                 f'{ROOT_NAME}/..', f'{ROOT_NAME}/a/../../x', '..', '', '/x', 'C:/x'):
+        raises(prefetch.Fatal, lambda name=name: prefetch.entry_parts(name, ROOT_NAME))
 
 
 def zig_fetch(temp):
@@ -252,7 +299,7 @@ def main():
     zig_options()
     retries_and_backoff()
     with tempfile.TemporaryDirectory() as temp:
-        for check in (tarball_download, extraction, zig_fetch, github_env):
+        for check in (tarball_download, urllib_errors, extraction, zig_fetch, github_env):
             folder = Path(temp) / check.__name__
             folder.mkdir()
             check(folder)
