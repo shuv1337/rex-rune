@@ -15,7 +15,7 @@ impl El {
     /// Opt a disabled control (and its descendants) out of
     /// [`Cx::disabled_cursor`](crate::Cx::disabled_cursor) and
     /// [`Cx::press_cursor`](crate::Cx::press_cursor)'s disabled-control arrow stop, so the cursor
-    /// of what it sits in (including an enclosing row's `Cx::press_cursor`) shows through. An
+    /// of what it sits in—including an enclosing row's `Cx::press_cursor`—shows through. An
     /// explicit [`El::cursor`] set on the control itself still wins.
     ///
     /// ```

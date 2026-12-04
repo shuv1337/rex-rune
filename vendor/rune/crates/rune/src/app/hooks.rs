@@ -536,7 +536,7 @@ impl<S: 'static> App<S> {
     /// First-frame readiness, once per native creation.
     ///
     /// Runs at the first `AboutToWait` after the launch turn submits the window's first frame
-    /// (or on Windows, in the idle turn right after), **not** when the first pixels reach the
+    /// (or on Windows, in the idle turn right after) — **not** when the first pixels reach the
     /// display. To run code once a frame is actually confirmed on screen by the compositor or
     /// display system, use [`Tx::after_presented`](crate::Tx::after_presented) or
     /// [`App::on_frame_presented`](Self::on_frame_presented).

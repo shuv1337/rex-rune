@@ -375,7 +375,7 @@ impl<S> Cx<S> {
     #[inline(always)]
     pub fn press_cursor(&mut self, cursor: crate::el::Cursor) { self.core.press_cursor(cursor); }
     /// The cursor a disabled control shows when it sets no [`El::cursor`](crate::El::cursor) of
-    /// its own, for example `Cursor::NotAllowed`. Applies to any live, visible control (a control
+    /// its own—for example `Cursor::NotAllowed`. Applies to any live, visible control (a control
     /// role such as `button`, `link`, `tab`, `checkbox`, `switch`, `radio`, `combobox`,
     /// `option`, `menuitem`, `menuitemcheckbox`, `menuitemradio`, `slider`, `spinbutton`,
     /// `textbox`, `searchbox`, `treeitem`, or `gridcell`, an element with a press or drag

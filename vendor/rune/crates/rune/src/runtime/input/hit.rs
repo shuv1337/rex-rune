@@ -539,7 +539,7 @@ impl RuntimeCore {
 
     /// The element under (x, y) that chooses the pointer's cursor: the topmost live, allowed hit
     /// target painted above any primary target that sets a cursor (itself or on an ancestor not
-    /// also enclosing the primary target), else the topmost primary target, or a live, visible
+    /// also enclosing the primary target), else the topmost primary target—or a live, visible
     /// disabled control painted above it when [`Cx::disabled_cursor`] applies or the control sets
     /// an explicit [`El::cursor`].
     pub(in crate::runtime) fn cursor_target(&self, x: f32, y: f32) -> Option<usize> {
