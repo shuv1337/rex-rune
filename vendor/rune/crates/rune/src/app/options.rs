@@ -571,6 +571,52 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Customizes the `wgpu::Limits` requested for GPU devices created from here on, process-wide
+    /// (see [`crate::set_gpu_limits`]).
+    ///
+    /// `modify(adapter, limits)` starts from Rune's baseline limits; results are clamped to
+    /// `[runes_own, adapter]` with feature-gated limits guarded by `required_features`. Restarts
+    /// or discards any prewarmed or parked device so windows and overlays get the new limits.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("CAD", (640.0, 480.0), || (), |_, _| el()))
+    ///     .gpu_limits(|adapter, limits| {
+    ///         limits.max_texture_array_layers = adapter.max_texture_array_layers;
+    ///     })
+    ///     .run();
+    /// ```
+    pub fn gpu_limits(
+        self,
+        modify: impl Fn(&wgpu::Limits, &mut wgpu::Limits) + Send + Sync + 'static,
+    ) -> Self {
+        crate::render::set_gpu_limits(modify);
+        self
+    }
+
+    /// Sets the preferred GPU power class (`wgpu::PowerPreference`) for adapters chosen from now
+    /// on, process-wide (see [`crate::set_gpu_power_preference`]).
+    ///
+    /// Without a call (or with [`wgpu::PowerPreference::None`]), Rune keeps its default automatic
+    /// selection (compositor device, primary display GPU, then `LowPower` on native; browser
+    /// default on the web). Passing [`wgpu::PowerPreference::HighPerformance`] or
+    /// [`wgpu::PowerPreference::LowPower`] applies right after `WGPU_ADAPTER_NAME` and
+    /// `WGPU_POWER_PREF` so users can still override it, and restarts or discards any prewarmed or
+    /// parked device built under a different preference.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el, wgpu};
+    ///
+    /// App::new(AppSpec::new("CAD", (640.0, 480.0), || (), |_, _| el()))
+    ///     .gpu_power_preference(wgpu::PowerPreference::HighPerformance)
+    ///     .run();
+    /// ```
+    pub fn gpu_power_preference(self, preference: wgpu::PowerPreference) -> Self {
+        crate::render::set_gpu_power_preference(preference);
+        self
+    }
+
     /// Sets how many idle worker threads Rune's shared native task pool keeps alive indefinitely
     /// (default `2`).
     ///

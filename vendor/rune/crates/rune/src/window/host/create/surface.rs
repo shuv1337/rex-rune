@@ -142,11 +142,11 @@ impl Host {
         w.damage.reset();
         #[cfg(target_os = "windows")]
         {
-            w.native.video_layers.hold_premultiplied(
-                !transparent
-                    && handover::vrr_guard(gpu.adapter.get_info().vendor)
-                    && w.config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied,
-            );
+            w.native.video_layers.hold_premultiplied(handover::hold_premultiplied(
+                transparent,
+                gpu.adapter.get_info().vendor,
+                w.config.alpha_mode,
+            ));
             w.native.slot.reset();
             w.native.dxgi_present.reset();
             w.native.mode.rebind();
@@ -155,6 +155,7 @@ impl Host {
         {
             w.native.present = present;
             w.native.prime.stop();
+            w.reset_launch_display();
             w.note_surface_configured();
         }
         *self.gpu_pool.borrow_mut() = Arc::downgrade(&gpu);

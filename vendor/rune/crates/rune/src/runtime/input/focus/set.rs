@@ -51,9 +51,8 @@ impl RuntimeCore {
                     let f = if within { h.on_focus_within_change.clone() } else { h.on_focus_change.clone() }?;
                     Some((f, super::super::action::nodes_local_only(nodes, idx)))
                 };
-                self.tree.nodes.iter().enumerate()
-                    .find(|&(i, n)| n.path == path && (allow_old || old_nodes.is_some() || !self.subtree_exiting(i)))
-                    .and_then(|(i, _)| pick(&self.tree.nodes, i))
+                self.tree.find_path(path, |i| allow_old || old_nodes.is_some() || !self.subtree_exiting(i))
+                    .and_then(|i| pick(&self.tree.nodes, i))
                     .or_else(|| {
                         allow_old.then(|| {
                             let old = old_nodes?;
@@ -251,8 +250,9 @@ impl RuntimeCore {
     ///   hands its selection to the neighbour.
     ///
     /// Without a rescue focus fell to nothing: a screen reader went back to the window and Tab
-    /// started over at its top. A modal's own focus is left to the modal machine, which returns
-    /// it where it was.
+    /// started over at its top. Windows that want focus to end with the control that held it can
+    /// opt out with [`Cx::no_focus_rescue`](crate::Cx::no_focus_rescue). A modal's own focus is
+    /// left to the modal machine, which returns it where it was.
     pub(super) fn focus_fallback(&self, nodes: &[Node]) -> Option<String> {
         // A field that Escape blurred and that then closed (a comment box cancelled, gone once
         // its exit ends) counts as focused: the keyboard was on it, and nothing took focus since.

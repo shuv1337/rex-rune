@@ -32,6 +32,9 @@ pub(in crate::window) struct Native {
     pub(in crate::window) media_keys: Option<crate::input::media_keys::MediaKeys>,
     /// The new window's first frames, which may draw before AppKit reports it on screen.
     pub(in crate::window) prime: Prime,
+    /// Tracks whether the launch window's first drawable has reached the display, triggering one
+    /// immediate uncover redraw if a pre-order-in drawable was skipped or has not displayed yet.
+    pub(in crate::window) launch_display: super::LaunchDisplay,
     pub(in crate::window) launch_drawables: super::LaunchDrawables,
     /// Whether the layer's `drawableSize` was shrunk to `1×1` while hidden.
     pub(in crate::window) hidden_drawable: super::HiddenDrawable,
@@ -114,6 +117,11 @@ pub(in crate::window) struct Native {
     /// `App::float_on_open`: holds fixed size limits until the first paint after the first
     /// frame's compositor callback (`chrome::float_on_open`).
     pub(in crate::window) float_on_open: crate::window::chrome::float_on_open::State,
+    /// Whether this window opened without native decorations so Rune draws its caption buttons
+    /// and interior resize bands (`titlebar::linux::choose`), decided once at window creation.
+    pub(in crate::window) own_frame: bool,
+    /// Last `titlebar::linux::desktop_layout_generation()` synced into this window's caption.
+    pub(in crate::window) desktop_layout_gen: std::cell::Cell<u64>,
 }
 
 #[cfg(target_os = "windows")]

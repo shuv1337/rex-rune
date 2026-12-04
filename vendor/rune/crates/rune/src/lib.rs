@@ -191,6 +191,7 @@ pub use el::Phase;
 pub use el::PillStyle;
 pub use el::PointerEvent;
 pub use el::PointerPress;
+pub use el::PressActivation;
 pub use el::RadialRadius;
 pub use el::ScrollFade;
 pub use el::ScrollSpec;
@@ -251,6 +252,9 @@ pub use frame::profile::PHASES;
 pub use frame::profile::ThreadCpuMark;
 #[cfg(feature = "frame-profile")]
 #[doc(hidden)]
+pub use frame::profile::take_frame_allocations;
+#[cfg(feature = "frame-profile")]
+#[doc(hidden)]
 pub use frame::profile::take_frame_phases;
 pub use frame::profile::thread_cpu_mark;
 #[cfg(feature = "frame-profile")]
@@ -282,6 +286,7 @@ pub use growth::edge;
 pub use haptics::Haptic;
 pub use haptics::HapticOutcome;
 pub use haptics::ImpactStrength;
+pub use image::ColorGamut;
 pub use image::Image;
 pub use image::ImageCache;
 pub use image::ImageError;
@@ -332,6 +337,7 @@ pub use message_dialog::MessageButtonRole;
 pub use message_dialog::MessageDialog;
 pub use message_dialog::MessageKind;
 pub use message_dialog::MessageResult;
+pub use native_menu::AboutPanel;
 pub use native_menu::MenuError;
 pub use native_menu::MenuItem;
 pub use native_surface::NativeSurface;
@@ -385,6 +391,7 @@ pub use platform::desktop_settings::desktop_setting;
 pub use platform::embed;
 #[cfg(target_os = "ios")]
 pub use platform::ios;
+pub use platform::languages::system_languages;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub use platform::macos::appearance as macos_appearance;
@@ -465,12 +472,16 @@ pub use render::gpu_events::on_gpu;
 pub use render::prewarm_gpu;
 pub use render::prewarm_gpu_on;
 pub use render::prewarm_gpu_with;
+pub use render::set_gpu_limits;
 pub use render::set_gpu_memory_policy;
+pub use render::set_gpu_power_preference;
 pub use render::shutdown_gpu;
 pub use render::warm_gpu;
 pub use render::warm_gpu_cache;
 pub use render::warm_gpu_with;
+pub use rune_core::Derived;
 pub use rune_core::color;
+pub use rune_core::derived;
 pub use rune_core::dirs;
 pub use rune_core::env;
 pub use rune_core::gradient;

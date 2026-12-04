@@ -13,11 +13,12 @@ use std::sync::{Arc, Mutex};
 use crate::machine::{Attempt, Seq};
 use crate::{App, AppHandle, Shortcut, Tx, app::Shared};
 
+mod about_panel;
 #[cfg(any(test, target_os = "macos"))]
 mod bar_wait;
 mod guard;
 #[cfg(target_os = "macos")]
-mod macos;
+pub(crate) mod macos;
 #[cfg(target_os = "macos")]
 mod default_macos;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -31,7 +32,9 @@ mod standard;
 #[cfg(target_os = "macos")]
 mod standard_macos;
 #[cfg(any(test, target_os = "windows"))]
-mod win32;
+pub(crate) mod win32;
+
+pub use about_panel::AboutPanel;
 
 const NATIVE_SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "windows"));
 pub(crate) use guard::MenuGuard;
@@ -211,6 +214,8 @@ impl<S> MenuItem<S> {
     }
     /// Replace the macOS app menu's standard About item (`orderFrontStandardAboutPanel:`)
     /// with this item at the top of the app menu. Enabled and unchecked, with its title as id.
+    /// Call [`AboutPanel::show`] inside `action` to display AppKit's standard About panel with
+    /// app-supplied values.
     /// At most one About replacement may appear in a menu snapshot, and it must stay in the
     /// app menu (cannot be moved with `menu` or `dock`, placed with `after`, or marked
     /// `alternate`). Clearing custom items restores AppKit's standard About item. Elsewhere

@@ -73,6 +73,8 @@ mod backdrop_tests;
 #[cfg(test)]
 mod external_gpu_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
+mod image_p3_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod image_scaled_tests;
 #[cfg(test)]
 mod image_tests;
@@ -96,6 +98,9 @@ use pass::{ActivePass, Backdrop};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use damaged::KeptDraw;
 pub(crate) use damaged::MAX_RECTS;
+pub(crate) use damaged::supports_clear;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use pipelines::cache::without_cache as without_pipeline_cache;
 pub(crate) use shader_check::ShaderError;
 pub(crate) use surface_setup::SurfaceSetupError;
 #[cfg(not(target_arch = "wasm32"))]
@@ -136,7 +141,9 @@ pub use backdrop_blur::MAX_BACKDROP_BLURS;
 pub use device::Gpu;
 pub use device::prewarm_gpu;
 pub use device::prewarm_gpu_on;
+pub use device::set_gpu_limits;
 pub use device::set_gpu_memory_policy;
+pub use device::set_gpu_power_preference;
 pub use effect_warm::PrewarmEffects;
 pub use element_shader::ELEMENT_SHADER_PRELUDE_WGSL;
 pub use renderer_kind::RendererKind;

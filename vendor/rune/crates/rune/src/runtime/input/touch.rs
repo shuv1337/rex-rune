@@ -223,6 +223,8 @@ pub(in crate::runtime) struct Touch {
     hold_command: Option<TouchHoldCommand>,
     /// [`Drag::data`] kept across an `El::on_edge_drag` gesture's phases.
     pub(in crate::runtime) edge_data: f32,
+    /// [`Drag::data_xy`] kept across an `El::on_edge_drag` gesture's phases.
+    pub(in crate::runtime) edge_data_xy: [f32; 2],
     /// Active `El::on_edge_drag` target and fallback handler, kept in lockstep with `Mode::Edge`.
     pub(in crate::runtime) active_edge: Option<edge_drag::ActiveEdge>,
     /// Fallback handlers for cancelled `Action::EdgeDrag` `Phase::Up` events whose element left.
@@ -458,7 +460,7 @@ impl RuntimeCore {
                 }
                 TouchEffect::CommitHold { origin: (x, y) } => {
                     if !self.cancel_drag() { self.drop_press(); }
-                    self.secondary_down(x, y);
+                    self.secondary_down_touch(x, y);
                     self.secondary_up(app, x, y);
                 }
                 TouchEffect::EmitTouchWheel { dx, dy, mid, hit, phase } => {
@@ -536,8 +538,7 @@ impl RuntimeCore {
         };
         let hold_effects = step_hold(&mut self.pointer.touch.hold_seq, &mut self.pointer.touch.hold, hold_event);
         let _ = self.apply_hold_effects(hold_effects);
-        let finger = Finger { id, origin: (x, y), pos: (x, y), last: 0.0, at: time, velocity: 0.0, mode };
-        let effects = step_touch(&mut self.pointer.touch.state, TouchInput::StartSingle(finger));
+        let effects = step_touch(&mut self.pointer.touch.state, TouchInput::StartSingle { id, pos: (x, y), time, mode });
         self.apply_touch_effects(app, effects);
     }
 

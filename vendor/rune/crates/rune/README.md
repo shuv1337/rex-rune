@@ -112,6 +112,50 @@ libraries are linked (clipboard then uses `wl-clipboard-rs` over Wayland data-co
   `view` during pure scroll remounts when `&S` is unchanged), and `rune::memo` shares unchanged
   subtrees, flattened nodes, and Taffy layout subtrees across commits.
 
+### Derived data and reactive regions
+
+Keep a `Derived<T>` on the window state to cache a pure computation. It owns one `Rc<T>`
+and records the same `Tracked` reads as `region`. A hit checks those versions and returns
+the same `Rc`, without calling the closure; its dependencies still reach enclosing regions
+and other derived computations. The cache also works in polls and event handlers.
+
+```rust
+use rune::{Cx, Derived, El, Tracked, region, text};
+
+#[derive(Default)]
+struct State {
+    names: Tracked<Vec<String>>,
+    joined: Derived<String>,
+}
+
+fn view(s: &State, _: &mut Cx<State>) -> El {
+    region("summary", || text(s.joined.get(|| s.names.join(", ")).as_str()))
+}
+```
+
+Use `cache.get_or_compute(key, || ...)` when the computation also depends on plain inputs,
+such as a search query or a formatting option. Keys are hashed, as with `region_with`.
+The cache tracks state reads, not layout reads, environment or time; include those in the
+key if needed. It does not schedule a frame: handlers and polls request commits as usual.
+
+A region containing `virtual_rows` also observes `Tracked` reads made only inside its lazy
+row builder. Rows first built by a scroll-only remount join the same dependency record.
+No eager reads in the region body are needed:
+
+```rust
+use rune::{El, GrowthSpec, Tracked, col, el, region};
+
+struct State { row_width: Tracked<f32> }
+
+fn rows() -> El {
+    region("rows", || col().growth(GrowthSpec::default()).virtual_rows(
+        1_000, 24.0,
+        |_: &State, i| format!("row-{i}").into(),
+        |s: &State, _| el().h(24.0).w(*s.row_width),
+    ))
+}
+```
+
 ### Layout rules
 
 Rune uses Taffy 0.15 (Flexbox and CSS Grid) over `rune-taffy::LayoutStore`. Every element defaults
@@ -269,6 +313,21 @@ Run `scripts/app-audit <repo>` to scan an app for common startup and frame-budge
   `show`), use `scripts/mac-app` with [`rune-mac`](../rune-mac/README.md) to swap rebuilt macOS
   bundles in place, and strip `__COMPAT_LAYER` (`Command::env_remove("__COMPAT_LAYER")`) when
   launching a Windows app from a `*-setup.exe` installer so `apphelp.dll` shims don't slow `main`.
+- **Launch marks (`rune::marks::marks` + `rune::process_age`):** separate framework/OS launch cost
+  from app cost:
+  - *Framework / OS (not movable by the app, overlap GPU work via `prewarm_gpu()`):* `loop.built`
+    (`EventLoop::build`, macOS `NSApplication.shared`), `loop.run` → `loop.resumed` (macOS
+    `-[NSApplication finishLaunching]` up to `applicationDidFinishLaunching:` by default),
+    `window.create` → `window.native` (`event_loop.create_window`), `window.frame_installed`,
+    `window.framed`, `window.a11y`, and `gpu.*` / `renderer.*`.
+  - *App-controlled (move slow work to `App::on_ready`):* time in `main` before `App::run`,
+    `loop.resumed` → `text.begin` (`AppSpec::init`), `text.begin` → `text.fonts` (`AppSpec::fonts`),
+    `app.setup` → `app.setup.done` (`AppSpec::setup`), `window.created` (`App::on_window` /
+    `WindowSpec::on_created`), and `frame.first.build` (first `view` build and layout).
+  - *First-frame completion:* `frame.first.encoded`, `frame.first.presented` (or
+    `frame.first.cpu` on CPU-first), `frame.first.gpu_done`, `frame.first.on_display` (real
+    presentation timestamp on Metal / Wayland), `text.complete`, and `window.uncovered` /
+    `window.shown`. See `rune::marks` for the full list.
 
 ## Agent tooling
 

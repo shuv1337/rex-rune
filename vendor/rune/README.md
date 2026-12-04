@@ -1,7 +1,7 @@
 # Vendored Rune
 
 `crates/rune` is [anomalyco/rune](https://github.com/anomalyco/rune) at
-`620d56244a984a620395381f599833ab6e4361cb` (MIT, see `LICENSE`). Its `Cargo.toml`
+`3b6bef2b9d5f56b28029eda9e26b2ff14cdb704b` (MIT, see `LICENSE`). Its `Cargo.toml`
 expands inherited package fields and dependencies, pins internal dependencies
 to that revision, and drops the standalone crate's workspace lint reference.
 All other Rune crates and the nine upstream registry patches, `winit`
@@ -39,7 +39,9 @@ desktop's session bus out of reach
 button layout, and an earlier test in the set starts the settings portal
 listener, which stores the desktop's own layout. Unsetting the variable is not
 enough, since zbus then finds the bus under `/run/user/<uid>/bus`. At
-`620d5624` the 98 filtered tests passed that way. With the bus in reach on a
+`3b6bef2b` all 101 selected tests passed that way, including
+`el::tx::cold_tests::default_tx_is_small_and_boxes_nothing` (400-byte ceiling).
+With the bus in reach on a
 desktop holding a Close-only layout, that one test passed alone but failed in
 the set, even with one test thread, so keep the bus out.
 
@@ -49,7 +51,8 @@ the set, even with one test thread, so keep the bus out.
   and wake the frame. `Tx::system_dark` gives the same snapshot to `AppSpec::poll`
   so Rex Rune can change its workspace palette and terminal declaration before
   the view commits, without starting a second platform listener. The snapshot
-  lives in `src/el/tx.rs`, the getter follows upstream's split into
+  lives inline in `src/el/tx.rs`; reading it needs no `TxCold` allocation
+  and leaves upstream's cold request merge alone. The getter is in
   `src/el/tx/appearance.rs`, and `src/runtime/frame/latch.rs` populates it.
 - **Presentation override:** upstream [#2681](https://github.com/anomalyco/rune/pull/2681)
   chooses Mailbox when a frame-callback-paced Wayland surface advertises it,
@@ -65,11 +68,11 @@ the set, even with one test thread, so keep the bus out.
   `src/window/surface.rs` and the `top_level` field of upstream's shared
   `SurfaceParams` in `src/window/surface/setup.rs` scope it: native windows set
   it in `src/window/host/create/{gpu,surface}.rs` and
-  `src/window/host/gpu_loss.rs`, overlays clear it in `src/overlay/surface.rs`,
-  and `src/window/win32/handover{.rs,/thread.rs}` asks for it directly. In
-  `handover.rs` that is only the `surface_config_scoped` import, beside
-  upstream's `CpuLastFrame` and the two-argument `should_count_drift` from
-  `4d7069f2`; the call in `handover/thread.rs` passes `top_level = true`.
+  `src/window/host/gpu_loss.rs`. In `src/overlay/surface.rs`, both a shared
+  GPU and its replacement use the same setup with `top_level: false`.
+  `src/window/win32/handover.rs` imports `surface_config_scoped`; the
+  CPU-to-GPU handover in `src/window/win32/handover/thread.rs` calls it
+  with `top_level = true`.
   `src/window/mod.rs` and `src/lib.rs` expose `PresentChoice` and
   `choose_present` for Rex's tests. `present_mode` and
   `present_mode_with`, and the `ALLOW_NO_VSYNC` constant they read (already

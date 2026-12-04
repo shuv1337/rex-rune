@@ -386,6 +386,20 @@ fn count_ancestor_walks<R>(f: impl FnOnce() -> R) -> (R, usize) {
 }
 
 #[cfg(test)]
+mod disabled_request_tests;
+
+#[cfg(test)]
+mod keyboard_only_tests;
+
+#[cfg(test)]
+mod no_rescue_tests;
+
+#[cfg(test)]
+mod ring_tests;
+
+#[cfg(test)]
+mod type_select_tests;
+#[cfg(test)]
 #[path = "../focus_tests.rs"]
 mod tests;
 

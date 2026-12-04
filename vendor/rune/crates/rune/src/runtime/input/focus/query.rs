@@ -167,6 +167,18 @@ impl RuntimeCore {
         n.focus.enabled || (self.commit.defaults.web_focus && n.handlers.on_press.is_some() && PRESSABLE_ROLES.contains(&n.role))
     }
 
+    /// Whether a pointer press may focus non-textbox node `n`: false when marked
+    /// [`El::keyboard_focus_only`], or under [`Cx::keyboard_focus_only`] unless marked
+    /// [`El::focus_on_press`].
+    #[inline]
+    pub(in crate::runtime) fn allows_press_focus(&self, n: &Node) -> bool {
+        match n.focus.press_focus {
+            crate::el::PressFocus::Default => !self.commit.defaults.keyboard_focus_only,
+            crate::el::PressFocus::KeyboardOnly => false,
+            crate::el::PressFocus::OnPress => true,
+        }
+    }
+
     /// Whether `n` itself (ignoring ancestors) can take keyboard focus or is an editable text
     /// field that has not opted out (`El::disabled`, `El::focusable(false)`).
     pub(super) fn locally_focusable(&self, n: &Node) -> bool {
@@ -334,7 +346,39 @@ impl RuntimeCore {
             return false;
         }
         // A part's own ring belongs to its nearest focusable ancestor-or-self.
-        !self.tree.nodes.iter().enumerate().any(|(j, m)| (m.focus.ring.is_some() || m.focus.ring_off) && self.owner_of(j) == Some(i))
+        !self.custom_ring_owner(i)
+    }
+
+    /// Whether some node's ring (or ring-off) resolves to `i` as its nearest focusable
+    /// ancestor-or-self. Answers from a table rebuilt once per tree, so a paint asks in O(1)
+    /// per painted control rather than walking every node with ring parts for each of them.
+    ///
+    /// The stamp is the nodes the table indexes, not the paint: `prune_exited` and a mid-commit
+    /// node swap shift indices while bumping only the node generation, and every paint frame
+    /// bumps the build generation without touching the tree at all.
+    fn custom_ring_owner(&self, i: usize) -> bool {
+        let stamp = (
+            self.commit.commit_gen(),
+            self.tree.nodes_gen(),
+            self.tree.nodes.len(),
+            self.tree.nodes.as_ptr() as usize,
+        );
+        let mut cache = self.commit.ring_owners.borrow_mut();
+        if cache.stamp != Some(stamp) {
+            cache.stamp = Some(stamp);
+            cache.owners.clear();
+            cache.owners.resize(self.tree.nodes.len(), false);
+            #[cfg(test)]
+            note_ring_scan(self.tree.nodes.len());
+            for (j, n) in self.tree.nodes.iter().enumerate() {
+                if (n.focus.ring.is_some() || n.focus.ring_off)
+                    && let Some(owner) = self.owner_of(j)
+                {
+                    cache.owners[owner] = true;
+                }
+            }
+        }
+        cache.owners.get(i).copied().unwrap_or(false)
     }
 
     /// The nearest node at or above `j` that can take focus.
@@ -409,4 +453,22 @@ impl RuntimeCore {
         };
         pick.unwrap_or(target)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static RING_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_ring_scan(steps: usize) {
+    RING_SCANS.with(|c| c.set(c.get() + steps));
+}
+
+/// Runs `f` with the ring-owner table's node visits counted from zero.
+#[cfg(test)]
+pub(super) fn count_ring_scans<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    RING_SCANS.with(|c| c.set(0));
+    let out = f();
+    (out, RING_SCANS.with(|c| c.get()))
 }

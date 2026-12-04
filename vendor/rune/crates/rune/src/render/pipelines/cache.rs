@@ -166,6 +166,38 @@ pub(crate) fn bypass_for_test() -> bool {
     { false }
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+std::thread_local! {
+    static BYPASS_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn is_bypassed() -> bool {
+    #[cfg(any(target_arch = "wasm32", test))]
+    { BYPASS_DEPTH.with(|d| d.get() > 0) }
+    #[cfg(not(any(target_arch = "wasm32", test)))]
+    { false }
+}
+
+/// Runs `f` with the per-device pipeline cache bypassed on the current thread so throwaway or
+/// diverted renderers (such as web WebGPU async pipeline warming in `platform::web::pipelines`)
+/// neither read from nor populate the shared device cache.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn without_cache<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BYPASS_DEPTH.with(|d| d.set(self.0));
+        }
+    }
+    let prev = BYPASS_DEPTH.with(|d| {
+        let prev = d.get();
+        d.set(prev + 1);
+        prev
+    });
+    let _restore = Restore(prev);
+    f()
+}
+
 /// Immutable uber shader layouts and modules cached per `(DeviceId, UberKey)`.
 #[derive(Clone)]
 pub(crate) struct CachedUber {
@@ -290,32 +322,94 @@ struct Store {
     surface_alpha: BoundedList<(wgpu::TextureFormat, bool), wgpu::RenderPipeline>,
 }
 
-impl Store {
-    #[cfg(test)]
-    fn total_entries(&self) -> usize {
-        let mut n = self.ubers.len()
-            + self.uber_pipelines.len()
-            + self.fill_pipelines.len()
-            + self.lcd_shaders.len()
-            + self.lcd_pipelines.len()
-            + self.layer_blur.len()
-            + self.backdrop_blur_base.len()
-            + self.backdrop_composite_base.len()
-            + self.backdrop_composite_pipelines.len()
-            + usize::from(self.damage_blit_base.is_some())
-            + self.damage_blit.len()
-            + usize::from(self.damage_clear_base.is_some())
-            + self.damage_clear.len()
-            + self.surface_alpha_base.len()
-            + self.surface_alpha.len();
-        #[cfg(target_os = "windows")]
-        { n += self.pinned.len(); }
-        #[cfg(not(target_arch = "wasm32"))]
-        { n += usize::from(self.csd_corners_shader.is_some()) + self.csd_corners.len(); }
-        n
-    }
+/// Declares the per-device pipeline cache's typed `get_*`/`put_*` accessors and keeps
+/// `Store::total_entries` in step: every family is listed once, here.
+///
+/// A family keyed by its arguments (the common case) is
+/// `field: get_x / put_x (a: A, b: B) -> Value;`; a one-off immutable base (`damage_blit_base`)
+/// is `field: get_x / put_x -> Value;` in the `=>` group.
+macro_rules! cached_pipelines {
+    (
+        $(
+            $(#[$list_meta:meta])*
+            $field:ident : $get:ident / $put:ident ($($arg:ident : $ty:ty),*) -> $value:ty;
+        )*
+        =>
+        $(
+            $(#[$one_meta:meta])*
+            $single:ident : $sget:ident / $sput:ident -> $svalue:ty;
+        )*
+    ) => {
+        impl DevicePipelineCache {
+            $(
+                $(#[$list_meta])*
+                pub(crate) fn $get(&self, $($arg: $ty),*) -> Option<$value> {
+                    self.read(|s| s.$field.get(&($($arg),*))).flatten()
+                }
+                $(#[$list_meta])*
+                pub(crate) fn $put(&self, $($arg: $ty),*, value: $value) {
+                    self.write(|s| s.$field.insert(($($arg),*), value));
+                }
+            )*
+            $(
+                $(#[$one_meta])*
+                pub(crate) fn $sget(&self) -> Option<$svalue> {
+                    self.read(|s| s.$single.clone()).flatten()
+                }
+                $(#[$one_meta])*
+                pub(crate) fn $sput(&self, value: $svalue) {
+                    self.write(|s| s.$single = Some(value));
+                }
+            )*
+        }
+
+        impl Store {
+            /// Entries held across every family, so the cache's bound tests see one number.
+            ///
+            /// Each term shadows the running total rather than `n += …`: a platform-gated family's
+            /// term carries a `#[cfg]`, which Rust accepts on a statement `let` but not on a bare
+            /// expression statement. A stripped term leaves the previous total in place.
+            #[cfg(test)]
+            fn total_entries(&self) -> usize {
+                let n = 0usize;
+                $(
+                    $(#[$list_meta])*
+                    let n = n + self.$field.len();
+                )*
+                $(
+                    $(#[$one_meta])*
+                    let n = n + usize::from(self.$single.is_some());
+                )*
+                n
+            }
+        }
+    };
 }
 
+cached_pipelines! {
+    ubers: get_uber / put_uber (key: UberKey) -> CachedUber;
+    uber_pipelines: get_uber_pipeline / put_uber_pipeline (key: UberPipelineKey) -> wgpu::RenderPipeline;
+    fill_pipelines: get_fill_pipeline / put_fill_pipeline (key: UberKey) -> wgpu::RenderPipeline;
+    lcd_shaders: get_lcd_shader / put_lcd_shader (precompiled: bool) -> dxbc::Shaders;
+    lcd_pipelines: get_lcd_pipeline / put_lcd_pipeline (key: LcdPipelineKey) -> wgpu::RenderPipeline;
+    #[cfg(target_os = "windows")]
+    pinned: get_pinned / put_pinned (format: wgpu::TextureFormat, precompiled: bool) -> Vec<Option<wgpu::RenderPipeline>>;
+    layer_blur: get_layer_blur / put_layer_blur (format: wgpu::TextureFormat, precompiled: bool) -> layer_blur::Pipeline;
+    backdrop_blur_base: get_backdrop_blur_base / put_backdrop_blur_base (precompiled: bool) -> BackdropBlurBase;
+    backdrop_composite_base: get_backdrop_composite_base / put_backdrop_composite_base (uber: UberKey, precompiled: bool) -> BackdropCompositeBase;
+    backdrop_composite_pipelines: get_backdrop_composite_pipeline / put_backdrop_composite_pipeline (uber: UberKey, format: wgpu::TextureFormat, precompiled: bool) -> wgpu::RenderPipeline;
+    #[cfg(not(target_arch = "wasm32"))]
+    csd_corners: get_csd_corners / put_csd_corners (format: wgpu::TextureFormat) -> wgpu::RenderPipeline;
+    damage_blit: get_damage_blit / put_damage_blit (format: wgpu::TextureFormat) -> wgpu::RenderPipeline;
+    damage_clear: get_damage_clear / put_damage_clear (format: wgpu::TextureFormat) -> wgpu::RenderPipeline;
+    surface_alpha_base: get_surface_alpha_base / put_surface_alpha_base (precompiled: bool) -> SurfaceAlphaBase;
+    surface_alpha: get_surface_alpha / put_surface_alpha (format: wgpu::TextureFormat, precompiled: bool) -> wgpu::RenderPipeline;
+    =>
+    #[cfg(not(target_arch = "wasm32"))]
+    csd_corners_shader: get_csd_corners_shader / put_csd_corners_shader -> wgpu::ShaderModule;
+    damage_blit_base: get_damage_blit_base / put_damage_blit_base -> DamageBlitBase;
+    damage_clear_base: get_damage_clear_base / put_damage_clear_base -> DamageClearBase;
+}
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) type CacheHandle = Arc<DevicePipelineCache>;
 #[cfg(not(target_arch = "wasm32"))]
@@ -456,134 +550,6 @@ impl DevicePipelineCache {
         f(&mut guard);
     }
 
-    pub(crate) fn get_uber(&self, key: UberKey) -> Option<CachedUber> {
-        self.read(|s| s.ubers.get(&key)).flatten()
-    }
-    pub(crate) fn put_uber(&self, key: UberKey, value: CachedUber) {
-        self.write(|s| s.ubers.insert(key, value));
-    }
-
-    pub(crate) fn get_uber_pipeline(&self, key: UberPipelineKey) -> Option<wgpu::RenderPipeline> {
-        self.read(|s| s.uber_pipelines.get(&key)).flatten()
-    }
-    pub(crate) fn put_uber_pipeline(&self, key: UberPipelineKey, pipeline: wgpu::RenderPipeline) {
-        self.write(|s| s.uber_pipelines.insert(key, pipeline));
-    }
-
-    pub(crate) fn get_fill_pipeline(&self, key: UberKey) -> Option<wgpu::RenderPipeline> {
-        self.read(|s| s.fill_pipelines.get(&key)).flatten()
-    }
-    pub(crate) fn put_fill_pipeline(&self, key: UberKey, pipeline: wgpu::RenderPipeline) {
-        self.write(|s| s.fill_pipelines.insert(key, pipeline));
-    }
-
-    pub(crate) fn get_lcd_shader(&self, precompiled: bool) -> Option<dxbc::Shaders> {
-        self.read(|s| s.lcd_shaders.get(&precompiled)).flatten()
-    }
-    pub(crate) fn put_lcd_shader(&self, precompiled: bool, shaders: dxbc::Shaders) {
-        self.write(|s| s.lcd_shaders.insert(precompiled, shaders));
-    }
-
-    pub(crate) fn get_lcd_pipeline(&self, key: LcdPipelineKey) -> Option<wgpu::RenderPipeline> {
-        self.read(|s| s.lcd_pipelines.get(&key)).flatten()
-    }
-    pub(crate) fn put_lcd_pipeline(&self, key: LcdPipelineKey, pipeline: wgpu::RenderPipeline) {
-        self.write(|s| s.lcd_pipelines.insert(key, pipeline));
-    }
-
-    #[cfg(target_os = "windows")]
-    pub(crate) fn get_pinned(&self, format: wgpu::TextureFormat, precompiled: bool) -> Option<Vec<Option<wgpu::RenderPipeline>>> {
-        self.read(|s| s.pinned.get(&(format, precompiled))).flatten()
-    }
-    #[cfg(target_os = "windows")]
-    pub(crate) fn put_pinned(&self, format: wgpu::TextureFormat, precompiled: bool, pinned: Vec<Option<wgpu::RenderPipeline>>) {
-        self.write(|s| s.pinned.insert((format, precompiled), pinned));
-    }
-
-    pub(crate) fn get_layer_blur(&self, format: wgpu::TextureFormat, precompiled: bool) -> Option<layer_blur::Pipeline> {
-        self.read(|s| s.layer_blur.get(&(format, precompiled))).flatten()
-    }
-    pub(crate) fn put_layer_blur(&self, format: wgpu::TextureFormat, precompiled: bool, pipeline: layer_blur::Pipeline) {
-        self.write(|s| s.layer_blur.insert((format, precompiled), pipeline));
-    }
-
-    pub(crate) fn get_backdrop_blur_base(&self, precompiled: bool) -> Option<BackdropBlurBase> {
-        self.read(|s| s.backdrop_blur_base.get(&precompiled)).flatten()
-    }
-    pub(crate) fn put_backdrop_blur_base(&self, precompiled: bool, base: BackdropBlurBase) {
-        self.write(|s| s.backdrop_blur_base.insert(precompiled, base));
-    }
-
-    pub(crate) fn get_backdrop_composite_base(&self, uber: UberKey, precompiled: bool) -> Option<BackdropCompositeBase> {
-        self.read(|s| s.backdrop_composite_base.get(&(uber, precompiled))).flatten()
-    }
-    pub(crate) fn put_backdrop_composite_base(&self, uber: UberKey, precompiled: bool, base: BackdropCompositeBase) {
-        self.write(|s| s.backdrop_composite_base.insert((uber, precompiled), base));
-    }
-
-    pub(crate) fn get_backdrop_composite_pipeline(&self, uber: UberKey, format: wgpu::TextureFormat, precompiled: bool) -> Option<wgpu::RenderPipeline> {
-        self.read(|s| s.backdrop_composite_pipelines.get(&(uber, format, precompiled))).flatten()
-    }
-    pub(crate) fn put_backdrop_composite_pipeline(&self, uber: UberKey, format: wgpu::TextureFormat, precompiled: bool, pipeline: wgpu::RenderPipeline) {
-        self.write(|s| s.backdrop_composite_pipelines.insert((uber, format, precompiled), pipeline));
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn get_csd_corners_shader(&self) -> Option<wgpu::ShaderModule> {
-        self.read(|s| s.csd_corners_shader.clone()).flatten()
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn put_csd_corners_shader(&self, shader: wgpu::ShaderModule) {
-        self.write(|s| s.csd_corners_shader = Some(shader));
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn get_csd_corners(&self, format: wgpu::TextureFormat) -> Option<wgpu::RenderPipeline> {
-        self.read(|s| s.csd_corners.get(&format)).flatten()
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn put_csd_corners(&self, format: wgpu::TextureFormat, pipeline: wgpu::RenderPipeline) {
-        self.write(|s| s.csd_corners.insert(format, pipeline));
-    }
-
-    pub(crate) fn get_damage_blit_base(&self) -> Option<DamageBlitBase> {
-        self.read(|s| s.damage_blit_base.clone()).flatten()
-    }
-    pub(crate) fn put_damage_blit_base(&self, base: DamageBlitBase) {
-        self.write(|s| s.damage_blit_base = Some(base));
-    }
-    pub(crate) fn get_damage_blit(&self, format: wgpu::TextureFormat) -> Option<wgpu::RenderPipeline> {
-        self.read(|s| s.damage_blit.get(&format)).flatten()
-    }
-    pub(crate) fn put_damage_blit(&self, format: wgpu::TextureFormat, pipeline: wgpu::RenderPipeline) {
-        self.write(|s| s.damage_blit.insert(format, pipeline));
-    }
-
-    pub(crate) fn get_damage_clear_base(&self) -> Option<DamageClearBase> {
-        self.read(|s| s.damage_clear_base.clone()).flatten()
-    }
-    pub(crate) fn put_damage_clear_base(&self, base: DamageClearBase) {
-        self.write(|s| s.damage_clear_base = Some(base));
-    }
-    pub(crate) fn get_damage_clear(&self, format: wgpu::TextureFormat) -> Option<wgpu::RenderPipeline> {
-        self.read(|s| s.damage_clear.get(&format)).flatten()
-    }
-    pub(crate) fn put_damage_clear(&self, format: wgpu::TextureFormat, pipeline: wgpu::RenderPipeline) {
-        self.write(|s| s.damage_clear.insert(format, pipeline));
-    }
-
-    pub(crate) fn get_surface_alpha_base(&self, precompiled: bool) -> Option<SurfaceAlphaBase> {
-        self.read(|s| s.surface_alpha_base.get(&precompiled)).flatten()
-    }
-    pub(crate) fn put_surface_alpha_base(&self, precompiled: bool, base: SurfaceAlphaBase) {
-        self.write(|s| s.surface_alpha_base.insert(precompiled, base));
-    }
-    pub(crate) fn get_surface_alpha(&self, format: wgpu::TextureFormat, precompiled: bool) -> Option<wgpu::RenderPipeline> {
-        self.read(|s| s.surface_alpha.get(&(format, precompiled))).flatten()
-    }
-    pub(crate) fn put_surface_alpha(&self, format: wgpu::TextureFormat, precompiled: bool, pipeline: wgpu::RenderPipeline) {
-        self.write(|s| s.surface_alpha.insert((format, precompiled), pipeline));
-    }
-
     #[cfg(test)]
     pub(crate) fn total_entries(&self) -> usize {
         #[cfg(not(target_arch = "wasm32"))]
@@ -665,9 +631,9 @@ pub(crate) fn evict_by_id(id: Option<DeviceId>) {
 }
 
 /// Returns the active, non-evicted per-device built-in pipeline cache for `device`, if `device`
-/// belongs to a live registered `Gpu` and test-only bypass hooks are inactive.
+/// belongs to a live registered `Gpu` and no bypass scope is active.
 pub(crate) fn for_device(device: &wgpu::Device) -> Option<CacheHandle> {
-    if bypass_for_test() {
+    if bypass_for_test() || is_bypassed() {
         return None;
     }
     let id = DeviceId::of(device)?;

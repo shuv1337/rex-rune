@@ -262,7 +262,7 @@ pub(super) fn prepare_window_render(
     {
         let rt = host.app.rt_mut();
         #[cfg(target_os = "windows")]
-        let mut layers_again = false;
+        let (fixed_alpha, mut layers_again) = (host.options.transparent, false);
         prepare_gpu_resources_with(renderer, gpu, rt, size, true, |renderer, rt| {
             // Playing clips on their own layer (`video_layer`): the surfaces this frame punches out.
             #[cfg(target_os = "windows")]
@@ -270,7 +270,7 @@ pub(super) fn prepare_window_render(
                 let premultiplied = l.config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied;
                 let punch_ready = renderer.surface_punch_ready();
                 let native = &mut l.native;
-                let layers = native.video_layers.frame(&rt.surfaces, &rt.instances, native.mode.handover(), premultiplied, punch_ready);
+                let layers = native.video_layers.frame(&rt.surfaces, &rt.instances, native.mode.handover(), premultiplied, punch_ready, fixed_alpha);
                 renderer.set_punched_surfaces(layers.punched);
                 layers_again = layers.again;
             }
@@ -326,7 +326,7 @@ pub(super) fn prepare_window_render(
             match l.damage.plan(&rt.instances, size, rt.clear_color(), swap, atlas, whole.is_none()) {
                 damage::Plan::All(why) => { profile.set_whole_why(whole.unwrap_or(why)); None }
                 damage::Plan::Part { draw, present } => {
-                    renderer.arm_damage(&gpu.device, &gpu.queue, &draw, rt.clear_color(), size, l.config.format, copy_dst);
+                    renderer.arm_damage_culled(&gpu.device, &gpu.queue, &rt.instances, &draw, rt.clear_color(), size, l.config.format, copy_dst);
                     Some(present)
                 }
             }
@@ -373,17 +373,15 @@ pub(super) fn render_window_frame(
         draw_ui(renderer, gpu, &mut prepared.encoder, target, rt, prepared.size, clear);
         false
     };
-    // Every frame, so a frame drawn whole leaves the renderer's kept frame behind.
-    // A catch-up frame (`KeptDraw::Whole`) drew whole to bring the kept frame current after a
-    // frame that bypassed it (e.g. a native surface whose pixels `Damage::plan` does not track),
-    // so it must present the whole window instead of stamping partial dirty rects over the old
-    // front buffer.
+    // Every frame, so a frame drawn whole leaves the kept frame behind; catch-up (`KeptDraw::Whole`)
+    // presents whole, while unchanged contained `effect_backdrop` fallbacks keep dirty rects.
+    let preserve_present = prepared.part.as_deref().is_some_and(|part| renderer.can_present_whole_as_partial(part, prepared.size));
     match (renderer.damage_drawn(), prepared.part.take()) {
         (Ok(crate::render::KeptDraw::Partial), part) => prepared.present_rect = part,
         (Ok(crate::render::KeptDraw::Whole), Some(_)) => profile.set_whole_why("kept behind"),
-        (Ok(crate::render::KeptDraw::Whole), None) => {}
+        (Err(why), Some(part)) if preserve_present => { prepared.present_rect = Some(part); profile.set_whole_why(why); }
         (Err(why), Some(_)) => profile.set_whole_why(why),
-        (Err(_), None) => {}
+        (Ok(crate::render::KeptDraw::Whole) | Err(_), None) => {}
     }
     // A client-side frame's rounded bottom corners: faded off the premultiplied composition,
     // before a surface that takes straight alpha converts it.
@@ -573,6 +571,8 @@ pub(super) fn submit_and_present_window(
     let (Some(l), Some((gpu, renderer))) = (host.win.as_mut(), host.gpu.as_mut()) else {
         return crate::time::now();
     };
+    #[cfg(x11)]
+    if !host.wayland { crate::platform::x11::resize_sync::ack_after_present(&l.window); }
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     if !materials_ok {
         host.app.rt_mut().paint.set_windows_acrylic_materials(false);

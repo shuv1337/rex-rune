@@ -482,9 +482,12 @@ fn cx_defaults_survive_hot_builds_and_discard_panicked_writes() {
         cx.focus_ring(2.0, 1.0, crate::Color { r: 0.0, g: 0.6, b: 1.0, a: 1.0 });
         cx.help_look(crate::HelpLook::system(false));
         cx.press_cursor(crate::el::Cursor::Pointer);
+        cx.disabled_cursor(crate::el::Cursor::NotAllowed);
         cx.force_focus_rings();
         cx.web_focus();
         cx.press_on_return();
+        cx.no_focus_rescue();
+        cx.keyboard_focus_only();
         el().size(40.0, 20.0)
     }
     CALLS.set(0);
@@ -495,9 +498,12 @@ fn cx_defaults_survive_hot_builds_and_discard_panicked_writes() {
     assert_eq!(rt.commit.defaults.focus_ring, Some(crate::el::Outline { width: 2.0, offset: 1.0, color: ring }), "cx.focus_ring survives hot builds");
     assert_eq!(rt.commit.defaults.help, Some(look), "cx.help_look survives hot builds");
     assert_eq!(rt.commit.defaults.press_cursor, Some(crate::el::Cursor::Pointer), "cx.press_cursor survives hot builds");
+    assert_eq!(rt.commit.defaults.disabled_cursor, Some(crate::el::Cursor::NotAllowed), "cx.disabled_cursor survives hot builds");
     assert!(rt.commit.defaults.force_focus_rings, "cx.force_focus_rings survives hot builds");
     assert!(rt.commit.defaults.web_focus, "cx.web_focus survives hot builds");
     assert!(rt.commit.defaults.press_on_return, "cx.press_on_return survives hot builds");
+    assert!(rt.commit.defaults.no_focus_rescue, "cx.no_focus_rescue survives hot builds");
+    assert!(rt.commit.defaults.keyboard_focus_only, "cx.keyboard_focus_only survives hot builds");
 }
 
 #[test]

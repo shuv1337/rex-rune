@@ -81,6 +81,8 @@ impl Host {
         let mac_defer_show = plan.defer_show;
         #[cfg(x11)]
         let x11_defer_show = plan.x11_defer_show;
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        let own_frame = plan.own_frame;
         let center_on_create = plan.center_on_create;
         #[cfg(target_os = "windows")]
         let created = if effective_theme.is_none() {
@@ -321,14 +323,14 @@ impl Host {
         }
         #[cfg(target_os = "linux")]
         let (window, mut a11y, mut wayland_transient) = if visible && !self.is_terminal_gpu_policy() && crate::window::linux::cpu_frame::opens_on_cpu(self) {
-            match self.open_on_cpu(event_loop, window, a11y, wayland_transient, built) {
+            match self.open_on_cpu(event_loop, window, a11y, wayland_transient, crate::window::linux::cpu_frame::CpuOpen { built, own_frame }) {
                 Ok(()) => return Ok(()),
                 Err(back) => back,
             }
         } else { (window, a11y, wayland_transient) };
         let srgb_blend = self.app.rt().srgb_blend();
         #[cfg(target_os = "linux")]
-        let gpu_parts = self.create_gpu(event_loop, &window, &mut a11y, &mut wayland_transient, gpu::CreateStage { built, visible, launcher }, srgb_blend)?;
+        let gpu_parts = self.create_gpu(event_loop, &window, &mut a11y, &mut wayland_transient, gpu::CreateStage { built, visible, launcher, own_frame }, srgb_blend)?;
         #[cfg(not(target_os = "linux"))]
         let gpu_parts = self.create_gpu(event_loop, &window, &mut a11y, gpu::CreateStage { built, visible, launcher }, srgb_blend)?;
         let Some(parts) = gpu_parts else { return Ok(()) };
@@ -382,8 +384,15 @@ impl Host {
         #[cfg(target_os = "macos")]
         let resamples = crate::platform::macos::window_shape::resamples(&window, self.options.transparent);
         #[cfg(target_os = "macos")]
+        let attach_launch_hook = crate::window::surface::should_attach_launch_hook(
+            self.present_log.is_some() || resamples,
+            visible,
+            panel.is_some(),
+            crate::marks::on_display_recorded(),
+        );
+        #[cfg(target_os = "macos")]
         let hook_log = self.present_log.clone()
-            .or_else(|| resamples.then(|| Arc::new(crate::frame::present_time::metal::Log::untraced())));
+            .or_else(|| (resamples || attach_launch_hook).then(|| Arc::new(crate::frame::present_time::metal::Log::untraced())));
         #[cfg(target_os = "macos")]
         let present = hook_log.clone().and_then(|log| crate::frame::present_time::metal::LayerHook::attach(&surface, log));
         #[cfg(target_os = "macos")]
@@ -420,6 +429,7 @@ impl Host {
             fn_key,
             media_keys,
             prime,
+            launch_display: crate::window::surface::LaunchDisplay::Settled,
             launch_drawables,
             hidden_drawable: crate::window::HiddenDrawable::Full,
             mode: crate::window::macos::SurfaceMode::Gpu,
@@ -437,11 +447,11 @@ impl Host {
             };
             let last_maximized = window.is_maximized();
             let mut video_layers = crate::window::win32::video_layer::VideoLayers::default();
-            video_layers.hold_premultiplied(
-                !self.options.transparent
-                    && handover::vrr_guard(gpu.adapter.get_info().vendor)
-                    && config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied,
-            );
+            video_layers.hold_premultiplied(handover::hold_premultiplied(
+                self.options.transparent,
+                gpu.adapter.get_info().vendor,
+                config.alpha_mode,
+            ));
             Native { cloak, frame, mode, a11y_start, last_maximized, video_layers, ..Default::default() }
         };
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -456,6 +466,7 @@ impl Host {
                 .then(|| crate::platform::x11::drag_source::WindowGuard::register(&window))
                 .flatten(),
             float_on_open: float_on_open::State::new(self.float_on_open),
+            own_frame,
             ..Default::default()
         };
         #[cfg(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))))]

@@ -358,8 +358,7 @@ impl Running {
 
     fn commit_dom_frame(&mut self, window: &Arc<Window>, activate: bool) {
         self.app.frame(0.0);
-        self.apply_frame_requests(window);
-        self.clipboard.flush_core(self.app.rt_mut());
+        self.commit_requests(window);
         self.sync_input(activate);
     }
 
@@ -636,8 +635,7 @@ impl Running {
         // Commit within the DOM event: clipboard, link and soft-keyboard APIs need activation.
         self.app.frame(0.0);
         if is_key { sync_key(&self.input.handle, self.app.rt_mut().take_key_consumed()); }
-        self.apply_frame_requests(window);
-        self.clipboard.flush_core(self.app.rt_mut());
+        self.commit_requests(window);
         let activate = (activate || (a11y_press && self.app.rt().web_has_editable_focus()))
             && self.app.rt().popup_menu().is_none();
         self.sync_input(activate);
@@ -690,6 +688,7 @@ impl Running {
                 activate = crate::input::host_events::web_mouse_activate(action);
                 match action {
                     crate::input::host_events::ButtonAction::PrimaryDown => {
+                        if self.input.is_mac && mods.ctrl { sync_secondary(&self.input.handle, "primary"); }
                         // A press into a text field: the field takes focus now (a key may follow
                         // before the next frame, and a phone's keyboard opens only inside the
                         // press); the frame waits for the display's.
@@ -785,8 +784,7 @@ impl Running {
         if immediate {
             self.app.frame(0.0);
             if is_key_down { sync_key(&self.input.handle, self.app.rt_mut().take_key_consumed()); }
-            self.apply_frame_requests(window);
-            self.clipboard.flush_core(self.app.rt_mut());
+            self.commit_requests(window);
             let focus = activate.should_activate(self.app.rt());
             self.sync_input(focus);
             let rt = self.app.rt();
