@@ -207,7 +207,7 @@ def entry_parts(name, root):
         raise Fatal(f'tarball entry {name!r} has a backslash')
     if not name or name.startswith('/'):
         raise Fatal(f'tarball entry {name!r} is outside {root}/')
-    raw_parts = name.rstrip('/').split('/')
+    raw_parts = name.removesuffix('/').split('/')
     if not raw_parts or raw_parts[0] != root:
         raise Fatal(f'tarball entry {name!r} is outside {root}/')
     for part in raw_parts:

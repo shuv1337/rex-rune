@@ -285,7 +285,7 @@ def extraction(temp):
     assert prefetch.entry_parts(f'{ROOT_NAME}/', ROOT_NAME) == ()
     assert prefetch.entry_parts(f'{ROOT_NAME}/a/b', ROOT_NAME) == ('a', 'b')
     for name in (f'{ROOT_NAME}\\x', f'{ROOT_NAME}/a\\b', f'{ROOT_NAME}/D:', f'{ROOT_NAME}/a:b',
-                 f'{ROOT_NAME}/a/./b', f'{ROOT_NAME}/.', f'{ROOT_NAME}/a//b',
+                 f'{ROOT_NAME}/a/./b', f'{ROOT_NAME}/.', f'{ROOT_NAME}/a//b', f'{ROOT_NAME}/a//',
                  f'{ROOT_NAME}/..', f'{ROOT_NAME}/a/../../x', '..', '', '/x', 'C:/x'):
         raises(prefetch.Fatal, lambda name=name: prefetch.entry_parts(name, ROOT_NAME))
 
