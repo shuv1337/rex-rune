@@ -182,21 +182,25 @@ def check_every_borrower_reaches_its_remaining_cleanup():
         exec(compile(finalizer('process-cwd-contract.py'), 'process-cwd-contract.py', 'exec'), scope)
         assert [server.terminated, server.waited] == [1, 1], server.calls
 
-        # server-settings-x11.py: the stop marker, the servers and the private bus.
+        # server-settings-x11.py: the stop marker, the servers, the private accessibility bus
+        # and registry, and the private bus they run on.
         work = temp / 'server-settings'
         work.mkdir()
         servers = [Process('rex-a'), Process('rex-b')]
+        a11y = [Process('at-spi-bus-launcher'), Process('at-spi2-registryd')]
         bus = Process('dbus')
         scope = {
             'desk': desktop(),
             'work': work,
             'servers': servers,
+            'a11y': a11y,
             'bus': bus,
             'subprocess': subprocess,
         }
         exec(compile(finalizer('server-settings-x11.py'), 'server-settings-x11.py', 'exec'), scope)
         assert (work / 'stop').exists(), 'the stop marker is written before the clients go'
         assert all(not server.alive for server in servers), 'a private server outlived the run'
+        assert all(not helper.alive for helper in a11y), 'an accessibility helper outlived the run'
         assert not bus.alive, 'the private bus outlived the run'
 
         # readme-gallery.py: its server, log and run root.

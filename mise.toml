@@ -32,6 +32,10 @@ run = "bash scripts/install-desktop.sh --uninstall"
 description = "Run unit and headless UI tests"
 run = "cargo test --locked --all-features"
 
+[tasks.smoke]
+description = "Build rex-probe from this checkout and check a missing or stale socket never runs Rex"
+run = "python3 scripts/connection-only-smoke.py"
+
 [tasks.fmt]
 description = "Check Rust formatting"
 run = "cargo fmt --all -- --check"

@@ -138,12 +138,15 @@ pub struct Hit {
     pub row: bool,
 }
 
-/// The row a search landed on, marked until `until`.
+/// The row a search landed on, marked until `until`. Once the mark is off, the row keeps an
+/// empty slot in its place until the page changes, so the row's other children keep their
+/// element paths and a control being used keeps the keyboard.
 #[derive(Clone, Debug)]
 struct Found {
     page: Page,
     label: String,
     until: Instant,
+    lit: bool,
 }
 
 /// Where Settings is, where it has been, and its search.
@@ -271,16 +274,26 @@ thread_local! {
 }
 
 enum Pass {
-    /// To be drawn, with the label of the row to mark and whether it has been.
-    Draw(Option<(String, bool)>),
+    /// To be drawn, with the row a search landed on.
+    Draw(Option<Landed>),
     /// To be read for the search index: its rows so far, and where the rows under the next
     /// heading start.
     Read(Vec<(String, String, String)>, usize),
 }
 
+/// The row a search landed on, as a page is drawn: its label, whether its mark is still on,
+/// and whether the row has been drawn yet.
+struct Landed {
+    label: String,
+    lit: bool,
+    drawn: bool,
+}
+
 /// Whether the next labelled row will be marked. Its helper needs primary ink on the tint.
 pub fn will_mark(label: &str) -> bool {
-    PASS.with_borrow(|pass| matches!(pass, Pass::Draw(Some((found, false))) if found == label))
+    PASS.with_borrow(|pass| {
+        matches!(pass, Pass::Draw(Some(landed)) if landed.lit && !landed.drawn && landed.label == label)
+    })
 }
 
 /// Every labelled row of a Settings page passes through here as it is built (`setting` and
@@ -294,9 +307,11 @@ pub fn row(label: &str, helper: &str, frame: El) -> El {
             }
             frame
         }
-        Pass::Draw(Some((found, marked))) if !*marked && found.as_str() == label => {
-            *marked = true;
-            frame.child(mark())
+        Pass::Draw(Some(landed)) if !landed.drawn && landed.label == label => {
+            landed.drawn = true;
+            // The mark and the slot it leaves are the row's first child either way, so the
+            // words and the control after them keep their paths when the mark goes.
+            frame.child(if landed.lit { mark() } else { slot() })
         }
         Pass::Draw(_) => frame,
     })
@@ -337,6 +352,11 @@ fn mark() -> El {
         .transition(Transition::opacity().springs(SpringPair::new(SNAPPY, POP)))
 }
 
+/// What the mark leaves on its row once its time is up: out of flow, empty and inert.
+fn slot() -> El {
+    el().pin(Some(3.), Some(3.), Some(3.), Some(3.)).inert()
+}
+
 /// `page`'s rows, by building it.
 fn read(s: &Workspace, page: Page) -> Vec<Indexed> {
     // Shortcuts owns its own filter; this search links to the page, never bypasses it.
@@ -368,7 +388,11 @@ pub fn draw(s: &Workspace, page: Page) -> El {
         .found
         .as_ref()
         .filter(|found| found.page == page)
-        .map(|found| (found.label.clone(), false));
+        .map(|found| Landed {
+            label: found.label.clone(),
+            lit: found.lit,
+            drawn: false,
+        });
     PASS.set(Pass::Draw(found));
     let body = super::settings_view::body(s, page);
     PASS.set(Pass::Draw(None));
@@ -629,6 +653,7 @@ impl Workspace {
             page: hit.page,
             label,
             until: Instant::now() + MARKED_FOR,
+            lit: true,
         });
         if hit.row {
             tx.scroll_center("settings-found");
@@ -636,16 +661,25 @@ impl Workspace {
         }
     }
 
-    /// Take the mark off the row a search landed on once its time is up.
+    /// Take the mark off the row a search landed on once its time is up. The row keeps the
+    /// mark's slot while Settings stays on its page.
     pub fn poll_settings(&mut self, now: Instant, tx: &mut Tx) -> bool {
-        let Some(found) = &self.settings_nav.found else {
+        let open = self.settings_open();
+        let Some(found) = &mut self.settings_nav.found else {
             return false;
         };
-        if now < found.until && self.settings_open() {
+        if !open {
+            self.settings_nav.found = None;
+            return true;
+        }
+        if !found.lit {
+            return false;
+        }
+        if now < found.until {
             tx.wake_after(found.until - now);
             return false;
         }
-        self.settings_nav.found = None;
+        found.lit = false;
         true
     }
 

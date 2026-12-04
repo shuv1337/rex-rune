@@ -1,7 +1,7 @@
 //! Settings → Terminal's font picker, its Advanced font settings page, and what the
 //! typography settings do to a pane. The pickers list `font_picker::TEST_FAMILIES`, not this
 //! machine's fonts.
-use super::pane_verb_tests::{Camera, framed_terminal, rect};
+use super::pane_verb_tests::{Camera, app_fonts, framed_terminal, rect};
 use super::*;
 use crate::app::{
     font_picker::{FontPick, FontPurpose},
@@ -58,9 +58,8 @@ fn settings_on(section: Place, prepare: impl FnOnce(&mut Workspace)) -> Runtime<
         Place::AdvancedFont => ws.open_advanced_fonts(&mut rune::Tx::default()),
         Place::Section(section) => ws.open_section(section),
     }
-    let mut rt = runtime_at(ws, (1440., 1000.));
     // The app's own frame hook: it scrolls a list's selection into view.
-    rt.poll = Some(crate::app::poll);
+    let mut rt = polled_runtime_at(ws, (1440., 1000.));
     settle(&mut rt);
     rt
 }
@@ -858,8 +857,10 @@ fn font_fallback_on_the_command_line_still_overrides_the_saved_list() {
         )
     );
     let handle = rune::App::new(AppSpec::new("Rex", (1024., 700.), placeholder, view)).handle();
-    let path = std::env::temp_dir().join(format!("rex-font-override-{}.json", std::process::id()));
+    let scratch = crate::app::scratch::Folder::new("font-override");
+    let path = scratch.join("workspace.json");
     let mut ws = Workspace::new(options, settings, path, handle, None);
+    ws.test_folder = Some(scratch);
     ws.perform(Intent::Settings, &mut rune::Tx::default());
     ws.open_advanced_fonts(&mut rune::Tx::default());
     let mut rt = runtime_at(ws, (1440., 1000.));
@@ -893,8 +894,7 @@ fn advanced_controls_are_searchable_and_pickers_fit_the_minimum_window() {
     ws.settings.font_family = "A very long missing family with an apostrophe's name".into();
     ws.settings.font_fallbacks = vec!["Gone fallback with a long family name".into()];
     ws.perform(Intent::Settings, &mut rune::Tx::default());
-    let mut rt = runtime_at(ws, (640., 480.));
-    rt.poll = Some(crate::app::poll);
+    let mut rt = polled_runtime_at(ws, (640., 480.));
     settle(&mut rt);
     let mut camera = Camera::new();
     for (query, label, control) in [
@@ -986,12 +986,6 @@ fn listed_fallbacks(rt: &Runtime<Workspace>) -> Vec<String> {
             })
         })
         .collect()
-}
-
-/// The app's own fonts, for the camera (see `terminal_settings_tests::app_fonts`).
-fn app_fonts() -> rune::text::TextSystem {
-    let fonts = crate::app::fonts::load("IBM Plex Mono", &[]);
-    rune::text::TextSystem::new(fonts.files, fonts.families)
 }
 
 /// The font settings as drawn: the Typography card, the picker on each scope, and the

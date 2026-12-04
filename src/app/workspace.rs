@@ -1766,12 +1766,17 @@ impl Workspace {
                     self.select_window(self.active, session, id, tx);
                 }
             }
-            Intent::ClientAction(name, args) => { super::actions::run(self, name, &args, tx); }
+            Intent::ClientAction(name, args) => {
+                super::actions::run(self, name, &args, tx);
+            }
             Intent::Switcher => self.picker(true),
             Intent::InsertPath(index) => self.insert_path(index, tx),
             Intent::NewSession => self.create_session(self.active, None, tx),
             Intent::CreateOn(host, name) => self.create_session(host, name, tx),
-            Intent::SwitchHost(host) => { self.close_panel(tx); self.activate_host(host, tx); }
+            Intent::SwitchHost(host) => {
+                self.close_panel(tx);
+                self.activate_host(host, tx);
+            }
             Intent::MovePaneTo(id) => self.move_pane_to_tab(&id, tx),
             Intent::ChooseHost(query) => {
                 let title = if query.is_empty() {
@@ -1784,7 +1789,11 @@ impl Workspace {
             Intent::RetryHost(host) => self.send(host, HostCommand::Reconnect),
             Intent::ChooseTheme => {
                 self.themes = self.theme_dirs.list();
-                self.open_panel(PanelKind::Themes, "Terminal theme", &[("", "Filter themes…", "")]);
+                self.open_panel(
+                    PanelKind::Themes,
+                    "Terminal theme",
+                    &[("", "Filter themes…", "")],
+                );
                 if let Some(current) = self.entries().iter().position(|e| e.current) {
                     let panel = self.panel.as_mut().unwrap();
                     panel.selected = current;
@@ -1823,7 +1832,11 @@ impl Workspace {
             Intent::RemoteControl(host) => self.toggle_remote_control(host),
             Intent::ClientLabel => {
                 let label = self.settings.client_label();
-                self.open_panel(PanelKind::Form(Form::ClientLabel), "Client label", &[("Label", "Name this computer in Rex client lists", &label)]);
+                self.open_panel(
+                    PanelKind::Form(Form::ClientLabel),
+                    "Client label",
+                    &[("Label", "Name this computer in Rex client lists", &label)],
+                );
             }
             Intent::HostShell(host) => {
                 let title = format!("Default shell on {}", self.settings.hosts[host].label);
@@ -1831,7 +1844,7 @@ impl Workspace {
                 self.open_panel(
                     PanelKind::Form(Form::HostShell(host)),
                     &title,
-                    &[("Shell", "Server default — e.g. zsh or /bin/zsh", &shell)],
+                    &[("Shell", "Server default, e.g. zsh or /bin/zsh", &shell)],
                 );
             }
             Intent::DownloadFolder => {
@@ -1875,21 +1888,44 @@ impl Workspace {
                 if let Some(session) = self.model().selected.clone() {
                     let from = self.focused_block();
                     let layout = self.new_terminal(self.active);
-                    let payload = json!({"window_label":DEFAULT_TAB_LABEL,"layout":layout,"focus":true});
-                    self.open_terminal(self.active, "session.new_window", payload, &session, from.as_deref());
+                    let payload =
+                        json!({"window_label":DEFAULT_TAB_LABEL,"layout":layout,"focus":true});
+                    self.open_terminal(
+                        self.active,
+                        "session.new_window",
+                        payload,
+                        &session,
+                        from.as_deref(),
+                    );
                 }
             }
             Intent::Split(direction) => {
                 self.exit_copy_mode();
-                if let (Some(session), Some(block)) = (self.model().selected.clone(), self.focused_block()) {
+                if let (Some(session), Some(block)) =
+                    (self.model().selected.clone(), self.focused_block())
+                {
                     let layout = self.new_terminal(self.active);
                     let payload = self.split_payload(self.active, &block, direction, layout);
-                    self.open_terminal(self.active, "session.new_split", payload, &session, Some(&block));
+                    self.open_terminal(
+                        self.active,
+                        "session.new_split",
+                        payload,
+                        &session,
+                        Some(&block),
+                    );
                 }
             }
             Intent::RenameSession => {
-                let label = self.model().view().and_then(|v| v.label.clone()).unwrap_or_default();
-                self.open_panel(PanelKind::Form(Form::RenameSession(None)), "Rename session", &[("Session name", "", &label)]);
+                let label = self
+                    .model()
+                    .view()
+                    .and_then(|v| v.label.clone())
+                    .unwrap_or_default();
+                self.open_panel(
+                    PanelKind::Form(Form::RenameSession(None)),
+                    "Rename session",
+                    &[("Session name", "", &label)],
+                );
             }
             Intent::RenameWindow(id) => {
                 if let Some(target) = self.current_tab(&id) {
@@ -1903,7 +1939,8 @@ impl Workspace {
                     "Close this tab?",
                     "session.close_window",
                     json!({"window_id":id}),
-                    "Ends every program in this tab on the server. Closing the app itself leaves programs running.",
+                    "Ends every program in this tab on the server. Closing the app itself leaves \
+                     programs running.",
                 ),
             },
             Intent::Window(target, action) => self.tab_action(target, action, tx),
@@ -1949,7 +1986,8 @@ impl Workspace {
                 }
                 if let Some(reason) = self.shared_write_blocked(host) {
                     self.inform(format!(
-                        "{} cannot be edited: {reason}. Edit its default shell locally, or turn off shared host sync in Settings → Remote Hosts.",
+                        "{} cannot be edited: {reason}. Edit its default shell locally, or turn \
+                         off shared host sync in Settings → Remote Hosts.",
                         self.settings.hosts[host].label
                     ));
                     return;
@@ -1974,8 +2012,16 @@ impl Workspace {
                     &format!("Edit {}", h.label),
                     &[
                         ("Host name", "my-host", &h.label),
-                        ("Endpoint", "https://host.example.ts.net, ssh://user@host or unix:///path", &h.endpoint),
-                        ("Default shell", "Server default — e.g. zsh or /bin/zsh", h.shell.as_deref().unwrap_or("")),
+                        (
+                            "Endpoint",
+                            "https://host.example.ts.net, ssh://user@host or unix:///path",
+                            &h.endpoint,
+                        ),
+                        (
+                            "Default shell",
+                            "Server default, e.g. zsh or /bin/zsh",
+                            h.shell.as_deref().unwrap_or(""),
+                        ),
                     ],
                 );
                 if let Some(panel) = &mut self.panel {
@@ -1988,7 +2034,8 @@ impl Workspace {
                 }
                 if let Some(reason) = self.shared_write_blocked(host) {
                     self.inform(format!(
-                        "{} cannot be removed: {reason}. Turn off shared host sync in Settings → Remote Hosts to manage it locally.",
+                        "{} cannot be removed: {reason}. Turn off shared host sync in Settings → \
+                         Remote Hosts to manage it locally.",
                         self.settings.hosts[host].label
                     ));
                     return;
@@ -2006,9 +2053,18 @@ impl Workspace {
                 let label = self.settings.hosts[host].label.clone();
                 let opened_shared_id = self
                     .is_shared_managed(host)
-                    .then(|| self.settings.hosts[host].shared.as_ref().map(|l| l.id.clone()))
+                    .then(|| {
+                        self.settings.hosts[host]
+                            .shared
+                            .as_ref()
+                            .map(|l| l.id.clone())
+                    })
                     .flatten();
-                self.open_panel(PanelKind::RemoveHost(host), &format!("Remove {label}?"), &[]);
+                self.open_panel(
+                    PanelKind::RemoveHost(host),
+                    &format!("Remove {label}?"),
+                    &[],
+                );
                 if let Some(panel) = &mut self.panel {
                     panel.opened_shared_id = opened_shared_id;
                 }
@@ -2449,7 +2505,8 @@ impl Workspace {
                 }
                 let title = format!("Close {} in {}?", target.name, target.tab);
                 let description = format!(
-                    "Ends the program in this pane on {}. Closing the app itself keeps programs running.",
+                    "Ends the program in this pane on {}. Closing the app itself keeps programs \
+                     running.",
                     self.settings.hosts[target.host].label
                 );
                 self.confirm(&title, "block.close", payload, &description);
@@ -2934,8 +2991,15 @@ impl Workspace {
                         .or_else(|| {
                             let panel = self.panel.as_ref()?;
                             match form {
-                                Form::AddHost if panel.save_shared && !self.can_save_shared_host() => {
-                                    Some("Local Rex server is not ready to save shared hosts. Turn off \"Save to shared Rex host list\" to add locally, or reconnect first.".to_owned())
+                                Form::AddHost
+                                    if panel.save_shared && !self.can_save_shared_host() =>
+                                {
+                                    Some(
+                                        "Local Rex server is not ready to save shared hosts. Turn \
+                                         off \"Save to shared Rex host list\" to add locally, or \
+                                         reconnect first."
+                                            .to_owned(),
+                                    )
                                 }
                                 Form::EditHost(host) => {
                                     let saved = self.settings.hosts.get(host)?;
@@ -2950,7 +3014,8 @@ impl Workspace {
                                         .flatten();
                                     if panel.opened_shared_id != current_shared_id {
                                         return Some(
-                                            "This host's shared status changed while Edit host was open. Reopen Edit host to edit it."
+                                            "This host's shared status changed while Edit host was \
+                                             open. Reopen Edit host to edit it."
                                                 .to_owned(),
                                         );
                                     }
@@ -2961,7 +3026,8 @@ impl Workspace {
                                         && self.has_pending_shared_write_for(id)
                                     {
                                         return Some(
-                                            "A shared host change for this host is already in progress."
+                                            "A shared host change for this host is already in \
+                                             progress."
                                                 .to_owned(),
                                         );
                                     }
@@ -2986,7 +3052,9 @@ impl Workspace {
                     Form::ClientLabel => {
                         self.settings.client_label = Some(values[0].clone());
                         self.save();
-                        self.inform("Client label saved. Reopen the client to use it on every host.");
+                        self.inform(
+                            "Client label saved. Reopen the client to use it on every host.",
+                        );
                     }
                     Form::HostShell(host) => {
                         self.settings.hosts[host].shell =
@@ -3001,26 +3069,42 @@ impl Workspace {
                             ));
                         }
                     }
-                    Form::RenameSession(None) => self.request("session.set_label", json!({"label":values[0]})),
-                    Form::RenameSession(Some(session)) => {
-                        self.session_request(&session, "session.set_label", json!({"label":values[0]}))
+                    Form::RenameSession(None) => {
+                        self.request("session.set_label", json!({"label":values[0]}))
                     }
+                    Form::RenameSession(Some(session)) => self.session_request(
+                        &session,
+                        "session.set_label",
+                        json!({"label":values[0]}),
+                    ),
                     Form::RenameWindow(id) => match tab {
                         Some(tab) => self.set_tab_label(&tab, &values[0]),
-                        None => self.request("session.set_window_label", json!({"window_id":id,"label":values[0]})),
+                        None => self.request(
+                            "session.set_window_label",
+                            json!({"window_id":id,"label":values[0]}),
+                        ),
                     },
                     Form::RenamePane(id) => match target {
                         Some(target) => self.send(
                             target.host,
                             HostCommand::Request {
                                 method: "session.set_block_label".into(),
-                                payload: json!({"session_id":target.session,"block_id":id,"label":values[0]}),
+                                payload: json!({
+                                    "session_id": target.session,
+                                    "block_id": id,
+                                    "label": values[0],
+                                }),
                             },
                         ),
-                        None => self.request("session.set_block_label", json!({"block_id":id,"label":values[0]})),
+                        None => self.request(
+                            "session.set_block_label",
+                            json!({"block_id":id,"label":values[0]}),
+                        ),
                     },
                     Form::AddHost if save_shared => {
-                        if let Err(reason) = self.start_shared_add(values[0].clone(), values[1].clone()) {
+                        if let Err(reason) =
+                            self.start_shared_add(values[0].clone(), values[1].clone())
+                        {
                             self.notify(reason);
                         }
                     }
@@ -3038,7 +3122,9 @@ impl Workspace {
                     ),
                     Form::AddSsh(index) => {
                         let socket = values.get(2).map(String::as_str).unwrap_or_default();
-                        let endpoint = self.discovery.candidates[index].machine.ssh_endpoint(&values[1], socket);
+                        let endpoint = self.discovery.candidates[index]
+                            .machine
+                            .ssh_endpoint(&values[1], socket);
                         self.add_host(
                             Host {
                                 label: values[0].clone(),

@@ -186,7 +186,8 @@ mod tests {
 
     #[test]
     fn padding_file_bounds_and_steps_keep_zero_and_thirty_two() {
-        let path = std::env::temp_dir().join(format!("rex-m27-bounds-{}.json", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rex-m27-bounds.json");
         for (value, expected) in [(-5., 0.), (0., 0.), (4.5, 4.5), (32., 32.), (55., 32.)] {
             let mut settings = Settings {
                 pane_padding: value,
@@ -203,7 +204,6 @@ mod tests {
             back.step_padding(true, 1.);
             assert_eq!(back.padding(), (0., 32.));
         }
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -219,8 +219,8 @@ mod tests {
             assert!(!settings.interface.fade_inactive_pane_headers);
             assert!(!settings.interface.fade_pane_headers_in_inactive_window);
         }
-        let path =
-            std::env::temp_dir().join(format!("rex-header-fade-{}.json", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rex-header-fade.json");
         for pane in [false, true] {
             for window in [false, true] {
                 let mut settings = Settings::default();
@@ -238,7 +238,6 @@ mod tests {
                 assert_eq!(Settings::load(&path).unwrap().interface, settings.interface);
             }
         }
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -251,7 +250,8 @@ mod tests {
             let settings: Settings = serde_json::from_value(value).unwrap();
             assert!(!settings.interface.tabs_fill_available_space);
         }
-        let path = std::env::temp_dir().join(format!("rex-tab-fill-{}.json", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rex-tab-fill.json");
         for fill in [true, false] {
             let mut settings = Settings::default();
             settings.interface.tabs_fill_available_space = fill;
@@ -265,7 +265,6 @@ mod tests {
             assert_eq!(back.interface, settings.interface);
             assert!(back.vertical_tabs);
         }
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -314,7 +313,8 @@ mod tests {
             let settings: Settings = serde_json::from_value(value).unwrap();
             assert_eq!(settings.interface.tab_icon_count, 1);
         }
-        let path = std::env::temp_dir().join(format!("rex-tab-icons-{}.json", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rex-tab-icons.json");
         for count in [0, 1, 2, 3, 4, 5, 6, 255] {
             let mut settings = Settings::default();
             settings.interface.tab_icon_count = count;
@@ -324,7 +324,6 @@ mod tests {
             assert_eq!(back.interface.tab_icon_count, count.min(5));
             assert!(back.interface.tabs_fill_available_space);
         }
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -338,7 +337,8 @@ mod tests {
             let settings: Settings = serde_json::from_value(value).unwrap();
             assert_eq!(settings.interface.tab_icon_color, TabIconColor::Never);
         }
-        let path = std::env::temp_dir().join(format!("rex-tab-colour-{}.json", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rex-tab-colour.json");
         for (mode, word) in [
             (TabIconColor::Always, "always"),
             (TabIconColor::ActivePane, "active_pane"),
@@ -354,7 +354,6 @@ mod tests {
                 word
             );
         }
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -391,10 +390,8 @@ mod tests {
 
     #[test]
     fn toolbar_modes_persist() {
-        let path = std::env::temp_dir().join(format!(
-            "rex-toolbar-persistence-{}.json",
-            std::process::id()
-        ));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rex-toolbar-persistence.json");
         for (toolbar, word) in [
             (ToolbarBehavior::Always, "always"),
             (ToolbarBehavior::OnHover, "on_hover"),
@@ -409,6 +406,5 @@ mod tests {
                 word
             );
         }
-        std::fs::remove_file(path).unwrap();
     }
 }

@@ -288,7 +288,10 @@ from the layout they set rather than the app's default. Of the Wayland scripts,
 names, so point it at a disposable one.
 
 - `connection-only-smoke.py`: a missing or stale socket must never execute the Rex
-  CLI.
+  CLI. It and `keymap-fixture.py` build `rex-probe` from the checkout first
+  (`scripts/rex_probe.py`; a no-op when it is current) unless `REX_PROBE` or an
+  argument names one, and refuse a probe that cannot answer `rex-probe --version`,
+  so a stale build is never reused silently.
 - `ssh-setup-smoke.py`: the real opt-in setup UI against a private localhost sshd
   and preview.14 executable, with isolated HOME/XDG state and SSH config. Checks
   attachment-only, Not now, confirmed native start, zero created sessions and
@@ -348,8 +351,9 @@ names, so point it at a disposable one.
   coordinates; no personal server or clipboard.
 - `x11-smoke.py`: real X11 events (forms, clipboard, exact pointer copy and raw
   Kitty key isolation). Requires `REX_SERVER` explicitly set to a disposable
-  server (no autostart); `REX_BIN` selects a debug or release client. Runs the
-  client with its own HOME and the pane padding pinned.
+  server (no autostart) and `xclip`; `REX_BIN` selects a debug or release client.
+  Runs the client with its own HOME and the pane padding pinned, and pastes only
+  once the private display's CLIPBOARD holds what was copied.
 - `scroll-selection-x11.py`: private-server Unicode copy checks after scrolling,
   drag autoscroll, and Shift selection in a fullscreen mouse-tracking TUI without
   breaking ordinary mouse reports.

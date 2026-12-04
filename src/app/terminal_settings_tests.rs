@@ -1,5 +1,5 @@
 //! Settings → Terminal and what its cursor, keyboard and selection settings do in a pane.
-use super::pane_verb_tests::{Camera, framed_terminal, rect};
+use super::pane_verb_tests::{Camera, app_fonts, framed_terminal, rect};
 use super::*;
 use crate::app::{panel::SettingsSection, select_copy::memory, term};
 use rex_rune::{
@@ -686,8 +686,7 @@ fn a_character_option_composes_reaches_the_program_without_alt() {
     for block in ["block:b", "block:c"] {
         live_terminal(&mut ws, block, &sender);
     }
-    let mut rt = runtime(ws);
-    rt.poll = Some(crate::app::poll);
+    let mut rt = polled_runtime(ws);
     let mods = |shift, ctrl, alt| Mods {
         shift,
         ctrl,
@@ -1043,8 +1042,7 @@ fn one_option_key_alone_sends_alt_and_the_other_composes() {
         );
         ws.local_keymap = crate::app::actions::resolve(&ws.settings.shortcut_file.overrides);
         ws.keymap_generation += 1;
-        let mut rt = runtime(ws);
-        rt.poll = Some(crate::app::poll);
+        let mut rt = polled_runtime(ws);
         rt.frame(1. / 60.);
         rt
     };
@@ -1382,12 +1380,6 @@ fn terminal_controls_are_indexed_and_reachable_at_minimum_size() {
     }
 }
 
-/// The app's Plex Mono stack for the camera, instead of the headless system mono slot.
-fn app_fonts() -> rune::text::TextSystem {
-    let fonts = crate::app::fonts::load("IBM Plex Mono", &[]);
-    rune::text::TextSystem::new(fonts.files, fonts.families)
-}
-
 /// A window at 2×, in the app's fonts while the camera is on.
 fn studio(ws: Workspace, camera: bool) -> Runtime<Workspace> {
     let size = if std::env::var_os("REX_M25_MINIMUM").is_some() {
@@ -1395,12 +1387,7 @@ fn studio(ws: Workspace, camera: bool) -> Runtime<Workspace> {
     } else {
         (1024., 700.)
     };
-    let env = Env::new(true, 2.);
-    let mut rt = if camera {
-        Runtime::with_text(ws, view, size, env, app_fonts())
-    } else {
-        crate::app::fonts::test_runtime(ws, view, size, env)
-    };
+    let mut rt = super::pane_verb_tests::studio(ws, size, Env::new(true, 2.), camera);
     settle(&mut rt);
     rt
 }

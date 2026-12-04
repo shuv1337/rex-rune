@@ -1396,7 +1396,8 @@ fn a_server_action_runs_once_on_its_host_for_the_pane_on_screen() {
 #[test]
 fn the_list_shows_about_twenty_rows_and_scrolls_to_the_rest() {
     let (ws, ..) = fixture();
-    let mut rt = runtime_at(ws, (1440., 1000.));
+    // The app's poll hook reveals the selection as it moves.
+    let mut rt = polled_runtime_at(ws, (1440., 1000.));
     click(&mut rt, "commands");
     for _ in 0..30 {
         rt.frame(1. / 60.);
@@ -1466,10 +1467,6 @@ fn the_list_shows_about_twenty_rows_and_scrolls_to_the_rest() {
             mods: Mods::default(),
         });
         rt.frame(1. / 60.);
-        // The app's poll hook reveals the selection; the headless runtime has no hooks.
-        rt.update(|s, tx| {
-            crate::app::poll(s, 0., tx);
-        });
     }
     for _ in 0..30 {
         rt.frame(1. / 60.);

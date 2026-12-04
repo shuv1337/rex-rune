@@ -252,8 +252,7 @@ fn system_appearance_switches_palette_and_pair_in_the_same_frame() {
     );
     theme_messages(&rx);
     ws.perform(Intent::Settings, &mut rune::Tx::default());
-    let mut rt = runtime_at(ws, (640., 480.));
-    rt.poll = Some(crate::app::poll);
+    let mut rt = polled_runtime_at(ws, (640., 480.));
     rt.set_system_dark(false);
     rt.frame(1. / 60.);
     assert!(theme_messages(&rx).is_empty());
