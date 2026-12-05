@@ -698,9 +698,6 @@ fn forward(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, prefix: Vec<String>) -
 /// A release reaches the PTY only when its press did: keys a shortcut, popup or field took
 /// keep their releases local, even when the popup closed in between.
 pub fn on_key_up(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if layout_switch_key(&ev.key) {
-        return false;
-    }
     let code = tx.physical_key();
     let base = tx.key_base();
     let identity = Input {
@@ -710,8 +707,14 @@ pub fn on_key_up(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
         repeat: false,
     }
     .identity();
+    // A recorded lock hold outranks the logical key: under XKB `grp:caps_toggle`, releasing
+    // Shift first makes a held Caps Lock's release arrive as Group Next on its own physical
+    // key, and it still retires the hold and releases as the lock that was pressed.
     if lock_key(&ev.key) || s.forwarded.get(&identity).is_some_and(|f| f.lock.is_some()) {
         return lock_key_up(s, ev, &identity, code, base);
+    }
+    if layout_switch_key(&ev.key) {
+        return false;
     }
     let consumed = s.bindings.consumed.remove(&identity).is_some();
     if s.is_prompt_open() || s.session_inspector_open() {

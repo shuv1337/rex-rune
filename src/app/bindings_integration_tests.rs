@@ -1195,6 +1195,32 @@ fn a_lock_release_reaches_the_terminal_only_after_its_press_did() {
     assert!(edges(&mut rt, Key::CapsLock, false).is_empty());
 }
 
+/// XKB `grp:caps_toggle`: Shift+Caps Lock presses Caps Lock, and releasing Shift first
+/// delivers that physical key's release as Group Next. The recorded hold still retires and
+/// releases as the lock that was pressed, and a Group Next with no hold stays local.
+#[test]
+fn a_lock_released_as_group_next_still_retires_its_hold() {
+    let (mut ws, _rx) = tabbed_workspace("single");
+    let (sender, sent) = flume::unbounded();
+    live_terminal(&mut ws, "block:a", &sender);
+    let mut rt = runtime(ws);
+    key(&mut rt, Code::CapsLock, plain(Key::CapsLock), true, false);
+    assert_eq!(sent_keys(&sent).len(), 1);
+    key(&mut rt, Code::CapsLock, plain(Key::GroupNext), false, false);
+    let keys = sent_keys(&sent);
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0]["key"], "caps_lock");
+    assert_eq!(keys[0]["action"], "release");
+    assert!(rt.state.forwarded.is_empty());
+    // No press went out on this key, so the layout switch's release is still not the
+    // terminal's.
+    rt.update(|s, tx| {
+        assert!(!crate::app::input::on_key_up(s, &plain(Key::GroupNext), tx));
+    });
+    assert!(sent_keys(&sent).is_empty());
+    assert!(rt.state.forwarded.is_empty());
+}
+
 #[test]
 fn a_held_lock_repeats_and_releases_only_in_the_pane_its_press_went_to() {
     let (mut ws, _rx) = tabbed_workspace("split");
