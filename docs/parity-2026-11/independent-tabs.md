@@ -35,7 +35,9 @@ Every reader goes through `HostModel::active_window_id`, `window_of`, `window` a
 `is_active_window`: this client's tab while it exists, else the server's active tab, else the
 first. The sidebar, toolbar, Commands' tab rows, `tab_in_front` and `tab_seen`,
 `session_icon`, `active_tab_place`, Next/Previous across sessions, the focus history request
-and the worker's `reconcile` (which streams only the shown tab's terminals) all use them.
+and the worker's `reconcile` all use them. So another client's change never starts a terminal
+stream for a tab this client has not shown; a tab this client showed earlier keeps its pane
+workers, hidden (`Visible(false)`) as before.
 `src/app/independent_tab_tests.rs` fails if production code under `src/app/` or the
 connection module reads `view.active_window_id` anywhere but `active_tab.rs`.
 
@@ -45,15 +47,18 @@ connection module reads `view.active_window_id` anywhere but `active_tab.rs`.
 | --- | --- |
 | Another client's `session_view_changed`, `event_dropped` re-read | Ignored; only the position is updated, or a closed tab steps to its neighbour. |
 | `Navigate` with a tab (sidebar, toolbar, switcher, Go to tab, Activity, Back/Forward, Next/Previous across sessions) | `session.focus_window` as before, then the tab is chosen. |
-| `client.tab.next` / `client.tab.previous` | `Workspace::step_tab` picks the neighbour of this client's tab (or of a navigation still on its way), stopping at the ends as Rex does, and navigates to it. `session.focus_next_window` / `session.focus_previous_window` are no longer sent. |
-| Coming back to a session without naming a tab | When the server names another tab active, `session.focus_window` for this client's tab replaces the `session.view` read, so API 19 focus history records the tab on screen. |
+| `client.tab.next` / `client.tab.previous` | `Workspace::step_tab` picks the neighbour of this client's tab (or of a navigation still on its way, in that navigation's session; nothing while it goes to another host or to a session whose tabs are not known yet), stopping at the ends as Rex does, and navigates to it. `session.focus_next_window` / `session.focus_previous_window` are no longer sent. |
+| Coming back to a session without naming a tab | When the server names another tab active, `session.focus_window` for this client's tab replaces the `session.view` read, so API 19 focus history records the tab on screen. If that tab has just closed (`not_found` or `conflict`), the view is read instead and the tab settles on its neighbour. |
 | `session.new_window` | The reply's `window_id`, unless the request had `focus: false`. |
 | `client.undo_close` | The reply's `window_id`; a restored session without one starts on the server's tab. |
 | `focus_history.reverse` | The reply's tab in the target session. |
 | `--block` at startup | The tab holding the block. |
 | `session.focus_direction`, `session.focus_next_pane`, `session.focus_previous_pane` | When the server names another tab active, `session.focus_window` for this client's tab first, so the pane move happens on screen. |
-| `session.move_block`, `session.swap_blocks`, `session.focus_block`, `session.zoom_block`, direct `session.focus_window` / `focus_next_window` / `focus_previous_window` | The server's active tab before and after is compared; when it moved, this client shows the new one (`focus_window` shows the tab it names). |
-| Config `client.action` (no dot in its name, with a session) | Aligned first like a relative verb. When it returns no client actions and no other action is out, the session is read once and a changed active tab is shown. Block actions (`com.superlogical.*`) are neither aligned nor followed. |
+| `session.focus_block`, `session.zoom_block` | The tab that holds the block, whatever tab the server had before. |
+| `session.move_block` | When the moved pane was its tab's focused pane (read before sending), the tab it moved to; otherwise nothing, even if another client switches tabs meanwhile. |
+| Direct `session.focus_window` | The tab it names. |
+| `session.swap_blocks`, direct `session.focus_next_window` / `focus_previous_window` | The server's active tab before and after is compared; when it moved, this client shows the new one. |
+| Config `client.action` (no dot in its name, with a session) | Aligned first like a relative verb; when that fails, or the server still names another tab afterwards, the action is not sent and a notice says so. When it returns no client actions, no other action is out and it never asked a `rex.ui` question, the session is read once and a changed active tab is shown. Block actions (`com.superlogical.*`) are neither aligned nor followed. |
 | Reconnect | Views are dropped, local tabs are kept; a tab that closed meanwhile steps to its neighbour by its saved position. |
 
 ## Checks
@@ -66,11 +71,14 @@ connection module reads `view.active_window_id` anywhere but `active_tab.rs`.
   `new_window` adopts its reply despite interleaved tabs, and `focus: false` does not move;
   closes, Undo close of a tab and a session, and focus history across sessions; relative
   verbs and coming back align only when drifted; `event_dropped` and reconnects keep the tab
-  or its neighbour; config versus block `client.action`; moving a focused versus unfocused
-  pane; `--block` startup.
+  or its neighbour; config versus block `client.action`, and no action sent when alignment fails; a focused pane
+  moved or a pane focused onto the tab the server already shows, and an unfocused pane moved
+  while another client switches tabs; coming back after this client's tab closed unseen;
+  `--block` startup.
 - `src/app/independent_tab_tests.rs`: every surface shows this client's tab while the server
   names another; another client's switch adds no history entry and its tab still notifies;
-  Next/Previous tab step from this client's tab without wrapping; the lint guard.
+  Next/Previous tab step from this client's tab without wrapping, and during a navigation to
+  another session step that session or nothing; the lint guard.
 - `scripts/independent-tabs-private.py` (with `examples/independent_tabs_probe.rs`) starts a
   disposable `/usr/bin/rex` server with a private socket, HOME and XDG folders under TMPDIR,
   attaches two production host workers to one session and checks, against the real server:

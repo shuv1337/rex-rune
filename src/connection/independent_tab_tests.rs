@@ -47,6 +47,10 @@ struct Fake {
     history: Option<(String, String)>,
     /// The tab a config `client.action` focuses, as a Lua action may.
     action_switch: Option<String>,
+    /// Refuse `session.focus_window`, as for a tab that just closed.
+    refuse_focus: bool,
+    /// Another client focuses this tab while a `session.move_block` is handled.
+    switch_on_move: Option<String>,
 }
 
 fn tab(id: &str, blocks: &[&str]) -> Tab {
@@ -211,6 +215,7 @@ impl Fake {
                 vec![],
             ),
             "session.view" => (Ok(self.view(&session)), vec![]),
+            "session.focus_window" if self.refuse_focus => (Err("conflict"), vec![]),
             "session.focus_window" => {
                 match self.focus(&session, payload["window_id"].as_str().unwrap()) {
                     Ok(events) => (Ok(json!({})), events),
@@ -310,6 +315,9 @@ impl Fake {
                 s.tabs[to].blocks.push(block);
                 if focused {
                     s.active = Some(s.tabs[to].id.clone());
+                }
+                if let Some(window) = self.switch_on_move.take() {
+                    self.session(&session).unwrap().active = Some(window);
                 }
                 (Ok(json!({})), vec![self.changed(&session)])
             }
@@ -863,11 +871,23 @@ async fn a_config_action_shows_the_tab_it_switched_to_but_a_block_action_does_no
     );
 }
 
+fn move_block(host: &HostConnection, block: &str, anchor: &str) {
+    request(
+        host,
+        "session.move_block",
+        json!({"block_id": block, "anchor_block_id": anchor}),
+    );
+}
+
 #[tokio::test]
-async fn moving_a_pane_shows_its_tab_only_when_the_server_moved_there() {
+async fn moving_a_pane_shows_its_tab_only_when_it_was_the_focused_pane() {
     let server = Server::start(Fake::with(vec![(
         S,
-        vec![tab("t1", &["block:a", "block:x"]), tab("t2", &["block:b"])],
+        vec![
+            tab("t1", &["block:a", "block:x"]),
+            tab("t2", &["block:b"]),
+            tab("t3", &["block:c"]),
+        ],
         "t1",
     )]))
     .await;
@@ -876,25 +896,130 @@ async fn moving_a_pane_shows_its_tab_only_when_the_server_moved_there() {
         m.connected && tab_of(m, S).as_deref() == Some("t1")
     })
     .await;
-    // An unfocused pane: the server's tab stays, and so does this client's.
-    request(
-        &host,
-        "session.move_block",
-        json!({"block_id": "block:x", "anchor_block_id": "block:b"}),
-    );
+    // An unfocused pane, while another client switches the server to t3 at the same moment:
+    // this client stays where it is.
+    server.with(|f| f.switch_on_move = Some("t3".into()));
+    move_block(&host, "block:x", "block:b");
     served(&server, &host, "session.move_block", 1).await;
+    assert_eq!(
+        server
+            .with(|f| f.session(S).unwrap().active.clone())
+            .as_deref(),
+        Some("t3")
+    );
     assert_eq!(
         tab_of(&host.model.lock().unwrap(), S).as_deref(),
         Some("t1")
     );
-    // The focused pane: the server goes with it, and this client follows.
-    request(
-        &host,
-        "session.move_block",
-        json!({"block_id": "block:a", "anchor_block_id": "block:b"}),
-    );
+    // The focused pane: this client goes with it, although another client had already left
+    // the server on that tab (so the server's tab does not change).
+    server.other(|f| f.focus(S, "t2").unwrap()).await;
+    let latest = revision(&server, S);
+    assert_eq!(shown(&host, S, latest).await.as_deref(), Some("t1"));
+    move_block(&host, "block:a", "block:b");
     served(&server, &host, "session.move_block", 2).await;
     until(&host, |m| tab_of(m, S).as_deref() == Some("t2")).await;
+}
+
+#[tokio::test]
+async fn focusing_a_pane_shows_its_tab_even_when_the_server_is_already_there() {
+    let server = Server::start(Fake::with(vec![(
+        S,
+        vec![tab("t1", &["block:a"]), tab("t2", &["block:b"])],
+        "t1",
+    )]))
+    .await;
+    let host = server.spawn(false);
+    until(&host, |m| {
+        m.connected && tab_of(m, S).as_deref() == Some("t1")
+    })
+    .await;
+    server.other(|f| f.focus(S, "t2").unwrap()).await;
+    let latest = revision(&server, S);
+    assert_eq!(shown(&host, S, latest).await.as_deref(), Some("t1"));
+    request(&host, "session.focus_block", json!({"block_id": "block:b"}));
+    served(&server, &host, "session.focus_block", 1).await;
+    until(&host, |m| tab_of(m, S).as_deref() == Some("t2")).await;
+    // Zooming a pane of the tab on screen keeps it, whatever the server had.
+    server.other(|f| f.focus(S, "t1").unwrap()).await;
+    request(&host, "session.zoom_block", json!({"block_id": "block:b"}));
+    served(&server, &host, "session.zoom_block", 1).await;
+    assert_eq!(
+        tab_of(&host.model.lock().unwrap(), S).as_deref(),
+        Some("t2")
+    );
+}
+
+#[tokio::test]
+async fn a_config_action_is_not_sent_when_the_server_cannot_show_this_clients_tab() {
+    let server = Server::start(Fake::with(vec![(
+        S,
+        vec![tab("t1", &[]), tab("t2", &[])],
+        "t1",
+    )]))
+    .await;
+    let host = server.spawn(false);
+    until(&host, |m| {
+        m.connected && tab_of(m, S).as_deref() == Some("t1")
+    })
+    .await;
+    server.other(|f| f.focus(S, "t2").unwrap()).await;
+    let latest = revision(&server, S);
+    shown(&host, S, latest).await;
+    server.with(|f| f.refuse_focus = true);
+    action(&host, "layout");
+    until(&host, |m| m.notice.as_deref() == Some(ACTION_NOT_ALIGNED)).await;
+    // Anything sent after it arrives after it: the action never went.
+    request(
+        &host,
+        "session.set_window_label",
+        json!({"window_id": "t1", "label": "x"}),
+    );
+    served(&server, &host, "session.set_window_label", 1).await;
+    assert_eq!(server.with(|f| f.count("session.focus_window")), 1);
+    assert_eq!(server.with(|f| f.count("client.action")), 0);
+    assert_eq!(
+        tab_of(&host.model.lock().unwrap(), S).as_deref(),
+        Some("t1")
+    );
+}
+
+#[tokio::test]
+async fn coming_back_after_this_clients_tab_closed_unseen_settles_on_its_neighbour() {
+    let server = Server::start(Fake::with(vec![
+        (S, vec![tab("t1", &[]), tab("t2", &[])], "t1"),
+        (R, vec![tab("r1", &[])], "r1"),
+    ]))
+    .await;
+    let host = server.spawn(false);
+    until(&host, |m| {
+        m.connected && tab_of(m, S).as_deref() == Some("t1")
+    })
+    .await;
+    navigated(&host, 1, S, Some("t2")).await;
+    navigated(&host, 2, R, None).await;
+    server.other(|f| f.focus(S, "t1").unwrap()).await;
+    let latest = revision(&server, S);
+    assert_eq!(shown(&host, S, latest).await.as_deref(), Some("t2"));
+    // Another client closes t2; its event has not reached this client yet.
+    server.with(|f| {
+        f.close(S, "t2");
+    });
+    let from = log_len(&server);
+    navigated(&host, 3, S, None).await;
+    let sent = sent_after(&server, from);
+    assert!(
+        sent.iter()
+            .any(|s| s.method == "session.focus_window" && s.payload["window_id"] == "t2"),
+        "{sent:?}"
+    );
+    assert!(
+        sent.iter()
+            .any(|s| s.method == "session.view" && s.payload["session_id"] == S)
+    );
+    let m = host.model.lock().unwrap();
+    assert_eq!(m.selected.as_deref(), Some(S));
+    assert_eq!(tab_of(&m, S).as_deref(), Some("t1"));
 }
 
 #[tokio::test]

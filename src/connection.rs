@@ -379,6 +379,10 @@ impl ProtocolStats {
     }
 }
 
+/// A config action is not sent when the server cannot be shown the tab on screen.
+pub const ACTION_NOT_ALIGNED: &str =
+    "Action not sent: Rex could not make the tab on screen active. Try it again.";
+
 /// What the person is told when the server took a stop request.
 const STOP_ACCEPTED: &str = "Server stop accepted. Rex Rune will not start it again.";
 
@@ -2932,11 +2936,22 @@ async fn run_host(
                         if let HostCommand::Action { generation, request } = command {
                             // A config action acts on the server's active tab and may switch it:
                             // show the server this client's tab first, and note where it was.
+                            // When that fails, or the server still names another tab, the action
+                            // is not sent: it would act on a tab this client does not show.
                             let tab = match request.session_id.clone() {
                                 Some(session) if !request.action.contains('.') => {
-                                    if let Err(error) = align_server_window(&mut control, shared, &mut state, &mut sweep, &session).await {
-                                        shared.update(|m| m.notice = Some(format!("{error:#}")));
-                                        if !matches!(error.downcast_ref::<rexrs::Error>(), Some(rexrs::Error::Api(_))) { return Err(error); }
+                                    let wanted = shared.model.lock().expect("host model").drifted_tab(&session);
+                                    let aligned = match align_server_window(&mut control, shared, &mut state, &mut sweep, &session).await {
+                                        Ok(_) => true,
+                                        Err(error) if matches!(error.downcast_ref::<rexrs::Error>(), Some(rexrs::Error::Api(_))) => false,
+                                        Err(error) => return Err(error),
+                                    };
+                                    let moved = wanted.is_some_and(|wanted| {
+                                        shared.model.lock().expect("host model").server_active_window_id(&session) != Some(wanted.as_str())
+                                    });
+                                    if !aligned || moved {
+                                        shared.update(|m| m.notice = Some(ACTION_NOT_ALIGNED.into()));
+                                        continue;
                                     }
                                     let before = server_tab(shared, &session);
                                     Some((session, before))
@@ -3528,14 +3543,11 @@ const RELATIVE_TO_ACTIVE_TAB: [&str; 5] = [
     "session.focus_previous_window",
 ];
 
-/// This client's requests that may move the server's active tab as a side effect. When one
-/// does, this client shows the tab it moved to.
-const MAY_MOVE_ACTIVE_TAB: [&str; 7] = [
-    "session.move_block",
+/// This client's requests that may move the server's active tab without naming where. When
+/// one does, this client shows the tab it moved to. Requests that name a tab or a block are
+/// resolved from what they name instead ([`tab_choice`]).
+const MAY_MOVE_ACTIVE_TAB: [&str; 3] = [
     "session.swap_blocks",
-    "session.focus_block",
-    "session.zoom_block",
-    "session.focus_window",
     "session.focus_next_window",
     "session.focus_previous_window",
 ];
@@ -3578,7 +3590,24 @@ async fn reselect(
     session: &str,
     api19: bool,
 ) -> Result<()> {
-    if !align_server_window(control, shared, state, sweep, session).await? && api19 {
+    let aligned = match align_server_window(control, shared, state, sweep, session).await {
+        Ok(aligned) => aligned,
+        // This client's tab closed before its event arrived: read the view, which settles
+        // the tab on its neighbour (and records the visit on API 19 and newer).
+        Err(error)
+            if matches!(
+                error.downcast_ref::<rexrs::Error>(),
+                Some(rexrs::Error::Api(
+                    rexrs::ApiError::NotFound { .. } | rexrs::ApiError::Conflict { .. }
+                ))
+            ) =>
+        {
+            refresh(control, shared, state, sweep, session).await?;
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    if !aligned && api19 {
         refresh(control, shared, state, sweep, session).await?;
     }
     Ok(())
@@ -3590,14 +3619,35 @@ enum TabChoice {
     /// The tab `session.new_window` creates, unless asked not to focus it.
     Created,
     Named(String),
+    /// The tab that holds this block once the request is done.
+    Block(String),
 }
 
-fn tab_choice(method: &str, payload: &Value) -> TabChoice {
+/// Read before the request is sent: whether a moved block was its tab's focused pane is a
+/// question about the layout the person acted on.
+fn tab_choice(shared: &Shared, method: &str, payload: &Value) -> TabChoice {
+    let named = |key: &str| payload[key].as_str().map(str::to_owned);
     match method {
         "session.new_window" if payload["focus"] != json!(false) => TabChoice::Created,
-        "session.focus_window" => payload["window_id"]
-            .as_str()
-            .map_or(TabChoice::Unnamed, |w| TabChoice::Named(w.to_owned())),
+        "session.focus_window" => named("window_id").map_or(TabChoice::Unnamed, TabChoice::Named),
+        "session.focus_block" | "session.zoom_block" => {
+            named("block_id").map_or(TabChoice::Unnamed, TabChoice::Block)
+        }
+        // A focused pane takes focus with it to its new tab; any other pane leaves this
+        // client where it is, whatever another client does meanwhile.
+        "session.move_block" => named("block_id")
+            .filter(|block| {
+                let m = shared.model.lock().expect("host model");
+                payload["session_id"]
+                    .as_str()
+                    .and_then(|session| m.views.get(session))
+                    .is_some_and(|view| {
+                        view.windows
+                            .iter()
+                            .any(|w| w.focused_block_id.as_deref() == Some(block))
+                    })
+            })
+            .map_or(TabChoice::Unnamed, TabChoice::Block),
         _ => TabChoice::Unnamed,
     }
 }
@@ -3613,11 +3663,21 @@ fn choose_requested_tab(
 ) {
     let window = match chosen {
         TabChoice::Unnamed => None,
-        TabChoice::Created => reply["window_id"].as_str(),
-        TabChoice::Named(window) => Some(window.as_str()),
+        TabChoice::Created => reply["window_id"].as_str().map(str::to_owned),
+        TabChoice::Named(window) => Some(window.clone()),
+        TabChoice::Block(block) => shared
+            .model
+            .lock()
+            .expect("host model")
+            .window_with_block(session, block),
     };
     if window.is_some() || before.is_some() {
-        adopt_server_tab(shared, session, before.and_then(Option::as_deref), window);
+        adopt_server_tab(
+            shared,
+            session,
+            before.and_then(Option::as_deref),
+            window.as_deref(),
+        );
     }
 }
 
@@ -3989,7 +4049,7 @@ async fn handle_command(
                 .as_deref()
                 .filter(|_| MAY_MOVE_ACTIVE_TAB.contains(&&*method))
                 .map(|session| server_tab(shared, session));
-            let chosen = tab_choice(&method, &payload);
+            let chosen = tab_choice(shared, &method, &payload);
             translate_request_for_revision(control.welcome().api_revision, &method, &mut payload);
             let reply = request(control, &method, payload).await?;
             let after_session = if method == "session.detach" {
@@ -4017,7 +4077,7 @@ async fn handle_command(
             if let Some(dir) = shell_dir_of(control, &session, &cwd_from).await {
                 crate::layout::with_cwd(&mut payload["layout"], &dir);
             }
-            let chosen = tab_choice(&method, &payload);
+            let chosen = tab_choice(shared, &method, &payload);
             translate_request_for_revision(control.welcome().api_revision, &method, &mut payload);
             // Creation is sent once. A failure follows the ordinary request path; never replay.
             let reply = request(control, &method, payload).await?;

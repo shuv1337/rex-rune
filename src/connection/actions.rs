@@ -43,6 +43,9 @@ pub(super) type TabWatch = (String, Option<String>);
 impl Pending {
     fn promote(&mut self, deadline: Instant) {
         self.exclusive = false;
+        // A prompt can stay open for minutes while other clients switch tabs: a change seen
+        // when it finishes is no longer this action's to show.
+        self.tab = None;
         let end = TokioInstant::from_std(deadline) + TIMEOUT;
         if end > self.timer.deadline() {
             self.timer.as_mut().reset(end);
@@ -170,12 +173,16 @@ mod tests {
             response,
             timer: Box::pin(tokio::time::sleep_until(now + TIMEOUT)),
             exclusive: true,
-            tab: None,
+            tab: Some(("session".into(), Some("tab".into()))),
         }]);
         assert!(waits.exclusive());
         let expected = now + Duration::from_secs(300) + TIMEOUT;
         waits.promote((now + Duration::from_secs(300)).into_std());
         assert!(!waits.exclusive());
+        assert!(
+            waits.0[0].tab.is_none(),
+            "a prompted action's tab change is not followed"
+        );
         assert_eq!(waits.0[0].timer.deadline(), expected);
         waits.promote(now.into_std());
         assert_eq!(waits.0[0].timer.deadline(), expected);

@@ -108,6 +108,7 @@ impl HostModel {
             true
         });
         if let Some(selected) = self.selected.as_deref()
+            && self.sessions.iter().any(|s| s.session_id == selected)
             && !self.local_tabs.contains_key(selected)
             && let Some(view) = self.views.get(selected)
         {

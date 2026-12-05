@@ -165,6 +165,50 @@ fn next_and_previous_tab_step_from_this_clients_tab_and_stop_at_the_ends() {
     assert_eq!(navigations(&rx), ["split", "third"]);
 }
 
+#[test]
+fn next_tab_during_a_navigation_to_another_session_steps_that_session_or_nothing() {
+    let mut tx = rune::Tx::default();
+    let (mut ws, rx) = drifted("single", "single");
+    ws.hosts[0].model.sessions.push(session("o"));
+    // On its way to a session whose tabs are not known yet: nothing to step, and above all
+    // not the session it is leaving.
+    ws.select_visit(0, "o".into(), &mut tx);
+    assert!(navigations(&rx).is_empty(), "the visit itself names no tab");
+    crate::app::actions::run(
+        &mut ws,
+        "client.tab.next",
+        &serde_json::Value::Null,
+        &mut tx,
+    );
+    assert!(navigations(&rx).is_empty());
+    // Once its tabs are known, Next tab steps there.
+    ws.hosts[0].model.views.insert(
+        "o".into(),
+        serde_json::from_value(serde_json::json!({"revision": 1, "session_id": "o",
+            "active_window_id": "o1", "windows": [
+                {"window_id": "o1", "layers": []}, {"window_id": "o2", "layers": []}]}))
+        .unwrap(),
+    );
+    crate::app::actions::run(
+        &mut ws,
+        "client.tab.next",
+        &serde_json::Value::Null,
+        &mut tx,
+    );
+    let sent: Vec<_> = rx
+        .try_iter()
+        .filter_map(|c| match c {
+            HostCommand::Navigate {
+                session,
+                window: Some(window),
+                ..
+            } => Some((session, window)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, [("o".to_owned(), "o2".to_owned())]);
+}
+
 /// The server's `active_window_id` is read in `connection/active_tab.rs` alone. Anywhere else
 /// it would show another client's tab, which is what #237 fixed.
 #[test]
@@ -196,11 +240,15 @@ fn only_active_tab_reads_the_servers_active_tab() {
             continue;
         }
         let text = std::fs::read_to_string(path).unwrap();
-        let production = text
-            .split_once("#[cfg(test)]\nmod tests {")
-            .map_or(text.as_str(), |(before, _)| before);
-        for (number, line) in production.lines().enumerate() {
-            let mut rest = line;
+        // Line by line, so a CRLF checkout reads the same: production code ends where an
+        // inline `#[cfg(test)] mod tests {` begins.
+        let lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches('\r')).collect();
+        let end = lines
+            .windows(2)
+            .position(|pair| pair[0].trim() == "#[cfg(test)]" && pair[1].trim() == "mod tests {")
+            .unwrap_or(lines.len());
+        for (number, line) in lines[..end].iter().enumerate() {
+            let mut rest: &str = line;
             while let Some(at) = rest.find(".active_window_id") {
                 rest = &rest[at + ".active_window_id".len()..];
                 // A call is the accessor; a field is the server's value.

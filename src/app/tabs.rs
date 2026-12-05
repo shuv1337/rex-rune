@@ -180,20 +180,23 @@ impl Workspace {
         self.observe_navigation();
         self.bindings.sequence.clear();
         let host = self.hosts[self.active].id;
+        // A navigation on its way decides the session too: stepping the one it is leaving
+        // would undo it. One to another host, or to a session whose tabs are not known yet,
+        // has nothing to step from.
+        let pending = self.navigation.pending.as_ref().map(|p| p.visit.clone());
         let model = self.model();
-        let Some(session) = model.selected.clone() else {
+        let (session, window) = match pending {
+            Some(visit) if visit.host != host => return,
+            Some(visit) => (visit.session, visit.window),
+            None => match model.selected.clone() {
+                Some(session) => (session, None),
+                None => return,
+            },
+        };
+        let Some(view) = model.views.get(&session) else {
             return;
         };
-        let Some(view) = model.view() else {
-            return;
-        };
-        let pending = self
-            .navigation
-            .pending
-            .as_ref()
-            .filter(|p| p.visit.host == host && p.visit.session == session)
-            .and_then(|p| p.visit.window.clone());
-        let Some(current) = pending.or_else(|| model.active_window_id(&session).map(str::to_owned))
+        let Some(current) = window.or_else(|| model.active_window_id(&session).map(str::to_owned))
         else {
             return;
         };
