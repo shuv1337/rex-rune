@@ -49,6 +49,9 @@ struct Fake {
     action_switch: Option<String>,
     /// Refuse `session.focus_window`, as for a tab that just closed.
     refuse_focus: bool,
+    /// Accept `session.focus_window` but leave the active tab, as when another client
+    /// switches it straight back.
+    focus_undone: bool,
     /// Another client focuses this tab while a `session.move_block` is handled.
     switch_on_move: Option<String>,
 }
@@ -216,6 +219,9 @@ impl Fake {
             ),
             "session.view" => (Ok(self.view(&session)), vec![]),
             "session.focus_window" if self.refuse_focus => (Err("conflict"), vec![]),
+            "session.focus_window" if self.focus_undone => {
+                (Ok(json!({})), vec![self.changed(&session)])
+            }
             "session.focus_window" => {
                 match self.focus(&session, payload["window_id"].as_str().unwrap()) {
                     Ok(events) => (Ok(json!({})), events),
@@ -982,6 +988,39 @@ async fn a_config_action_is_not_sent_when_the_server_cannot_show_this_clients_ta
         tab_of(&host.model.lock().unwrap(), S).as_deref(),
         Some("t1")
     );
+}
+
+#[tokio::test]
+async fn a_config_action_is_not_sent_when_the_server_still_shows_another_tab_after_aligning() {
+    let server = Server::start(Fake::with(vec![(
+        S,
+        vec![tab("t1", &[]), tab("t2", &[])],
+        "t1",
+    )]))
+    .await;
+    let host = server.spawn(false);
+    until(&host, |m| {
+        m.connected && tab_of(m, S).as_deref() == Some("t1")
+    })
+    .await;
+    server.other(|f| f.focus(S, "t2").unwrap()).await;
+    let latest = revision(&server, S);
+    shown(&host, S, latest).await;
+    // The focus succeeds, but the view read after it still names t2.
+    server.with(|f| f.focus_undone = true);
+    action(&host, "layout");
+    until(&host, |m| m.notice.as_deref() == Some(ACTION_NOT_ALIGNED)).await;
+    request(
+        &host,
+        "session.set_window_label",
+        json!({"window_id": "t1", "label": "x"}),
+    );
+    served(&server, &host, "session.set_window_label", 1).await;
+    assert_eq!(server.with(|f| f.count("session.focus_window")), 1);
+    assert_eq!(server.with(|f| f.count("client.action")), 0);
+    let m = host.model.lock().unwrap();
+    assert_eq!(m.server_active_window_id(S), Some("t2"));
+    assert_eq!(tab_of(&m, S).as_deref(), Some("t1"));
 }
 
 #[tokio::test]

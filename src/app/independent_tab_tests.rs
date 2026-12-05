@@ -209,6 +209,38 @@ fn next_tab_during_a_navigation_to_another_session_steps_that_session_or_nothing
     assert_eq!(sent, [("o".to_owned(), "o2".to_owned())]);
 }
 
+#[test]
+fn next_tab_during_a_navigation_to_another_host_sends_nothing_to_the_old_one() {
+    let mut tx = rune::Tx::default();
+    let mut ws = workspace_hosts(2);
+    for index in 0..2 {
+        ws.hosts[index].model = drifted("single", "single").0.hosts[0].model.clone();
+    }
+    let old = capture_host(&mut ws, 0);
+    let new = capture_host(&mut ws, 1);
+    // From host 0's first tab, Previous across sessions wraps to host 1's last tab and
+    // settles before going there. Next tab on host 0 alone would go to its `split`.
+    ws.cycle_tab(-1, &mut tx);
+    assert!(
+        ws.navigation
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.dispatch_at.is_some())
+    );
+    assert_eq!(ws.active, 0, "still on the old host until it settles");
+    crate::app::actions::run(
+        &mut ws,
+        "client.tab.next",
+        &serde_json::Value::Null,
+        &mut tx,
+    );
+    assert!(
+        navigations(&old).is_empty(),
+        "nothing stepped on the host being left"
+    );
+    assert!(navigations(&new).is_empty());
+}
+
 /// The server's `active_window_id` is read in `connection/active_tab.rs` alone. Anywhere else
 /// it would show another client's tab, which is what #237 fixed.
 #[test]
