@@ -6,6 +6,10 @@
 
 - **Rex Server API 37:** Rex Rune negotiates revisions 0 through 37, including Rex `1.0.2-preview.1`. On API 33 and later, Undo Close sends `undoable_for_secs: 60` for a pane, tab or session a person closed, because those servers ignore the older `undoable` flag; servers on API 20 through 32 still get `undoable: true`. The vendored SDK is regenerated for revision 37 (Tailscale `outbound`, `terminal.input`, `layer_id`, `format.area`), and the new block event members are read without changing what the client does. [Compatibility record](docs/server-api37.md).
 
+### Changed
+
+- **Caps Lock and Num Lock reach kitty keyboard programs (#240):** A program that turns on the kitty keyboard protocol's report-all-keys flag now hears Caps Lock and Num Lock press, repeat and release as `caps_lock` and `num_lock`, named after what the key does: under `caps:swapescape` the Escape key sends `caps_lock`, never `escape`. They go to the focused terminal only from the main view with nothing in the way, and never clear a selection, cancel a pending shortcut sequence, leave copy mode, blur the find bar or reach a terminal under a popup or prompt; a release follows only a press that was sent. Shortcuts and the shortcut recorder still ignore them, the layout-switch keys stay the keyboard's, and local echo keeps its predictions across them. On a private Rex `1.0.2-snapshot.3024` (API 37), legacy mode and kitty flags 1 received zero bytes for them, while kitty flags 10 and 11 received `CSI 57358 u` and `CSI 57358;1:3 u` for Caps Lock and `CSI 57360 u` and `CSI 57360;1:3 u` for Num Lock.
+
 ## 0.16.4 - 2026-12-04
 
 Wayland Restart to finish crash fix (#256), Rune upgraded to `3b6bef2b` (dropping `vendor/winit` and local XKB patches, Rust 1.99.1), DEC 1007 alternate-screen wheel scrolling (#263), optional post-cancel prompt cool-down toggle (#265), plus installer/CI download retry, Xvfb isolation, and Settings search/probe fixes (#257, #258, #259).

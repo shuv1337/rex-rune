@@ -1046,29 +1046,85 @@ fn send_key_uses_explicit_command_and_new_close_actions_ask() {
     assert!(rt.state.panel.as_ref().unwrap().title.contains("Close"));
 }
 
+fn plain(key: Key) -> KeyEvent {
+    KeyEvent {
+        key,
+        mods: Mods::default(),
+    }
+}
+
+/// Caps Lock on its own key, Caps Lock on Escape's key (`caps:swapescape`) and Num Lock.
+const LOCKS: [(Code, Key, &str); 3] = [
+    (Code::CapsLock, Key::CapsLock, "caps_lock"),
+    (Code::Escape, Key::CapsLock, "caps_lock"),
+    (Code::NumLock, Key::NumLock, "num_lock"),
+];
+
+/// Press, repeat and release `code` as `logical`.
+fn hold(rt: &mut Runtime<Workspace>, code: Code, logical: &Key) {
+    for (pressed, repeat) in [(true, false), (true, true), (false, false)] {
+        key(rt, code, plain(logical.clone()), pressed, repeat);
+    }
+}
+
+fn pty_input(rx: &flume::Receiver<HostCommand>) -> Vec<HostCommand> {
+    rx.try_iter()
+        .filter(|c| {
+            matches!(
+                c,
+                HostCommand::Terminal {
+                    command: Command::Key(_)
+                        | Command::KeyWithPrefix { .. }
+                        | Command::Paste(_)
+                        | Command::SendKey(_),
+                    ..
+                }
+            )
+        })
+        .collect()
+}
+
 #[test]
-fn lock_and_layout_switch_keys_stay_with_the_keyboard() {
+fn lock_keys_reach_the_terminal_as_themselves_and_layout_switches_stay_local() {
     let (mut ws, _rx) = tabbed_workspace("single");
     let (sender, sent) = flume::unbounded();
     live_terminal(&mut ws, "block:a", &sender);
     let mut rt = runtime(ws);
-    let plain = |key| KeyEvent {
-        key,
-        mods: Mods::default(),
-    };
-    // Rune reports these as keys from a3a375c8 on. A terminal never saw them before, and
-    // must not start now: named after the physical key, a swapped Escape and Caps Lock
-    // (`caps:swapescape`) would type Escape every time Caps Lock is switched.
+    let host = rt.state.hosts[0].id;
+    rt.state.last_keypress = None;
+    rt.state.focus_history.walk = Some(crate::app::focus_history::Walk {
+        host,
+        epoch: 0,
+        scope: rex_rune::connection::FocusHistoryScope::Any,
+        cursor: Some(7),
+        pending_id: None,
+        pending_deadline: None,
+    });
+    // A kitty keyboard program asks for every key, Caps Lock and Num Lock included; Ghostty
+    // encodes nothing for them otherwise. Named after what the key does: with
+    // `caps:swapescape` the Escape key is Caps Lock and must never type Escape.
+    for (code, logical, name) in LOCKS {
+        hold(&mut rt, code, &logical);
+        let keys = sent_keys(&sent);
+        assert_eq!(keys.len(), 3, "{code:?} as {logical:?}");
+        for (payload, edge) in keys.iter().zip(["press", "repeat", "release"]) {
+            assert_eq!(payload["action"], edge);
+            assert_eq!(payload["key"], name, "{code:?} as {logical:?}");
+            assert_eq!(payload["text"], "");
+            assert_eq!(payload["consumed_mods"], "");
+            assert_eq!(payload["unshifted_codepoint"], 0);
+        }
+        assert!(rt.state.forwarded.is_empty(), "{code:?} as {logical:?}");
+    }
+    // Switching a lock is not typing: the prompt idle clock and a focus history walk stay.
+    assert!(rt.state.last_keypress.is_none());
+    assert!(rt.state.focus_history.walk.is_some());
+    // The layout switches are still the keyboard's alone.
     for (code, logical) in [
-        (Code::CapsLock, Key::CapsLock),
-        (Code::Escape, Key::CapsLock),
-        (Code::NumLock, Key::NumLock),
         (Code::ShiftLeft, Key::GroupNext),
         (Code::AltRight, Key::ModeChange),
     ] {
-        for (pressed, repeat) in [(true, false), (true, true), (false, false)] {
-            key(&mut rt, code, plain(logical.clone()), pressed, repeat);
-        }
+        hold(&mut rt, code, &logical);
         assert_eq!(sent.try_iter().count(), 0, "{code:?} as {logical:?}");
         assert!(rt.state.forwarded.is_empty(), "{code:?} as {logical:?}");
     }
@@ -1084,6 +1140,184 @@ fn lock_and_layout_switch_keys_stay_with_the_keyboard() {
         assert_eq!(keys.len(), 2, "{name}");
         assert!(keys.iter().all(|key| key["key"] == name), "{keys:?}");
     }
+}
+
+#[test]
+fn a_lock_release_reaches_the_terminal_only_after_its_press_did() {
+    let (mut ws, _rx) = tabbed_workspace("single");
+    let (sender, sent) = flume::unbounded();
+    live_terminal(&mut ws, "block:a", &sender);
+    let mut rt = runtime(ws);
+    for (code, logical, _) in LOCKS {
+        // No press, no repeat or release.
+        key(&mut rt, code, plain(logical.clone()), true, true);
+        key(&mut rt, code, plain(logical.clone()), false, false);
+        assert!(sent_keys(&sent).is_empty(), "{code:?} as {logical:?}");
+        // A press a popup kept keeps its repeats and release, after the popup is gone too.
+        rt.update(|s, _| s.picker(false));
+        key(&mut rt, code, plain(logical.clone()), true, false);
+        rt.update(|s, tx| s.close_panel(tx));
+        rt.frame(1. / 60.);
+        key(&mut rt, code, plain(logical.clone()), true, true);
+        key(&mut rt, code, plain(logical.clone()), false, false);
+        assert!(sent_keys(&sent).is_empty(), "{code:?} as {logical:?}");
+        assert!(rt.state.forwarded.is_empty());
+    }
+    // Held with Hyper, a lock key is no more the terminal's than any other key.
+    let none = rune::KeyModifierState::default();
+    rt.set_key_modifier_state(none.with_hyper(true));
+    hold(&mut rt, Code::CapsLock, &Key::CapsLock);
+    rt.set_key_modifier_state(none);
+    assert!(sent_keys(&sent).is_empty());
+    // The Escape key's two lives never share a press: an Escape whose release arrives as
+    // Caps Lock (the layout switched in between) sends no Caps Lock release, a Caps Lock
+    // whose release arrives as Escape sends no Escape release, and each release still
+    // closes its own press.
+    let edges = |rt: &mut Runtime<Workspace>, logical: Key, pressed: bool| {
+        key(rt, Code::Escape, plain(logical), pressed, false);
+        sent_keys(&sent)
+            .iter()
+            .map(|k| {
+                format!(
+                    "{} {}",
+                    k["key"].as_str().unwrap(),
+                    k["action"].as_str().unwrap()
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(edges(&mut rt, Key::Escape, true), ["escape press"]);
+    assert!(edges(&mut rt, Key::CapsLock, false).is_empty());
+    assert_eq!(edges(&mut rt, Key::Escape, false), ["escape release"]);
+    assert_eq!(edges(&mut rt, Key::CapsLock, true), ["caps_lock press"]);
+    assert!(edges(&mut rt, Key::Escape, false).is_empty());
+    assert_eq!(edges(&mut rt, Key::CapsLock, false), ["caps_lock release"]);
+    assert!(rt.state.forwarded.is_empty());
+}
+
+#[test]
+fn lock_keys_keep_the_selection_and_run_no_lock_shortcut() {
+    let (mut ws, _host) = tabbed_workspace("single");
+    // A binding on a lock key never runs: the key is the keyboard's and the terminal's.
+    overrides(
+        &mut ws,
+        json!([
+            {"keys":"[CapsLock]","action":"client.zoom.out"},
+            {"keys":"[NumLock]","action":"client.zoom.out"}
+        ]),
+    );
+    let (sender, sent) = flume::unbounded();
+    super::pane_verb_tests::framed_terminal(&mut ws, "block:a", &sender, b"alpha beta");
+    let mut rt = runtime(ws);
+    let grid = super::pane_verb_tests::rect(&rt, "grid:block:a");
+    let (width, height) = crate::app::term::metrics(rt.state.settings.font_size).cell;
+    let y = grid[1] + height / 2.;
+    rt.pointer_down(grid[0] + width * 0.5, y);
+    rt.pointer_move(grid[0] + width * 4.5, y);
+    rt.pointer_up(grid[0] + width * 4.5, y);
+    rt.frame(1. / 60.);
+    let block = rt.state.term_key("block:a");
+    assert!(rt.state.terminals[&block].has_selection());
+    sent.try_iter().count();
+    for (code, logical, name) in LOCKS {
+        hold(&mut rt, code, &logical);
+        let calls: Vec<_> = sent.try_iter().collect();
+        assert!(
+            !calls.iter().any(|c| matches!(
+                c,
+                HostCommand::Terminal {
+                    command: Command::Selection(_),
+                    ..
+                }
+            )),
+            "{code:?} as {logical:?} cleared the selection"
+        );
+        let keys: Vec<_> = calls
+            .iter()
+            .filter_map(|c| match c {
+                HostCommand::Terminal {
+                    command: Command::Key(key),
+                    ..
+                } => Some(key["key"].as_str().unwrap()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(keys, [name; 3]);
+        assert!(rt.state.terminals[&block].has_selection(), "{code:?}");
+    }
+    assert_eq!(rt.state.settings.ui_scale, 1.0);
+    assert!(rt.state.panel.is_none());
+}
+
+#[test]
+fn lock_keys_leave_a_pending_sequence_copy_mode_and_the_find_bar_alone() {
+    let (mut ws, _host) = tabbed_workspace("single");
+    overrides(
+        &mut ws,
+        json!([{"keys":"ctrl+b>j","action":"client.zoom.in"}]),
+    );
+    let (sender, sent) = flume::unbounded();
+    super::pane_verb_tests::framed_terminal(&mut ws, "block:a", &sender, b"$ ");
+    let mut rt = runtime(ws);
+    rt.frame(1. / 60.);
+    // Between the two keys of a sequence: the sequence waits, and the terminal hears nothing.
+    key(&mut rt, Code::KeyB, ctrl(Key::Command('b')), true, false);
+    key(&mut rt, Code::KeyB, ctrl(Key::Command('b')), false, false);
+    assert_eq!(rt.state.bindings.sequence.depth, 1);
+    for (code, logical, _) in LOCKS {
+        hold(&mut rt, code, &logical);
+        assert_eq!(rt.state.bindings.sequence.depth, 1, "{code:?}");
+        assert!(pty_input(&sent).is_empty(), "{code:?} as {logical:?}");
+    }
+    key(
+        &mut rt,
+        Code::KeyJ,
+        plain(Key::Text("j".into())),
+        true,
+        false,
+    );
+    key(
+        &mut rt,
+        Code::KeyJ,
+        plain(Key::Text("j".into())),
+        false,
+        false,
+    );
+    assert_eq!(rt.state.settings.ui_scale, 1.1);
+    assert!(pty_input(&sent).is_empty());
+
+    // Copy mode keeps going, and the terminal hears nothing.
+    rt.update(|s, tx| s.enter_copy_mode(tx));
+    rt.frame(1. / 60.);
+    assert!(rt.state.in_copy_mode());
+    sent.try_iter().count();
+    for (code, logical, _) in LOCKS {
+        hold(&mut rt, code, &logical);
+        assert!(rt.state.in_copy_mode(), "{code:?} as {logical:?}");
+        assert!(pty_input(&sent).is_empty(), "{code:?} as {logical:?}");
+    }
+    rt.update(|s, _| s.exit_copy_mode());
+    rt.frame(1. / 60.);
+
+    // The find bar keeps the keyboard.
+    rt.update(|s, _| s.open_search());
+    for _ in 0..3 {
+        rt.frame(1. / 60.);
+    }
+    let field = focused(&rt);
+    assert!(
+        field.as_deref().is_some_and(|f| f.contains("search")),
+        "the find bar takes the keys: {field:?}"
+    );
+    sent.try_iter().count();
+    for (code, logical, _) in LOCKS {
+        hold(&mut rt, code, &logical);
+        assert_eq!(focused(&rt), field, "{code:?} as {logical:?}");
+        assert!(pty_input(&sent).is_empty(), "{code:?} as {logical:?}");
+    }
+    let block = rt.state.term_key("block:a");
+    assert!(rt.state.terminals[&block].search.is_some());
+    assert!(rt.state.forwarded.is_empty());
 }
 
 #[test]
