@@ -6,6 +6,10 @@
 
 - **Rex Server API 37:** Rex Rune negotiates revisions 0 through 37, including Rex `1.0.2-preview.1`. On API 33 and later, Undo Close sends `undoable_for_secs: 60` for a pane, tab or session a person closed, because those servers ignore the older `undoable` flag; servers on API 20 through 32 still get `undoable: true`. The vendored SDK is regenerated for revision 37 (Tailscale `outbound`, `terminal.input`, `layer_id`, `format.area`), and the new block event members are read without changing what the client does. [Compatibility record](docs/server-api37.md).
 
+### Fixed
+
+- **Each client keeps its own active tab (#237):** When another client opened or switched a tab in a session Rex Rune also had open, Rex Rune switched with it, because it showed the server's one active tab for the session. Like the macOS client, it now keeps its own tab per session: another client's tab changes are ignored, and if another client closes the tab on screen, Rex Rune shows the tab now in its place. Only this client's own actions change its tab (choosing a tab, opening one, Undo close, Back to previous focus, Go to tab, a config action that switches tabs, moving or focusing a pane into another tab). Next tab and Previous tab now step from the tab on screen and no longer ask the server to step its own active tab; pane focus moves and config actions first tell the server which tab is on screen when another client left a different one active. Pane focus inside a tab is still shared, and the tab is kept across reconnects but not between launches. Terminals stream only for the tab on screen, as before. [Record](docs/parity-2026-11/independent-tabs.md).
+
 ## 0.16.4 - 2026-12-04
 
 Wayland Restart to finish crash fix (#256), Rune upgraded to `3b6bef2b` (dropping `vendor/winit` and local XKB patches, Rust 1.99.1), DEC 1007 alternate-screen wheel scrolling (#263), optional post-cancel prompt cool-down toggle (#265), plus installer/CI download retry, Xvfb isolation, and Settings search/probe fixes (#257, #258, #259).

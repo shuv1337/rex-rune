@@ -32,7 +32,13 @@ struct Pending {
     response: oneshot::Receiver<String>,
     timer: Pin<Box<Sleep>>,
     exclusive: bool,
+    /// A config action's session and the server's active tab before it ran, to show the tab
+    /// the action switched to.
+    tab: Option<TabWatch>,
 }
+
+/// A config action's session and the server's active tab when it was sent.
+pub(super) type TabWatch = (String, Option<String>);
 
 impl Pending {
     fn promote(&mut self, deadline: Instant) {
@@ -68,6 +74,7 @@ impl Waits {
         generation: u64,
         request: Action,
         prompt_deadline: Option<Instant>,
+        tab: Option<TabWatch>,
     ) -> Result<()> {
         let session = request.session_id.clone();
         let block = request.block_id.clone();
@@ -81,6 +88,7 @@ impl Waits {
                     response,
                     timer,
                     exclusive: true,
+                    tab,
                 };
                 if let Some(deadline) = prompt_deadline {
                     pending.promote(deadline);
@@ -95,8 +103,10 @@ impl Waits {
     }
 
     /// Cancel-safe until a reply or deadline is ready. This arm also runs in the
-    /// exclusive wait, so an earlier promoted action can still finish there.
-    pub async fn finished(&mut self, shared: &Shared) -> Result<()> {
+    /// exclusive wait, so an earlier promoted action can still finish there. Gives back a
+    /// config action's [`TabWatch`] when it finished without asking the client to act and no
+    /// other action is out, so the caller can read whether it switched the tab.
+    pub async fn finished(&mut self, shared: &Shared) -> Result<Option<TabWatch>> {
         let (pending, reply) = std::future::poll_fn(|cx| {
             for (index, pending) in self.0.iter_mut().enumerate() {
                 if let Poll::Ready(response) = Pin::new(&mut pending.response).poll(cx) {
@@ -116,20 +126,21 @@ impl Waits {
             .map_err(rexrs::Error::transport)?;
         let reply: ActionResponse = match crate::transport::detached_result(&text) {
             Ok(reply) => reply,
-            Err(error) => return action_error(shared, error),
+            Err(error) => return action_error(shared, error).map(|()| None),
         };
-        if !reply.client_actions.is_empty() {
-            shared.update(|m| {
-                m.client_actions
-                    .extend(reply.client_actions.into_iter().map(|action| Queued {
-                        generation: pending.generation,
-                        session: pending.session.clone(),
-                        block: pending.block.clone(),
-                        action,
-                    }));
-            });
+        if reply.client_actions.is_empty() {
+            return Ok(pending.tab.filter(|_| self.0.is_empty()));
         }
-        Ok(())
+        shared.update(|m| {
+            m.client_actions
+                .extend(reply.client_actions.into_iter().map(|action| Queued {
+                    generation: pending.generation,
+                    session: pending.session.clone(),
+                    block: pending.block.clone(),
+                    action,
+                }));
+        });
+        Ok(None)
     }
 }
 
@@ -159,6 +170,7 @@ mod tests {
             response,
             timer: Box::pin(tokio::time::sleep_until(now + TIMEOUT)),
             exclusive: true,
+            tab: None,
         }]);
         assert!(waits.exclusive());
         let expected = now + Duration::from_secs(300) + TIMEOUT;

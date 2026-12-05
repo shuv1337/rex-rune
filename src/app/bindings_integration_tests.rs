@@ -927,27 +927,22 @@ fn release_inside_settings_does_not_swallow_the_next_comma_hold() {
 }
 
 #[test]
-fn holding_session_tab_navigation_sends_three_focus_requests() {
-    for (code, key_event, method) in [
-        (
-            Code::PageUp,
-            ctrl(Key::PageUp),
-            "session.focus_previous_window",
-        ),
-        (
-            Code::PageDown,
-            ctrl(Key::PageDown),
-            "session.focus_next_window",
-        ),
+fn holding_session_tab_navigation_steps_this_clients_tabs_and_stops_at_the_end() {
+    // Two tabs, single then split. Each press steps from the tab the last one is going to,
+    // so holding the key reaches the end once and then stops there, as Rex does (#237).
+    for (code, key_event, from, to) in [
+        (Code::PageUp, ctrl(Key::PageUp), "split", "single"),
+        (Code::PageDown, ctrl(Key::PageDown), "single", "split"),
     ] {
-        let (ws, rx) = tabbed_workspace("single");
+        let (ws, rx) = tabbed_workspace(from);
         let mut rt = runtime(ws);
         for repeat in [false, true, true] {
             key(&mut rt, code, key_event.clone(), true, repeat);
         }
         let sent = requests(&rx);
-        assert_eq!(sent.len(), 3, "{sent:?}");
-        assert!(sent.iter().all(|r| r.0 == method), "{sent:?}");
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].0, "session.focus_window", "a Navigate: {sent:?}");
+        assert_eq!(sent[0].2["window_id"], to);
     }
 }
 
