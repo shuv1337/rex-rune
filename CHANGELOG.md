@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **Rex Server API 37:** Rex Rune negotiates revisions 0 through 37, including Rex `1.0.2-preview.1`. On API 33 and later, Undo Close sends `undoable_for_secs: 60` for a pane, tab or session a person closed, because those servers ignore the older `undoable` flag; servers on API 20 through 32 still get `undoable: true`. The vendored SDK is regenerated for revision 37 (Tailscale `outbound`, `terminal.input`, `layer_id`, `format.area`), and the new block event members are read without changing what the client does. [Compatibility record](docs/server-api37.md).
+
 ## 0.16.4 - 2026-12-04
 
 Wayland Restart to finish crash fix (#256), Rune upgraded to `3b6bef2b` (dropping `vendor/winit` and local XKB patches, Rust 1.99.1), DEC 1007 alternate-screen wheel scrolling (#263), optional post-cancel prompt cool-down toggle (#265), plus installer/CI download retry, Xvfb isolation, and Settings search/probe fixes (#257, #258, #259).

@@ -3868,14 +3868,34 @@ async fn event_dropped_with_session_id_routes_list_level_session_events() {
 
 #[tokio::test]
 async fn recreated_block_and_session_ids_reread_layout_and_activity() {
+    // API 36 adds `creator_name`, `flavor` and `label` to block events and `reason` to
+    // `block_closed`; the client handles both shapes the same way.
+    for revision in [21, transport::API_REVISION] {
+        recreated_block_and_session_ids(revision).await;
+    }
+}
+
+async fn recreated_block_and_session_ids(revision: u32) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let (phase1_tx, phase1_rx) = tokio::sync::oneshot::channel();
     let (proceed_tx, proceed_rx) = tokio::sync::oneshot::channel();
     let (phase2_tx, phase2_rx) = tokio::sync::oneshot::channel();
+    let block_event = move |kind: &str| {
+        let mut payload = json!({"block_id": "b1"});
+        if revision >= 36 {
+            payload["creator_name"] = json!("com.superlogical.terminal");
+            payload["flavor"] = json!("com.superlogical.terminal.shell");
+            payload["label"] = json!("tests");
+            if kind == "block_closed" {
+                payload["reason"] = json!("exit");
+            }
+        }
+        json!({"type": kind, "payload": payload})
+    };
     let server = tokio::spawn(async move {
         let mut ws = accept(&listener, "rex.control.v1").await;
-        welcome(&mut ws, 21).await;
+        welcome(&mut ws, revision).await;
         let boot_req = recv(&mut ws).await;
         let mut initial = boot();
         let view_with_b1 = |rev: u64| {
@@ -3921,7 +3941,7 @@ async fn recreated_block_and_session_ids_reread_layout_and_activity() {
         }
 
         // 1. `block_closed` clears b1's once-read marks; when b1 returns (undone close),
-        //    the client must re-query b1's status/title/process.
+        //    the client must re-query b1's status/title/process. `block_created` is ignored.
         send(
             &mut ws,
             json!({
@@ -3929,10 +3949,19 @@ async fn recreated_block_and_session_ids_reread_layout_and_activity() {
                 "seq": 11,
                 "payload": {
                     "type": "session_event",
-                    "payload": {
-                        "session_id": SESSION,
-                        "event": {"type": "block_closed", "payload": {"block_id": "b1"}}
-                    }
+                    "payload": {"session_id": SESSION, "event": block_event("block_created")}
+                }
+            }),
+        )
+        .await;
+        send(
+            &mut ws,
+            json!({
+                "type": "event",
+                "seq": 11,
+                "payload": {
+                    "type": "session_event",
+                    "payload": {"session_id": SESSION, "event": block_event("block_closed")}
                 }
             }),
         )

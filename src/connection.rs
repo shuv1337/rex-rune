@@ -656,6 +656,10 @@ const SPLIT_ANCHOR_ID_MIN_API_REVISION: u32 = 1;
 pub const STOP_SERVER_MIN_API_REVISION: u32 = 4;
 const BOOTSTRAP_DATA_TICKETS_MIN_API_REVISION: u32 = 8;
 pub const UNDO_CLOSE_MIN_API_REVISION: u32 = 20;
+/// API 33 replaces the boolean `undoable` with `undoable_for_secs` and ignores `undoable`.
+pub const UNDO_CLOSE_SECS_MIN_API_REVISION: u32 = 33;
+/// What revision 20 to 32 servers always held a close for.
+pub const DEFAULT_UNDO_CLOSE_SECS: u32 = 60;
 pub const UNDO_CLOSE_REQUIRES_API: &str = "Requires Rex Server API 20 or later";
 pub const UNDO_CLOSE_DISCONNECTED: &str = "Connect to the host to undo a close";
 pub const TRANSFER_WINDOW_MIN_API_REVISION: u32 = 22;
@@ -682,6 +686,20 @@ impl LayoutDrop {
     }
 }
 
+/// Marks a human close as undoable in the form the negotiated revision reads.
+fn mark_close_undoable(revision: u32, payload: &mut Value) {
+    let Some(object) = payload.as_object_mut() else {
+        return;
+    };
+    object.remove("undoable");
+    object.remove("undoable_for_secs");
+    if revision >= UNDO_CLOSE_SECS_MIN_API_REVISION {
+        object.insert("undoable_for_secs".into(), json!(DEFAULT_UNDO_CLOSE_SECS));
+    } else if revision >= UNDO_CLOSE_MIN_API_REVISION {
+        object.insert("undoable".into(), json!(true));
+    }
+}
+
 fn translate_request_for_revision(revision: u32, method: &str, payload: &mut Value) {
     if revision < SPLIT_ANCHOR_ID_MIN_API_REVISION
         && method == "session.new_split"
@@ -693,7 +711,7 @@ fn translate_request_for_revision(revision: u32, method: &str, payload: &mut Val
     }
 }
 
-/// Only the close methods that accept `undoable`. Probes and automated requests use `Request`.
+/// Only the close methods that accept `undoable` (API 20-32) or `undoable_for_secs` (API 33+). Probes and automated requests use `Request`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HumanClose {
     Pane,
@@ -3780,9 +3798,7 @@ async fn handle_command(
                     }) {
                         return Ok(CommandEffect::None);
                     }
-                    if control.welcome().api_revision >= UNDO_CLOSE_MIN_API_REVISION {
-                        payload["undoable"] = json!(true);
-                    }
+                    mark_close_undoable(control.welcome().api_revision, &mut payload);
                     (std::borrow::Cow::Borrowed(kind.method()), payload)
                 }
                 HostCommand::Request { method, payload } => {

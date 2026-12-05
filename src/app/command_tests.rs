@@ -1037,7 +1037,7 @@ fn commands_close_exact_targets_without_asking_under_never() {
 #[test]
 fn undo_close_human_confirmations_mark_pane_tab_and_session_even_on_old_clients() {
     use rex_rune::connection::HumanClose;
-    for revision in [13, 19, 20, 21] {
+    for revision in [13, 19, 20, 21, 32, 33, 37] {
         let (mut ws, rx) = tabbed_workspace("split");
         ws.hosts[0].model.protocol.api_revision = Some(revision);
         ws.hosts[0].model.sessions = vec![session("s")];
@@ -1061,6 +1061,7 @@ fn undo_close_human_confirmations_mark_pane_tab_and_session_even_on_old_clients(
                     Ok(HostCommand::Close { kind: actual, payload, .. })
                         if actual == kind && payload["session_id"] == "s"
                             && payload.get("undoable").is_none()
+                            && payload.get("undoable_for_secs").is_none()
                 ),
                 "{action}: the worker, not the UI, adds the flag from the live revision"
             );
