@@ -37,8 +37,9 @@ against snapshot 2562 (`0.1.0-snapshot.2562`, commit `9e2eef18`, API 21).
 `vendor/rexrs/codegen/help.json` is `rex api list --json` from the private
 server, byte-identical to its `/api/help`. The catalog grew from 375,691 to
 386,836 bytes. The 82 control methods are the same; the terminal block gained
-one method, `input`. There are no removals. The table quotes the server's own
-revision notes, which are compiled into the binary.
+one method, `input`. No methods were removed; `undoable` was replaced (see 33).
+The table quotes the server's own revision notes, which are compiled into the
+binary.
 
 | API | Server change | Rex Rune |
 | --- | --- | --- |

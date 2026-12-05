@@ -66,7 +66,8 @@ Local changes:
   metadata.
 - Hand-written `tests/zoom.rs`, `tests/undo.rs`, `tests/focus_history.rs` and
   `tests/ports.rs` cover API 14-21 types: `tiled_zoomed_block_id`
-  absent/null/set on `session::Window`, optional `undoable` flags and
+  absent/null/set on `session::Window`, optional `undoable_for_secs` (API 33's
+  replacement for the `undoable` flags) and
   `client.undo_close` responses, minimal and full `focus_history.reverse`
   responses, and `com.superlogical.terminal.ports` responses with unknown
   `status` values and optional `pid`.

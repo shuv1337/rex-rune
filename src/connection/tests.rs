@@ -3958,7 +3958,7 @@ async fn recreated_block_and_session_ids(revision: u32) {
             &mut ws,
             json!({
                 "type": "event",
-                "seq": 11,
+                "seq": 12,
                 "payload": {
                     "type": "session_event",
                     "payload": {"session_id": SESSION, "event": block_event("block_closed")}
@@ -3971,7 +3971,7 @@ async fn recreated_block_and_session_ids(revision: u32) {
         reply(
             &mut ws,
             &view_req,
-            12,
+            13,
             json!({"client_id": "client:test", "view": {"session_id": SESSION, "label": "snapshot", "revision": 2, "windows": []}}),
         )
         .await;
@@ -3980,7 +3980,7 @@ async fn recreated_block_and_session_ids(revision: u32) {
             &mut ws,
             json!({
                 "type": "event",
-                "seq": 13,
+                "seq": 14,
                 "payload": {
                     "type": "session_event",
                     "payload": {
@@ -3996,7 +3996,7 @@ async fn recreated_block_and_session_ids(revision: u32) {
         reply(
             &mut ws,
             &view_req2,
-            14,
+            15,
             json!({"client_id": "client:test", "view": view_with_b1(3)}),
         )
         .await;
@@ -4011,7 +4011,7 @@ async fn recreated_block_and_session_ids(revision: u32) {
                 "com.superlogical.terminal.title" => json!({"title": "reopened-block"}),
                 _ => json!({}),
             };
-            reply(&mut ws, &req, 14, payload).await;
+            reply(&mut ws, &req, 15, payload).await;
         }
         phase1_tx.send(()).unwrap();
         // Wait for the client test task to observe "reopened-block" before destroying SESSION.
@@ -4023,7 +4023,7 @@ async fn recreated_block_and_session_ids(revision: u32) {
             &mut ws,
             json!({
                 "type": "event",
-                "seq": 15,
+                "seq": 16,
                 "payload": {
                     "type": "session_destroyed",
                     "payload": {"session_id": SESSION}
@@ -4035,7 +4035,7 @@ async fn recreated_block_and_session_ids(revision: u32) {
             &mut ws,
             json!({
                 "type": "event",
-                "seq": 16,
+                "seq": 17,
                 "payload": {
                     "type": "session_created",
                     "payload": {"session_id": SESSION}
@@ -4048,7 +4048,7 @@ async fn recreated_block_and_session_ids(revision: u32) {
         reply(
             &mut ws,
             &list_req,
-            17,
+            18,
             json!({"sessions": [{"session_id": SESSION, "label": "snapshot"}]}),
         )
         .await;
@@ -4059,11 +4059,11 @@ async fn recreated_block_and_session_ids(revision: u32) {
         let mut bg_session = |req: &Value| -> Option<(u64, Value)> {
             match req["method"].as_str()? {
                 "session.attach" => Some((
-                    18,
+                    19,
                     json!({"client_id": "client:test", "view": view_with_b1(4)}),
                 )),
-                "session.view" => Some((18, view_with_b1(4))),
-                "com.superlogical.terminal.program_status" => Some((18, json!({}))),
+                "session.view" => Some((19, view_with_b1(4))),
+                "com.superlogical.terminal.program_status" => Some((19, json!({}))),
                 _ => None,
             }
         };
@@ -4075,11 +4075,11 @@ async fn recreated_block_and_session_ids(revision: u32) {
             match req["method"].as_str().unwrap_or("") {
                 "com.superlogical.terminal.title" => {
                     saw_title = true;
-                    reply(&mut ws, &req, 18, json!({"title": "reopened-session"})).await;
+                    reply(&mut ws, &req, 19, json!({"title": "reopened-session"})).await;
                 }
                 "com.superlogical.terminal.process" => {
                     saw_process = true;
-                    reply(&mut ws, &req, 18, json!({})).await;
+                    reply(&mut ws, &req, 19, json!({})).await;
                 }
                 other => panic!("unexpected request after select: {other}"),
             }

@@ -218,6 +218,8 @@ async fn verify_api32_37(endpoint: &str, revision: u32) -> Result<()> {
         transport::control_with_max_revision(endpoint, None, "private API 32-37 fixture", revision)
             .await?;
     ensure!(control.welcome().api_revision == revision);
+    // An older server (snapshot 2870 and before) does not know the newer methods at all.
+    let server_max = control.welcome().api_server_revision;
 
     // 32: outbound is part of the Tailscale status, left out while built-in Tailscale is off.
     let status = control.call(rexrs::api::server::Status::new()).await?;
@@ -289,12 +291,14 @@ async fn verify_api32_37(endpoint: &str, revision: u32) -> Result<()> {
             "API {revision}: input wrote nothing"
         );
     } else {
+        let refused = match &wrote {
+            Err(rexrs::Error::Api(rexrs::ApiError::RevisionTooLow { .. })) => server_max >= 35,
+            Err(rexrs::Error::Api(rexrs::ApiError::MethodNotFound { .. })) => server_max < 35,
+            _ => false,
+        };
         ensure!(
-            matches!(
-                wrote,
-                Err(rexrs::Error::Api(rexrs::ApiError::RevisionTooLow { .. }))
-            ),
-            "API {revision}: expected revision_too_low for input, got {wrote:?}"
+            refused,
+            "API {revision} on a server up to {server_max}: unexpected input reply {wrote:?}"
         );
         let write = terminal::Write::new("API35\r");
         control.call(write.on(&sid, &block)).await?;
@@ -314,9 +318,11 @@ async fn verify_api32_37(endpoint: &str, revision: u32) -> Result<()> {
         .from(json!({"tag": "active", "x": 0, "y": 0}))
         .to(json!({"tag": "active", "x": 0, "y": 1}));
     let row = format_text(&mut control, &sid, &block, Some(top_rows)).await?;
+    // Servers before 37, and connections pinned below it, ignore the area.
+    let area_honored = revision >= 37 && server_max >= 37;
     ensure!(
-        row.contains("one") && (revision >= 37) != row.contains("three"),
-        "API {revision}: format area returned {row:?}"
+        row.contains("one") && area_honored != row.contains("three"),
+        "API {revision} on a server up to {server_max}: format area returned {row:?}"
     );
 
     // 36: layer IDs on placed blocks, and why a block closed.
@@ -345,8 +351,11 @@ async fn verify_api32_37(endpoint: &str, revision: u32) -> Result<()> {
         described["block"]["layer_id"]
     );
     control.drain_events().for_each(drop);
-    let (_, exiting) =
-        command_session(&mut control, "compat-exit", &["sh", "-c", "sleep 0.3"]).await?;
+    // The program waits for a line, sent only once this connection is attached.
+    let (exit_sid, exiting) =
+        command_session(&mut control, "compat-exit", &["sh", "-c", "read go"]).await?;
+    let release = terminal::Write::new("go\r");
+    control.call(release.on(&exit_sid, &exiting)).await?;
     let closed = block_closed(&mut control, &exiting).await?;
     if revision >= 36 {
         ensure!(
@@ -357,18 +366,22 @@ async fn verify_api32_37(endpoint: &str, revision: u32) -> Result<()> {
         );
     } else {
         ensure!(
-            closed.get("reason").is_none() && closed.get("creator_name").is_none(),
+            ["reason", "creator_name", "flavor", "label"]
+                .iter()
+                .all(|member| closed.get(member).is_none()),
             "API {revision}: block_closed leaked newer members {closed}"
         );
     }
     let close = json!({"session_id": sid, "block_id": block});
     control.call_raw("block.close", close).await?;
     let closed = block_closed(&mut control, &block).await?;
+    let reason = closed.get("reason");
     ensure!(
-        closed
-            .get("reason")
-            .map(|r| r == "request")
-            .unwrap_or(revision < 36),
+        if revision >= 36 {
+            reason == Some(&json!("request"))
+        } else {
+            reason.is_none()
+        },
         "API {revision}: requested close {closed}"
     );
     control.close().await?;
