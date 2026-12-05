@@ -1169,10 +1169,10 @@ fn a_lock_release_reaches_the_terminal_only_after_its_press_did() {
     hold(&mut rt, Code::CapsLock, &Key::CapsLock);
     rt.set_key_modifier_state(none);
     assert!(sent_keys(&sent).is_empty());
-    // The Escape key's two lives never share a press: an Escape whose release arrives as
-    // Caps Lock (the layout switched in between) sends no Caps Lock release, a Caps Lock
-    // whose release arrives as Escape sends no Escape release, and each release still
-    // closes its own press.
+    // One physical key is one hold, whatever the layout makes of it in between. An Escape
+    // whose release arrives as Caps Lock (the layout switched mid-hold) is retired and sends
+    // no Caps Lock release; a Caps Lock whose release arrives as Escape is released as
+    // Caps Lock, never as Escape. Either way one release empties `forwarded`.
     let edges = |rt: &mut Runtime<Workspace>, logical: Key, pressed: bool| {
         key(rt, Code::Escape, plain(logical), pressed, false);
         sent_keys(&sent)
@@ -1188,11 +1188,70 @@ fn a_lock_release_reaches_the_terminal_only_after_its_press_did() {
     };
     assert_eq!(edges(&mut rt, Key::Escape, true), ["escape press"]);
     assert!(edges(&mut rt, Key::CapsLock, false).is_empty());
-    assert_eq!(edges(&mut rt, Key::Escape, false), ["escape release"]);
-    assert_eq!(edges(&mut rt, Key::CapsLock, true), ["caps_lock press"]);
-    assert!(edges(&mut rt, Key::Escape, false).is_empty());
-    assert_eq!(edges(&mut rt, Key::CapsLock, false), ["caps_lock release"]);
     assert!(rt.state.forwarded.is_empty());
+    assert_eq!(edges(&mut rt, Key::CapsLock, true), ["caps_lock press"]);
+    assert_eq!(edges(&mut rt, Key::Escape, false), ["caps_lock release"]);
+    assert!(rt.state.forwarded.is_empty());
+    assert!(edges(&mut rt, Key::CapsLock, false).is_empty());
+}
+
+#[test]
+fn a_held_lock_repeats_and_releases_only_in_the_pane_its_press_went_to() {
+    let (mut ws, _rx) = tabbed_workspace("split");
+    let (b_sender, b_sent) = flume::unbounded();
+    let (c_sender, c_sent) = flume::unbounded();
+    live_terminal(&mut ws, "block:b", &b_sender);
+    live_terminal(&mut ws, "block:c", &c_sender);
+    let mut rt = runtime(ws);
+    assert_eq!(rt.state.focused_block().as_deref(), Some("block:b"));
+    key(&mut rt, Code::CapsLock, plain(Key::CapsLock), true, false);
+    rt.state.hosts[0].model.views.get_mut("s").unwrap().windows[1].focused_block_id =
+        Some("block:c".into());
+    assert_eq!(rt.state.focused_block().as_deref(), Some("block:c"));
+    key(&mut rt, Code::CapsLock, plain(Key::CapsLock), true, true);
+    key(&mut rt, Code::CapsLock, plain(Key::CapsLock), false, false);
+    // Pane C never saw the press, so it gets no repeat or release; pane B gets its release.
+    assert!(sent_keys(&c_sent).is_empty());
+    let edges: Vec<_> = sent_keys(&b_sent)
+        .iter()
+        .map(|k| {
+            format!(
+                "{} {}",
+                k["key"].as_str().unwrap(),
+                k["action"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(edges, ["caps_lock press", "caps_lock release"]);
+    assert!(rt.state.forwarded.is_empty());
+}
+
+#[test]
+fn a_prompt_or_session_inspector_keeps_a_held_locks_release() {
+    let (mut ws, _rx) = tabbed_workspace("single");
+    let (sender, sent) = flume::unbounded();
+    live_terminal(&mut ws, "block:a", &sender);
+    let mut rt = runtime(ws);
+    // Opened between press and release, the session inspector keeps the release.
+    key(&mut rt, Code::NumLock, plain(Key::NumLock), true, false);
+    rt.update(|s, _| s.show_ports(None));
+    assert!(rt.state.session_inspector_open());
+    key(&mut rt, Code::NumLock, plain(Key::NumLock), false, false);
+    let keys = sent_keys(&sent);
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0]["action"], "press");
+    assert!(rt.state.forwarded.is_empty());
+    rt.update(|s, tx| s.close_panel(tx));
+    rt.frame(1. / 60.);
+    // Any other popup lets it through, as for every other key, so no program keeps it held.
+    key(&mut rt, Code::NumLock, plain(Key::NumLock), true, false);
+    rt.update(|s, _| s.picker(false));
+    key(&mut rt, Code::NumLock, plain(Key::NumLock), false, false);
+    let actions: Vec<_> = sent_keys(&sent)
+        .iter()
+        .map(|k| k["action"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(actions, ["press", "release"]);
 }
 
 #[test]

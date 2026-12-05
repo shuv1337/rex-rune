@@ -12,22 +12,16 @@ pub struct Input<'a> {
 }
 
 /// Identity survives modifier release; logical-only drivers have no physical code.
+/// A physical key is one hold whatever the layout makes of it: Caps Lock on Escape's key
+/// (`caps:swapescape`) is `Physical(Escape)`, so its release retires its press even when
+/// the layout switches mid-hold (`input::Forwarded` keeps what the press sent).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Identity {
     Physical(Code),
     Logical(String),
-    /// Caps Lock or Num Lock, wherever the layout put it. Kept apart from the physical key so
-    /// a lock forwarded from a swapped key (`caps:swapescape` puts Caps Lock on Escape)
-    /// never shares a press or release with the key that key types otherwise.
-    Lock(&'static str),
 }
 impl Input<'_> {
     pub fn identity(&self) -> Identity {
-        match self.event.key {
-            Key::CapsLock => return Identity::Lock("caps_lock"),
-            Key::NumLock => return Identity::Lock("num_lock"),
-            _ => {}
-        }
         self.code.map(Identity::Physical).unwrap_or_else(|| {
             Identity::Logical(match &self.event.key {
                 Key::Text(t) => t.to_lowercase(),

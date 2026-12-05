@@ -466,6 +466,15 @@ fn lock_key_reaches_terminal(s: &Workspace, tx: &Tx) -> bool {
         && tx.focused().is_none_or(|key| key == TERMINAL_FOCUS)
 }
 
+/// What a key's press sent to a terminal, kept until its release.
+pub struct Forwarded {
+    /// Option composed the press.
+    pub composed: bool,
+    /// A lock press: its logical key and the pane it went to, which alone gets its repeats
+    /// and release, under the press's name even if the layout switched mid-hold.
+    pub lock: Option<(Key, (HostId, String))>,
+}
+
 /// Send a Caps Lock or Num Lock press or repeat to the focused live terminal, named after
 /// what the key does (`caps:swapescape` makes Escape's key Caps Lock). Unlike `forward` it
 /// leaves the selection, copy mode, the focus history walk and the prompt idle clock alone:
@@ -481,7 +490,14 @@ fn forward_lock_key(s: &mut Workspace, ev: &KeyEvent, tx: &Tx) -> bool {
         repeat: false,
     }
     .identity();
-    if repeat && !s.forwarded.contains_key(&identity) {
+    let Some(target) = s.focused_block().map(|block| s.term_key(&block)) else {
+        return false;
+    };
+    if repeat
+        && !s.forwarded.get(&identity).is_some_and(
+            |held| matches!(&held.lock, Some((key, pane)) if *key == ev.key && *pane == target),
+        )
+    {
         return false;
     }
     if !lock_key_reaches_terminal(s, tx) {
@@ -495,11 +511,22 @@ fn forward_lock_key(s: &mut Workspace, ev: &KeyEvent, tx: &Tx) -> bool {
     let Some(payload) = keys::payload(ev, code, base, action) else {
         return false;
     };
-    let Some(term) = s.active_terminal_mut().filter(|term| term.status().live) else {
+    let Some(term) = s
+        .terminals
+        .get_mut(&target)
+        .filter(|term| term.status().live)
+    else {
         return false;
     };
     if term.try_send(Command::Key(payload)) && !repeat {
-        s.forwarded.insert(identity, false);
+        let lock = Some((ev.key.clone(), target));
+        s.forwarded.insert(
+            identity,
+            Forwarded {
+                composed: false,
+                lock,
+            },
+        );
     }
     true
 }
@@ -611,7 +638,12 @@ fn forward(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, prefix: Vec<String>) -
     .identity();
     // A repeat reaches the PTY only when its press did: a key held across an automatic
     // copy-mode exit (or popup/dialog close) must never leak repeats to the PTY.
-    if repeat && !s.forwarded.contains_key(&identity) {
+    if repeat
+        && !s
+            .forwarded
+            .get(&identity)
+            .is_some_and(|held| held.lock.is_none())
+    {
         return true;
     }
     if tx.focused().is_some_and(|key| key != TERMINAL_FOCUS) {
@@ -653,7 +685,11 @@ fn forward(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, prefix: Vec<String>) -
         });
         s.last_keypress = Some(std::time::Instant::now());
         if !repeat {
-            s.forwarded.insert(identity, composes);
+            let held = Forwarded {
+                composed: composes,
+                lock: None,
+            };
+            s.forwarded.insert(identity, held);
         }
     }
     true
@@ -665,9 +701,6 @@ pub fn on_key_up(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if layout_switch_key(&ev.key) {
         return false;
     }
-    if lock_key(&ev.key) {
-        return lock_key_up(s, ev, tx);
-    }
     let code = tx.physical_key();
     let base = tx.key_base();
     let identity = Input {
@@ -677,12 +710,15 @@ pub fn on_key_up(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
         repeat: false,
     }
     .identity();
+    if lock_key(&ev.key) || s.forwarded.get(&identity).is_some_and(|f| f.lock.is_some()) {
+        return lock_key_up(s, ev, &identity, code, base);
+    }
     let consumed = s.bindings.consumed.remove(&identity).is_some();
     if s.is_prompt_open() || s.session_inspector_open() {
         s.forwarded.remove(&identity);
         return true;
     }
-    let Some(composed) = s.forwarded.remove(&identity) else {
+    let Some(Forwarded { composed, .. }) = s.forwarded.remove(&identity) else {
         return consumed || s.in_copy_mode() || s.panel.is_none();
     };
     if let Some(term) = s.active_terminal_mut()
@@ -697,28 +733,34 @@ pub fn on_key_up(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
-/// A lock key's release follows its press (`forward_lock_key`) and nothing else: a press
-/// kept here keeps its release here, and a prompt or session inspector opened since keeps it
-/// too.
-fn lock_key_up(s: &mut Workspace, ev: &KeyEvent, tx: &Tx) -> bool {
-    let code = tx.physical_key();
-    let base = tx.key_base();
-    let identity = Input {
-        event: ev,
-        code,
-        base,
-        repeat: false,
-    }
-    .identity();
-    if s.forwarded.remove(&identity).is_none() {
+/// The release of a lock key, or of a key whose press went out as a lock. It follows its
+/// press (`forward_lock_key`) and nothing else: one physical release retires the hold, goes
+/// to the pane the press went to under the press's name, and a press kept here keeps its
+/// release here. As in `on_key_up`, only a prompt or session inspector opened since keeps a
+/// forwarded press's release; any other popup lets it through, so no program keeps a key
+/// held.
+fn lock_key_up(
+    s: &mut Workspace,
+    ev: &KeyEvent,
+    identity: &super::bindings::Identity,
+    code: Option<Code>,
+    base: Option<char>,
+) -> bool {
+    s.bindings.consumed.remove(identity);
+    let Some(held) = s.forwarded.remove(identity) else {
         return false;
-    }
+    };
+    // Pressed as another key before the layout switched: retired, never released as a lock.
+    let Some((key, pane)) = held.lock else {
+        return true;
+    };
     if s.is_prompt_open() || s.session_inspector_open() {
         return true;
     }
-    if let Some(term) = s.active_terminal_mut()
+    let lock = KeyEvent { key, mods: ev.mods };
+    if let Some(term) = s.terminals.get_mut(&pane)
         && term.status().live
-        && let Some(payload) = keys::payload(ev, code, base, Action::Release)
+        && let Some(payload) = keys::payload(&lock, code, base, Action::Release)
     {
         term.send(Command::Key(payload));
     }
