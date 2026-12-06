@@ -53,7 +53,7 @@ Preferences are stored as JSON in `$XDG_CONFIG_HOME/rex-rune/workspace.json`
   horizontal value on all four sides);
 - terminal font family (`font_family`), ordered fallback families
   (`font_fallbacks`), font size (`font_size`, in points; `font_size_unit` is
-  `"pt"` once it is, and a file without it, saved off macOS by an older
+  `"pt"` once it is, and a size without it, saved off macOS by an older
   version in logical pixels, is converted once at launch by 72/96 to the
   nearest half point), the manual chrome palette (`chrome_theme`:
   a [built-in, custom or Ghostty palette ID](#themes), with `"midnight"` as the

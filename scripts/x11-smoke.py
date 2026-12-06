@@ -190,7 +190,7 @@ def run():
             text("printf '\\033[2J\\033[HPOINTER_COPY_OK!\\n'")
             key("Return")
             time.sleep(0.3)
-            # A single pane is full-bleed, with 9 px cells at font size 15. Ghostty starts a
+            # A single pane is full-bleed, with 9 px cells at 11.25 pt (15 logical px). Ghostty starts a
             # selection in the cell under the pointer only before 60% of its width, and includes
             # a dragged-over cell only past that same threshold (5 px). Start 2 px into the
             # first column (P). End 3 px into the following ! (column 15), below its threshold,
