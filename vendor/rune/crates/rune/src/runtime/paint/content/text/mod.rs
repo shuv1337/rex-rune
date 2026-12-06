@@ -154,13 +154,6 @@ impl RuntimeCore {
                     return None;
                 }
             }
-        } else if let Some(tc) = self.truncate_clip(i, (r, r_exact), sc, clip) {
-            if tc[2] <= tc[0] || tc[3] <= tc[1] {
-                self.text.set_emit(crate::text::outline::Emit::Atlas);
-                return None;
-            }
-            clip = tc;
-            shown_x = [shown_x[0].max(tc[0]), shown_x[1].min(tc[2])];
         } else if let Some((tc, _, overflows)) = self.text_clip(i, (r, r_exact), sc, clip) {
             if tc[2] <= tc[0] || tc[3] <= tc[1] {
                 self.text.set_emit(crate::text::outline::Emit::Atlas);
@@ -170,6 +163,13 @@ impl RuntimeCore {
             shown = [shown[0].max(tc[1]), shown[1].min(tc[3])];
             shown_x = [shown_x[0].max(tc[0]), shown_x[1].min(tc[2])];
             text_fades = self.tree.nodes[i].text.as_ref().is_some_and(|sp| sp.truncate_fade) && overflows;
+        } else if let Some(tc) = self.truncate_clip(i, (r, r_exact), sc, clip) {
+            if tc[2] <= tc[0] || tc[3] <= tc[1] {
+                self.text.set_emit(crate::text::outline::Emit::Atlas);
+                return None;
+            }
+            clip = tc;
+            shown_x = [shown_x[0].max(tc[0]), shown_x[1].min(tc[2])];
         }
         let rest_origin = [origin[0] - off[0], origin[1] - off[1]];
         let resting_image = snaps && cover.is_none() && ((scale_motion == ScaleMotion::Still && !gliding) || (moving_to_one && !pos_gliding)) && (tk - 1.0).abs() < 1e-5;
@@ -343,6 +343,7 @@ impl RuntimeCore {
                         }
                         None => {
                             let ltr_unindented = spec.cold.text_indent >= 0.0
+                                && !spec.cold.has_negative_line_layout()
                                 && !layout.is_rtl()
                                 && crate::runtime::commit::text_layout::line_alignment(spec) == parley::Alignment::Start;
                             let lead = band_pen_lead(layout, band_key);

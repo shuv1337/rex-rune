@@ -768,6 +768,7 @@ impl RuntimeCore {
         { return false; }
         if self.ambient.is_none() || !self.slots_hold() { return false; }
         if self.commit.virtual_fill.resuming(wall) || self.commit.virtual_items.fill_resuming(wall) { return false; }
+        if self.paint.passive_shape_mode == crate::el::PassiveShapeMode::Live && self.has_dirty_versioned_shape() { return false; }
         // No poll: as on a window resting without a loop, the app's poll runs when its timers,
         // wakes or input ask, each of which takes an ordinary frame.
         self.clock = wall;
@@ -823,6 +824,7 @@ impl RuntimeCore {
             else if !dt.is_finite() || dt < 0.0 || ((self.animating || !has_icons) && dt > max_dt) { "late" }
             else if self.poll_wake_deadline().is_some_and(|d| d <= wall) { "timer due" }
             else if self.commit.virtual_fill.resuming(wall) || self.commit.virtual_items.fill_resuming(wall) { "a list filling" }
+            else if self.paint.passive_shape_mode == crate::el::PassiveShapeMode::Live && self.has_dirty_versioned_shape() { "versioned shape changed" }
             else { self.waiting_work().unwrap_or_default() };
         if !why.is_empty() { return Err(why); }
         // Running, only loops move; resting, a stepped cycle's or animated icon's wake is due.
@@ -833,7 +835,7 @@ impl RuntimeCore {
                 (AnimSource::REVEAL, "motion: a reveal"), (AnimSource::LIVE, "motion: a live value"), (AnimSource::TEXT_FILL, "motion: text filling"),
                 (AnimSource::VIRTUAL_FILL, "motion: a list filling"), (AnimSource::SCALE_SETTLE, "motion: a scale settling"),
                 (AnimSource::VIDEO, "motion: a video"), (AnimSource::TEXT_FLIGHT, "motion: a text flight"),
-                (AnimSource::ICON_ANIM, "motion: an animated icon"), (AnimSource::SHADER_CLOCK, "motion: a shader clock")];
+                (AnimSource::ICON_ANIM, "motion: an animated icon"), (AnimSource::SHADER_CLOCK, "motion: a shader clock"), (AnimSource::CARET_PULSE, "motion: a pulsing caret")];
             return Err(other.iter().find(|(bit, _)| self.motion.anim_sources & bit != 0).map_or("motion: unknown", |o| o.1));
         }
         if self.scene.store().running() { return Err("motion: a track"); }

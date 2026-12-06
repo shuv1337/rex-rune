@@ -78,7 +78,9 @@ impl OverlayCore {
     /// hidden (or had no native handle yet) and so missed redraws or `WM_SETTINGCHANGE` broadcasts.
     pub(super) fn refresh_preferences_for_show(&mut self, rt: &mut RuntimeCore) {
         let was_dirty = rt.stale();
-        rt.set_system_dark(crate::platform::preferences::dark().unwrap_or(self.dark));
+        let dark = crate::platform::preferences::reread_dark().unwrap_or(self.dark);
+        self.dark = dark;
+        rt.set_system_dark(dark);
         crate::input::host_events::refresh_accessibility_preferences(rt);
         if !was_dirty && rt.stale() {
             self.dirty = true;
@@ -471,16 +473,17 @@ impl OverlayCore {
     pub(super) fn rest_step(&mut self, app: &mut dyn OverlayApp, event: crate::window::RestEvent, now: Instant) {
         for effect in crate::window::rest::step(&mut self.rest, event) {
             match effect {
-                crate::window::RestEffect::TrimUnused => self.trim_unused(app, now),
+                crate::window::RestEffect::TrimUnused => self.trim_unused(app),
                 crate::window::RestEffect::GiveBackUnused => self.give_back(app, false, now),
                 crate::window::RestEffect::GiveBackAll => self.give_back(app, true, now),
             }
         }
     }
 
-    fn trim_unused(&mut self, app: &mut dyn OverlayApp, now: Instant) {
+    fn trim_unused(&mut self, app: &mut dyn OverlayApp) {
+        app.rt_mut().trim_unused();
         if let (Some(gpu), Some(renderer)) = (&self.gpu, &mut self.renderer) {
-            self.retire.give_back(gpu, renderer, app.rt_mut(), false, now);
+            self.retire.trim_unused(gpu, renderer, app.rt_mut());
         }
         crate::window::rest::maybe_trim_heap();
     }

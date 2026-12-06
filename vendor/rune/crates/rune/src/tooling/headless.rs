@@ -412,6 +412,7 @@ fn run_headless_pool(
         placed: None,
         wake,
         settle_outcome: None,
+        settle_summary: frame::SettleSummary::default(),
         snap_crop: &snap_crop,
         clip_crop: &clip_crop,
         cpu_boot: &cpu_boot,
@@ -433,7 +434,7 @@ fn run_headless_pool(
             w.app.frame(0.0);
             w.app.open_popup_headless();
         }
-        pool.drain_opened(&args, &desktop, None, false)?;
+        pool.drain_opened(&args, &desktop, Some(0), false)?;
     }
 
     let mut stop = clip::IdleStop::default();

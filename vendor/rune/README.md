@@ -1,7 +1,7 @@
 # Vendored Rune
 
 `crates/rune` is [anomalyco/rune](https://github.com/anomalyco/rune) at
-`bb2342cda0d0faa8460d80d8beca6ba72fbebdee` (MIT, see `LICENSE`). Its `Cargo.toml`
+`80b1b01f040d9eecff14b1ac6c0bc0853de57bd5` (MIT, see `LICENSE`). Its `Cargo.toml`
 expands inherited package fields and dependencies, pins internal dependencies
 to that revision, and drops the standalone crate's workspace lint reference.
 All other Rune crates and the nine upstream registry patches, `winit`
@@ -31,6 +31,12 @@ and the window clipboard hold still follow the rules above. Since `fa69e1fa`
 ([#3435](https://github.com/anomalyco/rune/pull/3435)) upstream probes XKB
 virtual modifiers forward, which works on libxkbcommon before 1.8, in both
 `src/input/xkb_mods.rs` and its `winit`, so Rex patches neither any more.
+Since `770553b5` ([#3986](https://github.com/anomalyco/rune/pull/3986)) the
+`rune` crate loads `libxkbcommon.so.0` at run time through `xkbcommon-dl`, as
+its `winit` already did, instead of linking `-lxkbcommon`; nothing in Rex links
+it any more, so `libxkbcommon` is a run-time library like Wayland's (the Nix
+wrapper's `LD_LIBRARY_PATH` and the `.deb`'s explicit `libxkbcommon0`
+dependency carry it).
 
 To refresh the copy: replace `crates/rune` with upstream's at the new revision,
 expand `workspace = true` in its `Cargo.toml` from upstream's workspace table
@@ -46,9 +52,10 @@ desktop's session bus out of reach
 button layout, and an earlier test in the set starts the settings portal
 listener, which stores the desktop's own layout. Unsetting the variable is not
 enough, since zbus then finds the bus under `/run/user/<uid>/bus`. At
-`bb2342cd` all 104 selected tests passed that way, including
+`80b1b01f` all 104 selected tests passed that way, including
 `el::tx::cold_tests::default_tx_is_small_and_boxes_nothing` (400-byte ceiling;
-`Tx` is 360 bytes with the patch). With the bus in reach on a desktop holding a
+`Tx` is 360 bytes with the patch), and the patched crate checks for
+`wasm32-unknown-unknown`. With the bus in reach on a desktop holding a
 Close-only layout, that one test passed alone but failed in
 the set, even with one test thread, so keep the bus out.
 
@@ -61,6 +68,11 @@ the set, even with one test thread, so keep the bus out.
   lives inline in `src/el/tx.rs`; reading it needs no `TxCold` allocation
   and leaves upstream's cold request merge alone. The getter is in
   `src/el/tx/appearance.rs`, and `src/runtime/frame/latch.rs` populates it.
+  Upstream [#4118](https://github.com/anomalyco/rune/pull/4118) (`9ec805c6`)
+  changed only where macOS gets `Cx::system_dark`: it now reads
+  `AppleInterfaceStyle` and ignores the theme echoed by a window or app
+  `ColorScheme` override, as Linux already did. It adds nothing to `Tx`, so the
+  patch stays as it was and the snapshot follows the decoupled value.
 - **Presentation override:** upstream [#2681](https://github.com/anomalyco/rune/pull/2681)
   chooses Mailbox when a frame-callback-paced Wayland surface advertises it,
   including paced overlays, and AutoVsync otherwise by default. Rune's

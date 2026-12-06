@@ -32,6 +32,7 @@ macro_rules! measurement {
             system_scroll_bars: $core.host.scroll_bars.state,
             system_languages: $core.host.system_languages.clone(),
             languages_gen: $core.host.languages_gen,
+            text_epoch: $core.text.text_epoch(),
             reduced_motion: $core.reduced_motion,
             time_scale: $core.time_scale,
             zoom: $core.host.zoom.k,
@@ -54,6 +55,7 @@ pub(in crate::runtime) mod inline;
 pub(super) mod layout_diagnostics;
 pub(super) mod measure;
 pub(crate) mod memo_reuse;
+pub(super) mod parked_virtuals;
 pub(crate) mod path;
 pub(super) mod prune;
 #[cfg(test)]
@@ -174,6 +176,7 @@ pub(crate) struct CommitState {
     /// Opt-in tooling checks. None keeps release commits free of key traversal/allocation.
     key_warnings: Option<Vec<String>>,
     pub(crate) virtuals: HashMap<String, crate::el::virtual_list::VirtualList>,
+    pub(crate) recent_virtuals: parked_virtuals::RecentVirtuals,
     pub(crate) virtual_items: virtual_items::VirtualItemsState,
     virtual_culled: HashSet<String>,
     /// Fresh view accessors for focused text fields omitted by virtualization.
@@ -197,6 +200,7 @@ pub(crate) struct CommitState {
     pub(in crate::runtime) ring_owners: std::cell::RefCell<RingOwners>,
     /// Live (non-exiting, non-unmounted) elements whose `El::on_mount` has already fired.
     mounted_seen: HashSet<NodeId>,
+    mounted_seen_spare: HashSet<NodeId>,
     /// Commit generation at which `mounted_seen` was last completely synchronized.
     mounted_gen: u64,
     /// Whether layout feedback may still cause a commit (see `layout_read`).
@@ -230,7 +234,7 @@ impl CommitState {
             watch: Default::default(),
             key_warnings: None,
             defaults: Default::default(),
-            virtuals: HashMap::default(),
+            virtuals: HashMap::default(), recent_virtuals: Default::default(),
             virtual_items: virtual_items::VirtualItemsState::default(),
             virtual_culled: HashSet::default(),
             virtual_inputs: HashMap::default(),
@@ -244,6 +248,7 @@ impl CommitState {
             visible_fired: Fired::default(),
             ring_owners: std::cell::RefCell::default(),
             mounted_seen: HashSet::default(),
+            mounted_seen_spare: HashSet::default(),
             mounted_gen: 0,
             feedback: Default::default(),
             panic: Default::default(),
@@ -332,9 +337,20 @@ impl CommitState {
         self.apply_scratch.has_revealed = true;
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::runtime) fn trim_unused(&mut self) {
+        self.memo.trim_unused();
+        self.shrink_tables();
+    }
+
     pub(in crate::runtime) fn rest(&mut self) {
-        use crate::runtime::rest::{shrink_map, shrink_set};
         self.memo.rest();
+        self.recent_virtuals.clear();
+        self.shrink_tables();
+    }
+
+    fn shrink_tables(&mut self) {
+        use crate::runtime::rest::{shrink_map, shrink_set};
         self.apply_scratch.rest();
         // Asked through `Deref` first: rects shared with the last view's memo are copied only to
         // shrink them, never to find out whether they need it.
@@ -347,6 +363,7 @@ impl CommitState {
         self.visible_fired.rest();
         *self.ring_owners.get_mut() = RingOwners::default();
         shrink_set(&mut self.mounted_seen, 64);
+        shrink_set(&mut self.mounted_seen_spare, 64);
         shrink_map(&mut self.virtuals, 16);
         self.virtual_items.rest();
         shrink_set(&mut self.virtual_culled, 16);
@@ -384,37 +401,13 @@ impl CommitState {
         self.reuse.scale = scale;
     }
 
-    #[inline]
-    pub(crate) fn clear_memo(&mut self) {
-        self.memo.clear();
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn memo_counts(&self) -> (u64, u64) {
-        (self.memo.hits, self.memo.misses)
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn memo_has_pixels(&self) -> bool {
-        self.memo.has_pixels()
-    }
-
-    #[inline]
-    pub(crate) fn evict_memo_prefix(&mut self, prefix: &str) {
-        self.memo.evict_prefix(prefix);
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(in crate::runtime) fn memo_builds(&self) -> usize {
-        self.memo.builds
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(in crate::runtime) fn memo_len(&self) -> usize {
-        self.memo.len()
-    }
+    #[inline] pub(crate) fn clear_memo(&mut self) { self.memo.clear(); self.recent_virtuals.clear(); for v in self.virtuals.values_mut() { v.clear_heights_stamp(); } }
+    #[inline] pub(in crate::runtime) fn memo_counts(&self) -> (u64, u64) { (self.memo.hits, self.memo.misses) }
+    #[inline] pub(crate) fn memo_has_pixels(&self) -> bool { self.memo.has_pixels() }
+    #[inline] pub(crate) fn evict_memo_prefix(&mut self, prefix: &str) { self.memo.evict_prefix(prefix); }
+    #[cfg(test)] #[inline] pub(in crate::runtime) fn memo_builds(&self) -> usize { self.memo.builds }
+    #[cfg(test)] #[inline] pub(crate) fn memo_len(&self) -> usize { self.memo.len() }
+    #[cfg(test)] #[inline] pub(crate) fn memo_live_len(&self) -> usize { self.memo.live_len() }
 
     #[inline]
     pub(crate) fn enable_key_warnings(&mut self) {
@@ -508,13 +501,19 @@ impl CommitState {
     }
 
     #[inline]
-    pub(in crate::runtime) fn take_mounted_seen(&mut self) -> HashSet<NodeId> {
-        std::mem::take(&mut self.mounted_seen)
+    pub(in crate::runtime) fn take_mounted_seen(&mut self) -> (HashSet<NodeId>, HashSet<NodeId>) {
+        let prev = std::mem::take(&mut self.mounted_seen);
+        let mut next = std::mem::take(&mut self.mounted_seen_spare);
+        next.clear();
+        next.reserve(prev.len());
+        (prev, next)
     }
 
     #[inline]
-    pub(in crate::runtime) fn set_mounted_seen(&mut self, seen: HashSet<NodeId>) {
+    pub(in crate::runtime) fn set_mounted_seen(&mut self, seen: HashSet<NodeId>, mut prev: HashSet<NodeId>) {
         self.mounted_seen = seen;
+        prev.clear();
+        self.mounted_seen_spare = prev;
     }
 
     #[inline]
@@ -556,6 +555,7 @@ impl CommitState {
         self.memo.reused_scratch = measured.memo_reused;
         measured.taken_paths.clear();
         self.memo.taken_paths_scratch = measured.taken_paths;
+        self.recent_virtuals.rollback_probes(&mut self.virtuals);
         self.virtual_items.clear_staged();
         self.layout = measured.layout;
     }
@@ -596,6 +596,7 @@ pub(super) struct Measurement<'a> {
     pub(super) system_scroll_bars: crate::platform::scroll_bars::SystemScrollBars,
     pub(super) system_languages: Option<Rc<[String]>>,
     pub(super) languages_gen: u64,
+    pub(super) text_epoch: u64,
     pub(super) reduced_motion: bool,
     pub(super) time_scale: f32,
     /// The window's zoom, then the one the view asked for (`Cx::zoom`) once it returns.
@@ -619,6 +620,7 @@ pub(super) struct Measurement<'a> {
     pub(super) resize_proportions: &'a mut measure::ResizeProportions,
     pub(super) touch_scroll: &'a mut Option<scroll_touch::TouchScroll>,
     pub(super) virtuals: &'a mut HashMap<String, crate::el::virtual_list::VirtualList>,
+    pub(super) recent_virtuals: &'a mut parked_virtuals::RecentVirtuals,
     pub(super) virtual_items: &'a mut virtual_items::VirtualItemsState,
     pub(super) virtual_culled: &'a mut HashSet<String>,
     pub(super) virtual_inputs: &'a mut HashMap<String, Box<InputSpec>>,

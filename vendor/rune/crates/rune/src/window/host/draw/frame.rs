@@ -101,6 +101,7 @@ impl FrameHost for WindowFrame<'_> {
             } else {
                 let opp = {
                     let _dl = StageGuard::enter(FrameStage::DisplayLink);
+                    if let Some(log) = l.native.present_log.as_ref() { log.poll_pacing(|seq, at| pacing.note_presented(seq, at)); }
                     pacing.next_frame()
                 };
                 let Some(target) = opp.target() else { return Gate::Skip };
@@ -159,7 +160,7 @@ impl FrameHost for WindowFrame<'_> {
         let app_wake_pending = self.host.app_woken.is_pending();
         if untouched && app_wake_pending { self.state.profile.set_loop_why_if_none("an app wake on its way"); }
         #[cfg(target_os = "macos")]
-        let native_blocking = self.state.shown.is_some() || l.native.materials.native();
+        let native_blocking = macos_native_blocking(self.state.shown.is_some(), l.native.materials.requires_sync());
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         let native_blocking = l.native.materials.native();
         #[cfg(not(any(target_os = "macos", all(target_os = "windows", feature = "windows-system-material"))))]
@@ -178,7 +179,7 @@ impl FrameHost for WindowFrame<'_> {
         .allowed();
         // Only a timer woke the resting window: build the frame first, and take no drawable
         // when it draws what's on screen.
-        let quiet = l.timer_frame.take_quiet() && !hidden && !live_resize && l.presented.is_some()
+        let quiet = l.timer_frame.take_quiet() && !hidden && !live_resize && Presented::is_valid(&l.presented)
             && !self.host.app.compositor_draws_own()
             && self.host.trace.is_none() && self.host.args.trace.is_none()
             && self.host.app.rt().live_visible()
@@ -187,7 +188,7 @@ impl FrameHost for WindowFrame<'_> {
             && !self.host.app.rt().has_pending_after_presented()
             && renderer.srgb_blend() == self.host.app.rt().srgb_blend();
         #[cfg(target_os = "macos")]
-        let quiet = quiet && self.state.shown.is_none() && !l.native.materials.native();
+        let quiet = quiet && !native_blocking;
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         let quiet = quiet && !l.native.materials.native();
         if quiet {
@@ -243,20 +244,28 @@ impl FrameHost for WindowFrame<'_> {
         let at = self.state.target.unwrap_or(now);
         #[cfg(target_os = "macos")]
         { self.state.frame_time = Some(at); }
-        let step = if self.state.only_loops { loop_step(&mut self.host.clock, self.host.app.rt_mut(), at) } else { Err("") };
-        let (animating, dt) = match step {
-            Ok((patched, dt)) => {
-                self.state.ran_loop_step = true;
-                if !patched.is_empty() {
-                    self.state.looped = Some(patched);
+        let (animating, dt) = crate::runtime::RuntimeCore::with_passive_shape_mode_in(
+            self,
+            |h| h.host.app.rt_mut(),
+            crate::el::PassiveShapeMode::Hold,
+            |h| {
+                // Skip loop_step when a passive shape is dirty so clock_advance updates scene loop
+                // poses before on_quiet_will_draw repaints in Live mode (avoids 1-frame stale pose).
+                let use_loop = h.state.only_loops && !h.host.app.rt().has_dirty_versioned_shape();
+                let step = if use_loop { loop_step(&mut h.host.clock, h.host.app.rt_mut(), at) } else { Err("") };
+                match step {
+                    Ok((patched, dt)) => {
+                        h.state.ran_loop_step = true;
+                        if !patched.is_empty() { h.state.looped = Some(patched); }
+                        (h.host.app.rt().animating, dt)
+                    }
+                    Err(why) => {
+                        if !why.is_empty() { h.state.profile.set_loop_why(why); }
+                        h.host.app.clock_advance(&mut h.host.clock, at, false)
+                    }
                 }
-                (self.host.app.rt().animating, dt)
-            }
-            Err(why) => {
-                if !why.is_empty() { self.state.profile.set_loop_why(why); }
-                self.host.app.clock_advance(&mut self.host.clock, at, false)
-            }
-        };
+            },
+        );
         self.state.profile.take_loop_check(self.host.app.rt_mut());
         let _ = self.host.poll_gpu_loss();
         self.state.quiet_step = Some(now.elapsed());
@@ -299,6 +308,17 @@ impl FrameHost for WindowFrame<'_> {
     }
 
     fn on_quiet_will_draw(&mut self) {
+        if self.host.app.rt().has_dirty_versioned_shape() {
+            let _runtime = StageGuard::enter(FrameStage::Runtime);
+            let started = crate::time::now();
+            if self.host.app.rt_mut().repaint_dirty_versioned_shapes() {
+                self.state.looped = None;
+                self.state.ran_loop_step = false;
+            }
+            if let Some(prev) = self.state.quiet_step.as_mut() {
+                *prev = prev.saturating_add(started.elapsed());
+            }
+        }
         // Clear pre-acquire timestamp so `acquire()` stamps a post-acquire `now` without leaking
         // `DisplayLink` or `Acquire` waits into `update_ms` / `encode_ms`.
         self.state.now = None;
@@ -560,12 +580,10 @@ impl FrameHost for WindowFrame<'_> {
         let menu_scheme = self.host.effective_menu_scheme();
         let Some(l) = self.host.win.as_mut() else { return };
         #[cfg(target_os = "macos")]
-        if !self.state.hidden
-            && self.host.app.rt().has_pending_after_presented()
-            && l.native.present.is_some()
-            && let Some(log) = l.native.present_log.as_ref()
         {
-            log.set_after_presented_active(true);
+            self.state.transactional = l.native.materials.presents_with_transaction();
+            if !self.state.hidden && self.host.app.rt().has_pending_after_presented() && l.native.present.is_some()
+                && let Some(log) = l.native.present_log.as_ref() { log.set_after_presented_active(true); }
         }
         l.backoff_step(BackoffEvent::Presented);
         if self.state.hidden { l.hidden_pace.rendered(now); }
@@ -609,7 +627,7 @@ impl FrameHost for WindowFrame<'_> {
                 l.stop_pacing();
                 self.host.meter.set_pacing(l.pacing_state(false));
                 apply_lost_present_core(
-                    &l.surface_retries,
+                    &mut l.surface_retries,
                     crate::render::Gpu::env_fallback_policy(),
                     crate::gpu::fallback::software_fallback_available(),
                     &mut l.surface_ok,
@@ -636,6 +654,7 @@ impl FrameHost for WindowFrame<'_> {
         if let Some(l) = self.host.win.as_mut() {
             l.redraw_step(RedrawEvent::DrewOutsidePaint);
             if let Some(pacing) = &mut l.native.pacing { pacing.presented(submitted); }
+            l.note_frame_submitted(self.state.drawable, self.state.target, submitted.saturating_duration_since(self.state.report_started.unwrap_or(now)), self.state.hidden, self.state.live_resize, self.state.transactional);
             // A display link that couldn't be made while the displays slept: they're back.
             if !self.state.hidden && l.native.pacing.is_none() && !self.host.pacing_waits {
                 l.native.pacing = crate::platform::display_link::DisplayLink::retry(&l.window, self.host.frame_wake.clone())

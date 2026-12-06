@@ -4,13 +4,16 @@
 use std::rc::Rc;
 
 use crate::el::{
-    CustomA11yAction, El, InputKeyFn, LayoutTxFn, ModalSpec, PressFn, RoleTag, SwipeEdge, Tx,
-    WindowFocusFn,
+    A11yActionFn, CustomA11yAction, El, InputKeyFn, LayoutTxFn, ModalSpec, PointerFn, PressFn,
+    RoleTag, SwipeEdge, Tx, WindowFocusFn,
 };
+use crate::input::canvas_input::{MagnifyFn, WheelFn};
+use crate::input::physical_input::Handler as PhysicalInputFn;
 
 use super::{
-    BoolHandler, DragHandler, EditLens, KeyHandler, LayoutHandler, StepHandler, TxHandler,
-    ValueHandler, merge_chain_flags, take_chain_flags,
+    A11yActionHandler, BoolHandler, DragHandler, EditLens, KeyHandler, LayoutHandler,
+    MagnifyHandler, PhysicalInputHandler, PointerHandler, StepHandler, TxHandler, ValueHandler,
+    WheelHandler, merge_chain_flags, take_chain_flags,
 };
 
 fn chain_press_fn(slot: &mut Option<PressFn>, next: PressFn) -> bool {
@@ -55,6 +58,18 @@ fn chain_layout_fn(slot: &mut Option<LayoutTxFn>, next: LayoutTxFn) {
     });
 }
 
+fn chain_pointer_fn(slot: &mut Option<PointerFn>, next: PointerFn) {
+    *slot = Some(match slot.take() {
+        Some(prev) => Rc::new(move |mut s, event, tx| {
+            prev(s.reborrow(), event, tx);
+            let flags = take_chain_flags(tx);
+            next(s, event, tx);
+            merge_chain_flags(tx, flags);
+        }),
+        None => next,
+    });
+}
+
 fn chain_key_bubble_fn(slot: &mut Option<InputKeyFn>, next: InputKeyFn) {
     *slot = Some(match slot.take() {
         Some(prev) => Rc::new(move |mut s, key, tx| {
@@ -68,6 +83,43 @@ fn chain_key_capture_fn(slot: &mut Option<InputKeyFn>, next: InputKeyFn) {
     *slot = Some(match slot.take() {
         Some(prev) => Rc::new(move |mut s, key, tx| {
             Tx::took(next(s.reborrow(), key, tx), tx) || prev(s, key, tx)
+        }),
+        None => next,
+    });
+}
+
+fn chain_physical_fn(slot: &mut Option<PhysicalInputFn>, next: PhysicalInputFn) {
+    *slot = Some(match slot.take() {
+        Some(prev) => Rc::new(move |mut s, ev, tx| {
+            Tx::took(prev(s.reborrow(), ev, tx), tx) || Tx::took(next(s, ev, tx), tx)
+        }),
+        None => next,
+    });
+}
+
+fn chain_wheel_fn(slot: &mut Option<WheelFn>, next: WheelFn) {
+    *slot = Some(match slot.take() {
+        Some(prev) => Rc::new(move |mut s, ev, tx| {
+            Tx::took(prev(s.reborrow(), ev, tx), tx) || Tx::took(next(s, ev, tx), tx)
+        }),
+        None => next,
+    });
+}
+
+fn chain_magnify_fn(slot: &mut Option<MagnifyFn>, next: MagnifyFn) {
+    *slot = Some(match slot.take() {
+        Some(prev) => Rc::new(move |mut s, ev, tx| {
+            Tx::took(prev(s.reborrow(), ev, tx), tx) || Tx::took(next(s, ev, tx), tx)
+        }),
+        None => next,
+    });
+}
+
+fn chain_a11y_action_fn(slot: &mut Option<A11yActionFn>, next: A11yActionFn) {
+    *slot = Some(match slot.take() {
+        Some(prev) => Rc::new(move |mut s, key, action, tx| {
+            Tx::took(prev(s.reborrow(), key, action, tx), tx)
+                || Tx::took(next(s, key, action, tx), tx)
         }),
         None => next,
     });
@@ -182,9 +234,10 @@ impl El {
 
     /// [`El::on_focus_lost`] accepting a pre-erased [`TxHandler`] without an extra `Rc`.
     ///
-    /// Note that [`TxHandler::new`] panics on a state type mismatch; use
-    /// [`TxHandler::from_erased`] with [`StateAccess::cast`] if the handler should silently skip
-    /// when a playground stage has been dropped (matching [`El::on_focus_lost`]).
+    /// Note that [`TxHandler::new`] panics on a state type mismatch; use [`TxHandler::try_new`]
+    /// (or [`TxHandler::from_erased`] with [`StateAccess::cast`](crate::StateAccess::cast)) if
+    /// the handler should silently skip when a playground stage has been dropped or during a
+    /// state switch (matching [`El::on_focus_lost`]).
     #[inline]
     pub fn on_focus_lost_handler(mut self, handler: TxHandler) -> Self {
         self.cold_mut().focus.focus_lost = Some(handler.0);
@@ -222,11 +275,38 @@ impl El {
         self
     }
 
+    /// Like [`El::on_input_change_handler`], preserving any previously installed change handler.
+    ///
+    /// No-op when this element is not a [`text_input`](crate::text_input). Moves `handler`'s `Rc`
+    /// directly into the slot with zero allocation when empty; otherwise chains after the
+    /// previously installed handler, reborrowing state and meeting `Tx::live_only` /
+    /// `Tx::local_only` flags.
+    pub fn chain_on_input_change_handler(mut self, handler: TxHandler) -> Self {
+        if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            chain_press_fn(&mut input.change, handler.0);
+        }
+        self
+    }
+
     /// [`El::on_input_selection`] accepting a pre-erased [`TxHandler`] without an extra `Rc`.
     #[inline]
     pub fn on_input_selection_handler(mut self, handler: TxHandler) -> Self {
         if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             input.selection_change = Some(handler.0);
+        }
+        self
+    }
+
+    /// Like [`El::on_input_selection_handler`], preserving any previously installed selection
+    /// handler.
+    ///
+    /// No-op when this element is not a [`text_input`](crate::text_input). Moves `handler`'s `Rc`
+    /// directly into the slot with zero allocation when empty; otherwise chains after the
+    /// previously installed handler, reborrowing state and meeting `Tx::live_only` /
+    /// `Tx::local_only` flags.
+    pub fn chain_on_input_selection_handler(mut self, handler: TxHandler) -> Self {
+        if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            chain_press_fn(&mut input.selection_change, handler.0);
         }
         self
     }
@@ -310,6 +390,23 @@ impl El {
         self
     }
 
+    /// Like [`El::on_hover_change_handler`], preserving any previously installed hover-change
+    /// handler.
+    ///
+    /// Moves `handler`'s `Rc` directly into the slot with zero allocation when empty; otherwise
+    /// chains after the previously installed handler, reborrowing state and meeting
+    /// `Tx::live_only` / `Tx::local_only` flags.
+    #[track_caller]
+    pub fn chain_on_hover_change_handler(mut self, handler: BoolHandler) -> Self {
+        let h = &mut *self.handlers;
+        chain_bool_fn(&mut h.on_hover_change, handler.0);
+        #[cfg(debug_assertions)]
+        if h.sites.hover_change.is_none() {
+            h.sites.hover_change = Some(std::panic::Location::caller());
+        }
+        self
+    }
+
     /// [`El::on_visible`] accepting a pre-erased [`BoolHandler`] without an extra `Rc`.
     #[inline]
     pub fn on_visible_handler(mut self, handler: BoolHandler) -> Self {
@@ -335,6 +432,27 @@ impl El {
     #[inline]
     pub fn on_spellcheck_handler(mut self, on: bool, handler: BoolHandler) -> Self {
         self.handlers.on_spellcheck = Some((on, handler.0));
+        self
+    }
+
+    /// [`El::on_drop_hover`] accepting a pre-erased [`BoolHandler`] without an extra `Rc`.
+    #[inline]
+    pub fn on_drop_hover_handler(mut self, handler: BoolHandler) -> Self {
+        self.handlers.drop.get_or_insert_default().on_hover = Some(handler.0);
+        self
+    }
+
+    /// [`El::on_drop_rejected_hover`] accepting a pre-erased [`BoolHandler`] without an extra `Rc`.
+    #[inline]
+    pub fn on_drop_rejected_hover_handler(mut self, handler: BoolHandler) -> Self {
+        self.handlers.drop.get_or_insert_default().on_reject_hover = Some(handler.0);
+        self
+    }
+
+    /// [`El::on_drop_hover_within`] accepting a pre-erased [`BoolHandler`] without an extra `Rc`.
+    #[inline]
+    pub fn on_drop_hover_within_handler(mut self, handler: BoolHandler) -> Self {
+        self.handlers.drop.get_or_insert_default().on_hover_within = Some(handler.0);
         self
     }
 
@@ -529,6 +647,135 @@ impl El {
         if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             input.access = Some(lens.0);
         }
+        self
+    }
+
+    // ── PointerHandler slots ─────────────────────────────────────────────────────────────────────
+
+    /// [`El::on_pointer_move_local`] accepting a pre-erased [`PointerHandler`] without an extra
+    /// `Rc` allocation. Receives the full [`PointerEvent`](crate::PointerEvent) (local and
+    /// `.window()` coordinates).
+    #[track_caller]
+    #[inline]
+    pub fn on_pointer_move_local_handler(mut self, handler: PointerHandler) -> Self {
+        self.handlers.on_pointer_move = Some(handler.0);
+        #[cfg(debug_assertions)]
+        {
+            self.handlers.sites.pointer_move = Some(std::panic::Location::caller());
+        }
+        self
+    }
+
+    /// Like [`El::on_pointer_move_local_handler`], preserving any previously installed
+    /// pointer-move handler. Moves `handler`'s `Rc` with zero allocation when empty; otherwise
+    /// runs previous then `handler`, meeting `Tx::live_only` / `Tx::local_only` flags.
+    #[track_caller]
+    pub fn chain_on_pointer_move_local_handler(mut self, handler: PointerHandler) -> Self {
+        let h = &mut *self.handlers;
+        chain_pointer_fn(&mut h.on_pointer_move, handler.0);
+        #[cfg(debug_assertions)]
+        if h.sites.pointer_move.is_none() {
+            h.sites.pointer_move = Some(std::panic::Location::caller());
+        }
+        self
+    }
+
+    /// [`El::on_secondary_press_local`] accepting a pre-erased [`PointerHandler`] without an extra
+    /// `Rc` allocation. Receives the full [`PointerEvent`](crate::PointerEvent) (local and
+    /// `.window()` coordinates).
+    #[inline]
+    pub fn on_secondary_press_local_handler(mut self, handler: PointerHandler) -> Self {
+        self.handlers.on_secondary_press = Some(handler.0);
+        self
+    }
+
+    /// Like [`El::on_secondary_press_local_handler`], preserving any previously installed
+    /// secondary-press handler instead of overwriting it.
+    ///
+    /// Moves `handler`'s `Rc` directly into the slot with zero allocation when empty; otherwise
+    /// chains after the previously installed handler, reborrowing state and meeting
+    /// `Tx::live_only` / `Tx::local_only` flags.
+    pub fn chain_on_secondary_press_local_handler(mut self, handler: PointerHandler) -> Self {
+        chain_pointer_fn(&mut self.handlers.on_secondary_press, handler.0);
+        self
+    }
+
+    /// [`El::on_drop_move`] accepting a pre-erased [`PointerHandler`] without an extra `Rc`
+    /// allocation.
+    #[inline]
+    pub fn on_drop_move_handler(mut self, handler: PointerHandler) -> Self {
+        self.handlers.drop.get_or_insert_default().on_move = Some(handler.0);
+        self
+    }
+
+    /// [`El::on_drop_move_within`] accepting a pre-erased [`PointerHandler`] without an extra `Rc`
+    /// allocation.
+    #[inline]
+    pub fn on_drop_move_within_handler(mut self, handler: PointerHandler) -> Self {
+        self.handlers.drop.get_or_insert_default().on_move_within = Some(handler.0);
+        self
+    }
+
+    // ── PhysicalInputHandler, WheelHandler, MagnifyHandler, and A11yActionHandler slots ──────────
+
+    /// [`El::on_physical_input`] accepting a pre-erased [`PhysicalInputHandler`] without an extra
+    /// `Rc` allocation.
+    #[inline]
+    pub fn on_physical_input_handler(mut self, handler: PhysicalInputHandler) -> Self {
+        self.cold_mut().focus.physical = Some(handler.0);
+        self
+    }
+
+    /// Composable [`El::on_physical_input_handler`]: zero-allocation move when empty; otherwise
+    /// runs the previous handler first, short-circuiting on `true` (retracting declined flags).
+    pub fn chain_on_physical_input_handler(mut self, handler: PhysicalInputHandler) -> Self {
+        chain_physical_fn(&mut self.cold_mut().focus.physical, handler.0);
+        self
+    }
+
+    /// [`El::on_wheel`] accepting a pre-erased [`WheelHandler`] without an extra `Rc` allocation.
+    #[inline]
+    pub fn on_wheel_handler(mut self, handler: WheelHandler) -> Self {
+        self.handlers.gestures.get_or_insert_with(Default::default).wheel = Some(handler.0);
+        self
+    }
+
+    /// Composable [`El::on_wheel_handler`]: zero-allocation move when empty; otherwise runs the
+    /// previous handler first, short-circuiting on `true` (retracting declined flags).
+    pub fn chain_on_wheel_handler(mut self, handler: WheelHandler) -> Self {
+        let g = self.handlers.gestures.get_or_insert_with(Default::default);
+        chain_wheel_fn(&mut g.wheel, handler.0);
+        self
+    }
+
+    /// [`El::on_magnify`] accepting a pre-erased [`MagnifyHandler`] without an extra `Rc`
+    /// allocation.
+    #[inline]
+    pub fn on_magnify_handler(mut self, handler: MagnifyHandler) -> Self {
+        self.handlers.gestures.get_or_insert_with(Default::default).magnify = Some(handler.0);
+        self
+    }
+
+    /// Composable [`El::on_magnify_handler`]: zero-allocation move when empty; otherwise runs the
+    /// previous handler first, short-circuiting on `true` (retracting declined flags).
+    pub fn chain_on_magnify_handler(mut self, handler: MagnifyHandler) -> Self {
+        let g = self.handlers.gestures.get_or_insert_with(Default::default);
+        chain_magnify_fn(&mut g.magnify, handler.0);
+        self
+    }
+
+    /// [`El::on_a11y_action`] accepting a pre-erased [`A11yActionHandler`] without an extra `Rc`
+    /// allocation.
+    #[inline]
+    pub fn on_a11y_action_handler(mut self, handler: A11yActionHandler) -> Self {
+        self.handlers.on_a11y_action = Some(handler.0);
+        self
+    }
+
+    /// Composable [`El::on_a11y_action_handler`]: zero-allocation move when empty; otherwise runs
+    /// the previous handler first, short-circuiting on `true` (retracting declined flags).
+    pub fn chain_on_a11y_action_handler(mut self, handler: A11yActionHandler) -> Self {
+        chain_a11y_action_fn(&mut self.handlers.on_a11y_action, handler.0);
         self
     }
 }
