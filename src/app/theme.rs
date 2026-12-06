@@ -69,6 +69,9 @@ pub struct Palette {
     /// tint, as the selected row's label is.
     pub match_danger: u32,
     pub match_danger_selected: u32,
+    /// `MUTED` for a sidebar row's second line: a hair brighter where it misses 4.5:1 on the
+    /// sidebar, on a hovered row or on the selected row's fill.
+    pub muted_on_rail: u32,
 }
 impl std::ops::Deref for Palette {
     type Target = PaletteSpec;
@@ -107,8 +110,22 @@ impl Palette {
             spec.popover,
             SELECTION_FILL * selection_strength,
         );
+        // The sidebar's own fill, or a classic palette's faint tint over the ground.
+        let rail = if spec.sidebar == spec.ground {
+            over(rail_tint(&spec), spec.ground, 0.025)
+        } else {
+            spec.sidebar
+        };
+        // The selected row's fill is the weakest ground in light and dark palettes alike.
+        let muted_on_rail = readable(
+            spec.muted,
+            over(rail_tint(&spec), rail, 0.11),
+            spec.ink,
+            4.5,
+        );
         Self {
             selection_strength,
+            muted_on_rail,
             match_ink: readable(spec.accent, spec.popover, spec.ink, 4.55),
             match_ink_selected: readable(spec.accent, selected, spec.ink, 4.55),
             match_danger: readable(spec.danger, spec.popover, spec.ink, 4.55),
@@ -156,6 +173,9 @@ pub fn ink() -> u32 {
 }
 pub fn muted() -> u32 {
     palette().muted
+}
+pub fn muted_on_rail() -> u32 {
+    palette().muted_on_rail
 }
 pub fn accent() -> u32 {
     palette().accent
@@ -264,6 +284,11 @@ pub fn no_presence() -> Transition {
 /// A popover's entrance from its anchor: a little scale and a fade on a gentle spring.
 pub fn pop_in() -> Transition {
     Transition::scale(0.96).springs(SpringPair::new(POP, SNAPPY))
+}
+
+/// The colour `tint` lays over a surface: white on dark chrome, `INK` on light.
+fn rail_tint(spec: &PaletteSpec) -> u32 {
+    if spec.dark { 0xffffff } else { spec.ink }
 }
 
 impl Palette {
@@ -653,6 +678,16 @@ mod tests {
             } else {
                 p.sidebar
             };
+            // A sidebar row's second line still reads on the rail, under the pointer and on
+            // the selected row's fill; `MUTED` itself stays where it already reads.
+            let (hover, selected) = (over(overlay, rail, 0.05), over(overlay, rail, 0.11));
+            for under in [rail, hover, selected] {
+                assert!(contrast(p.muted_on_rail, under) >= 4.5, "{name}: line 2");
+            }
+            assert!(
+                contrast(p.muted, selected) < 4.5 || p.muted_on_rail == p.muted,
+                "{name}: MUTED itself where it reads"
+            );
             let field = p
                 .surface_raised
                 .unwrap_or_else(|| over(overlay, rail, 0.055));

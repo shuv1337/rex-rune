@@ -4,6 +4,7 @@
 
 ### Added
 
+- **Powerline separators are drawn by the client (#275):** Powerline glyphs (U+E0B0..U+E0BF) are now device-pixel sprites like box drawing, instead of font glyphs rasterized at the font's own vertical metrics. Prompt capsules built from U+E0B4 and U+E0B6 meet their background cells at the row's exact top and bottom edges whatever the font, line height or display scale, so the capsule no longer ends in a vertical step. Solid triangles, thin chevrons, rounded half-pills and diagonal dividers follow Ghostty's geometry, and characters outside the range still come from the font. Contributed by [@hellc3c](https://github.com/hellc3c).
 - **Rex Server API 37:** Rex Rune negotiates revisions 0 through 37, including Rex `1.0.2-preview.1`. On API 33 and later, Undo Close sends `undoable_for_secs: 60` for a pane, tab or session a person closed, because those servers ignore the older `undoable` flag; servers on API 20 through 32 still get `undoable: true`. The vendored SDK is regenerated for revision 37 (Tailscale `outbound`, `terminal.input`, `layer_id`, `format.area`), and the new block event members are read without changing what the client does. [Compatibility record](docs/server-api37.md).
 
 ### Changed
@@ -13,6 +14,8 @@
 
 ### Fixed
 
+- **A tab says what its newest report says (#276):** When several of a tab's or a pane's programs report the same state, its message (the activity word's tooltip and the desktop notification's text) now comes from the report that began last. It used to come from whichever report's id sorted last, so a program's newest task could lose the tab to an older one. Contributed by [@rubas](https://github.com/rubas).
+- **Muted sidebar text keeps 4.5:1 contrast (#276):** Muted text on sidebar rows, such as a session's tab count or an inactive tab's label, now keeps at least 4.5:1 contrast on the rail, under a hovered row and on the selected row's fill in every built-in chrome theme, where `MUTED` alone fell short on the brighter fills. Where `MUTED` already read, it is unchanged. Contributed by [@rubas](https://github.com/rubas).
 - **Each client keeps its own active tab (#237):** When another client opened or switched a tab in a session Rex Rune also had open, Rex Rune switched with it, because it showed the server's one active tab for the session. Like the macOS client, it now keeps its own tab per session: another client's tab changes are ignored, and if another client closes the tab on screen, Rex Rune shows the tab now in its place. Only this client's own actions change its tab (choosing a tab, opening one, Undo close, Back to previous focus, Go to tab, a config action that switches tabs, focusing a pane in another tab, moving the focused pane to another tab). Next tab and Previous tab now step from the tab on screen and no longer ask the server to step its own active tab; pane focus moves and config actions first tell the server which tab is on screen when another client left a different one active. Pane focus inside a tab is still shared, and the tab is kept across reconnects but not between launches. Another client's tab change never starts a terminal stream for a tab this client has not shown; a tab shown earlier keeps its hidden stream, as before. [Record](docs/parity-2026-11/independent-tabs.md).
 ## 0.16.4 - 2026-12-04
 
