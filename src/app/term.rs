@@ -14,7 +14,7 @@ use rex_rune::{
     links::Link,
     settings::{
         terminal::{LocalEcho, SelectionColor, TerminalConfig},
-        typography::Typography,
+        typography::{SpacingUnit, Typography},
     },
     terminal::{
         Cell, CopyModeOp, CopyYank, CursorShape, Frame, SelectionUnit,
@@ -205,10 +205,14 @@ pub struct Metrics {
 
 const FEATURES: &str = "'liga' 0, 'calt' 0, 'clig' 0, 'kern' 0";
 
-/// The cell and text style at `size` with the typography settings at their defaults.
+/// The cell and text style at `size` points with the typography settings at their
+/// defaults, converting points to logical pixels as `Workspace::metrics` does.
 #[cfg(test)]
 pub fn metrics(size: f32) -> Metrics {
-    metrics_for(size, &Typography::default())
+    metrics_for(
+        size * super::platform::fonts::PT_TO_PX,
+        &Typography::default(),
+    )
 }
 
 /// The cell and text style at `size` under `font`. The cell is the primary face's advance
@@ -226,8 +230,14 @@ pub fn metrics_for(size: f32, font: &Typography) -> Metrics {
     // The mono slot keeps the primary face first and supplies missing glyphs from fallbacks.
     let style = base.mono();
     let advance = rune::text::advance("M", style).max(1.);
-    // Never so tight that a cell vanishes.
-    let spacing = font.spacing_points(advance).max(1. - advance);
+    // Absolute spacing is counted in points like the font size, so it converts with it;
+    // percent spacing is a share of the advance, already in pixels. Never so tight that
+    // a cell vanishes.
+    let spacing = match font.spacing_unit {
+        SpacingUnit::Px => font.spacing_points(advance) * super::platform::fonts::PT_TO_PX,
+        SpacingUnit::Percent => font.spacing_points(advance),
+    }
+    .max(1. - advance);
     Metrics {
         cell: (advance + spacing, height),
         style: if spacing == 0. {
@@ -2104,7 +2114,8 @@ mod tests {
         cells: Vec<Cell>,
     }
     fn view(s: &RowState, _: &mut Cx<RowState>) -> El {
-        let m = metrics(15.);
+        // A 15 px row, not 15 pt: the assertions below pin its pixel height.
+        let m = metrics_for(15., &Typography::default());
         el().w_full()
             .h_full()
             .child(row_el(&s.cells, 0., 0, None, &m))
@@ -2164,9 +2175,10 @@ mod tests {
         const SCANNER: u32 = 0xff0000;
         const LABEL: u32 = 0x00ff00;
         fn scanner_view(term: &Term, _: &mut Cx<Term>) -> El {
+            // 15 px, not 15 pt: the scanner origins below are pinned to its 9 px advance.
             let m = Metrics {
                 px: SCALE,
-                ..metrics(15.)
+                ..metrics_for(15., &Typography::default())
             };
             let look = GridLook {
                 cursor: None,

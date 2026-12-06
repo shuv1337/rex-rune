@@ -351,10 +351,14 @@ mod tests {
             ["ctrl+b", "c"]
         );
         assert_eq!(first.shortcut_file.overrides.diagnostics.len(), 1);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&std::fs::read(fixture.workspace()).unwrap()).unwrap(),
-            legacy
-        );
+        let mut on_disk: Value =
+            serde_json::from_slice(&std::fs::read(fixture.workspace()).unwrap()).unwrap();
+        // Loading may convert a pixel font size to points; nothing else in the file changes.
+        if let Some(object) = on_disk.as_object_mut() {
+            object.remove("font_size");
+            object.remove("font_size_unit");
+        }
+        assert_eq!(on_disk, legacy);
         let imported = std::fs::read(fixture.shortcuts()).unwrap();
         let second = Settings::load(&fixture.workspace()).unwrap();
         assert_eq!(second.shortcut_file.imported, None);

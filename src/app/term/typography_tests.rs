@@ -17,7 +17,14 @@ fn the_default_typography_is_the_cell_it_always_was() {
         let m = metrics_for(size, &Typography::default());
         let plain = metrics(size);
         let advance = rune::text::advance("M", m.style);
-        assert!(m == plain);
+        // The test helper takes points and converts like `Workspace::metrics` does.
+        assert!(
+            plain
+                == metrics_for(
+                    size * crate::app::platform::fonts::PT_TO_PX,
+                    &Typography::default()
+                )
+        );
         let previous = TextStyle::new(size, 400.)
             .lh((size * 1.4).ceil())
             .features(FEATURES)
@@ -37,7 +44,7 @@ fn the_default_typography_is_the_cell_it_always_was() {
 fn line_height_scales_the_rows_and_keeps_the_text_in_the_middle_of_them() {
     let _fonts = rune::text::with_fonts(rune_theme_opencode::FONTS, ("Inter", "Inter"));
     let (plain, tall, short, most) = (
-        metrics(15.),
+        metrics_for(15., &Typography::default()),
         metrics_for(15., &font(|f| f.line_height = 20)),
         metrics_for(15., &font(|f| f.line_height = -20)),
         metrics_for(15., &font(|f| f.line_height = 5000)),
@@ -60,7 +67,7 @@ fn character_spacing_widens_the_cell_and_the_text_runs_alike() {
     let _fonts = rune::text::with_fonts(rune_theme_opencode::FONTS, ("Inter", "Inter"));
     // One character repeated: a headless runtime sets the grid in a proportional font.
     const RUNS: [(&str, f32); 3] = [("M", 1.), ("MMMM", 4.), ("MMMMMMMMMMMMMMMMMMMMMMMMM", 25.)];
-    let plain = metrics(15.);
+    let plain = metrics_for(15., &Typography::default());
     let wide = metrics_for(15., &font(|f| f.spacing = 2));
     let tight = metrics_for(15., &font(|f| f.spacing = -1));
     let tenth = metrics_for(
@@ -71,9 +78,11 @@ fn character_spacing_widens_the_cell_and_the_text_runs_alike() {
         }),
     );
     let runs = RUNS.map(|(text, _)| rune::text::advance(text, wide.style));
-    assert!((wide.cell.0 - plain.cell.0 - 2.).abs() < 1e-4);
+    // Absolute spacing is in points, converted to pixels like the font size.
+    let pt_to_px = crate::app::platform::fonts::PT_TO_PX;
+    assert!((wide.cell.0 - plain.cell.0 - 2. * pt_to_px).abs() < 1e-4);
     assert_eq!(wide.cell.1, plain.cell.1, "rows are as tall as before");
-    assert_eq!(wide.inset, 1., "half before the glyph, half after");
+    assert_eq!(wide.inset, pt_to_px, "half before the glyph, half after");
     // A run of characters advances exactly one cell each, so one text element can hold a
     // whole row and its last character is still in its own cell.
     for ((text, cells), run) in RUNS.into_iter().zip(runs) {
@@ -83,8 +92,8 @@ fn character_spacing_widens_the_cell_and_the_text_runs_alike() {
             wide.cell.0
         );
     }
-    assert!((tight.cell.0 - plain.cell.0 + 1.).abs() < 1e-4);
-    assert_eq!(tight.inset, -0.5);
+    assert!((tight.cell.0 - plain.cell.0 + pt_to_px).abs() < 1e-4);
+    assert_eq!(tight.inset, -0.5 * pt_to_px);
     // In percent, of the font's own character width.
     assert!((tenth.cell.0 - plain.cell.0 * 1.1).abs() < 1e-3);
     // The memoized rows and the fit cache follow the spacing: the style differs.
