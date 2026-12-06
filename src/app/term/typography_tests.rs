@@ -366,6 +366,34 @@ fn powerline_range_is_covered_by_sprites() {
             ch as u32
         );
     }
+    // The line dividers keep Ghostty's directions: the lower-left and upper-right
+    // triangles' lines fall, the lower-right and upper-left ones rise.
+    for ch in ['\u{e0b9}', '\u{e0bf}'] {
+        assert!(
+            matches!(
+                Sprite::of(ch),
+                Some(Sprite::Diagonal {
+                    rising: false,
+                    falling: true
+                })
+            ),
+            "U+{:04X} should fall",
+            ch as u32
+        );
+    }
+    for ch in ['\u{e0bb}', '\u{e0bd}'] {
+        assert!(
+            matches!(
+                Sprite::of(ch),
+                Some(Sprite::Diagonal {
+                    rising: true,
+                    falling: false
+                })
+            ),
+            "U+{:04X} should rise",
+            ch as u32
+        );
+    }
 }
 
 fn blank_cell() -> Cell {

@@ -69,8 +69,8 @@ pub struct Palette {
     /// tint, as the selected row's label is.
     pub match_danger: u32,
     pub match_danger_selected: u32,
-    /// `MUTED` for a sidebar row's second line: a hair brighter where it misses 4.5:1 on the
-    /// sidebar, on a hovered row or on the selected row's fill.
+    /// `MUTED` for a sidebar row's second line: nudged toward `INK` where it misses 4.5:1 on
+    /// the sidebar, on a hovered row or on the selected row's fill.
     pub muted_on_rail: u32,
 }
 impl std::ops::Deref for Palette {

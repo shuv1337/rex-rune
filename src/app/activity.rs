@@ -174,7 +174,16 @@ pub fn pane_activity(model: &HostModel, block: &str) -> TabActivity {
 /// progress, so a percentage doesn't depend on record or pane order; then the one whose state
 /// began last, so the newest task's message speaks, not the one whose id sorts last.
 fn deciding<'a>(records: impl Iterator<Item = &'a StatusRecord>) -> Option<&'a StatusRecord> {
-    records.max_by_key(|r| (r.state, r.progress.is_some(), r.age.and_then(|a| a.since())))
+    records.max_by(|a, b| {
+        (a.state, a.progress.is_some())
+            .cmp(&(b.state, b.progress.is_some()))
+            .then_with(|| match (a.age, b.age) {
+                (Some(a), Some(b)) => a.cmp_start(b),
+                (Some(_), None) => std::cmp::Ordering::Greater,
+                (None, Some(_)) => std::cmp::Ordering::Less,
+                (None, None) => std::cmp::Ordering::Equal,
+            })
+    })
 }
 
 fn fold_activity<'a>(
@@ -705,6 +714,51 @@ mod tests {
         assert_eq!(
             tab_activity(&model, &window).msg.as_deref(),
             Some("Approve the deploy")
+        );
+    }
+
+    #[test]
+    fn records_older_than_any_boot_uptime_still_order_by_start() {
+        use rex_rune::connection::activity::time::Age;
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let record = |title: &str, days: u64| StatusRecord {
+            state: ProgramState::Working,
+            title: Some(title.into()),
+            age: Some(Age {
+                observed: now,
+                initial: Duration::from_secs(days * 86400),
+                reported: true,
+            }),
+            ..Default::default()
+        };
+        let (mut model, window) = tab("window", None);
+        // Both starts lie before any real boot, so subtracting them from the monotonic
+        // clock would leave nothing to compare; the newer one still speaks, though its id
+        // sorts first.
+        model.activity.insert(
+            "block".into(),
+            [
+                ("task-a".into(), record("Report from ten months ago", 300)),
+                ("task-z".into(), record("Report from last year", 360)),
+            ]
+            .into(),
+        );
+        assert_eq!(
+            tab_activity(&model, &window).msg.as_deref(),
+            Some("Report from ten months ago")
+        );
+        // A record with no clock at all sorts below one that has one.
+        let mut clockless = record("No clock", 1);
+        clockless.age = None;
+        model
+            .activity
+            .get_mut("block")
+            .unwrap()
+            .insert("task-zz".into(), clockless);
+        assert_eq!(
+            tab_activity(&model, &window).msg.as_deref(),
+            Some("Report from ten months ago")
         );
     }
 
