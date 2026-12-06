@@ -3480,8 +3480,7 @@ async fn event_dropped_recovers_session_list_keymap_and_hosts() {
         )
         .await;
 
-        // 1. Session-scoped event_dropped -> refreshes view, downgrades live status records,
-        //    and re-reads b1 metadata.
+        // 1. Session-scoped event_dropped -> refreshes view and re-reads b1 status and metadata.
         send(
             &mut ws,
             json!({
