@@ -582,13 +582,7 @@ pub fn key(s: &mut Workspace, event: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     // Keep repeats/releases local even if Save or Escape closes the recorder this press.
-    let identity = Input {
-        event,
-        code: tx.physical_key(),
-        base: tx.key_base(),
-        repeat: tx.key_repeat(),
-    }
-    .identity();
+    let identity = Input::from_tx(event, tx).identity();
     s.bindings.consumed.insert(identity, true);
     let Some(recorder) = s.recorder.as_mut() else {
         return false;
@@ -625,10 +619,8 @@ pub fn key(s: &mut Workspace, event: &KeyEvent, tx: &mut Tx) -> bool {
         _ => {}
     }
     let input = Input {
-        event,
-        code: tx.physical_key(),
-        base: tx.key_base(),
         repeat: false,
+        ..Input::from_tx(event, tx)
     };
     recorder.refused = match chord_of(input) {
         None => Some("That key has no name a shortcut can use."),

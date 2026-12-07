@@ -54,12 +54,7 @@ fn dispatch(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, global_only: bool) ->
     if keyboard_state_key(&ev.key) {
         return false;
     }
-    let input = Input {
-        event: ev,
-        code: tx.physical_key(),
-        base: tx.key_base(),
-        repeat: tx.key_repeat(),
-    };
+    let input = Input::from_tx(ev, tx);
     let identity = input.identity();
     // A modal may have taken the previous release; a fresh press starts a new hold.
     if !input.repeat {
@@ -324,10 +319,8 @@ pub fn search_key(s: &mut Workspace, key: &(HostId, String), ev: &KeyEvent, tx: 
         Key::Escape => {
             if s.copy_mode_on(key) {
                 let identity = Input {
-                    event: ev,
-                    code: tx.physical_key(),
-                    base: tx.key_base(),
                     repeat: false,
+                    ..Input::from_tx(ev, tx)
                 }
                 .identity();
                 s.bindings.consumed.insert(identity, true);
@@ -339,10 +332,8 @@ pub fn search_key(s: &mut Workspace, key: &(HostId, String), ev: &KeyEvent, tx: 
         Key::Enter => {
             if s.copy_mode_on(key) {
                 let identity = Input {
-                    event: ev,
-                    code: tx.physical_key(),
-                    base: tx.key_base(),
                     repeat: false,
+                    ..Input::from_tx(ev, tx)
                 }
                 .identity();
                 s.bindings.consumed.insert(identity, true);
@@ -484,10 +475,8 @@ fn forward_lock_key(s: &mut Workspace, ev: &KeyEvent, tx: &Tx) -> bool {
     let base = tx.key_base();
     let repeat = tx.key_repeat();
     let identity = Input {
-        event: ev,
-        code,
-        base,
         repeat: false,
+        ..Input::from_tx(ev, tx)
     }
     .identity();
     let Some(target) = s.focused_block().map(|block| s.term_key(&block)) else {
@@ -545,10 +534,8 @@ pub(super) fn unnamed_chord(tx: &Tx) -> bool {
 fn take_unnamed_chord(s: &mut Workspace, ev: &KeyEvent, tx: &Tx) -> bool {
     if !tx.key_repeat() {
         let identity = Input {
-            event: ev,
-            code: tx.physical_key(),
-            base: tx.key_base(),
             repeat: false,
+            ..Input::from_tx(ev, tx)
         }
         .identity();
         s.bindings.consumed.insert(identity, true);
@@ -630,10 +617,8 @@ fn forward(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, prefix: Vec<String>) -
     let repeat = tx.key_repeat();
     let base = tx.key_base();
     let identity = Input {
-        event: ev,
-        code,
-        base,
         repeat: false,
+        ..Input::from_tx(ev, tx)
     }
     .identity();
     // A repeat reaches the PTY only when its press did: a key held across an automatic
@@ -701,10 +686,8 @@ pub fn on_key_up(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let code = tx.physical_key();
     let base = tx.key_base();
     let identity = Input {
-        event: ev,
-        code,
-        base,
         repeat: false,
+        ..Input::from_tx(ev, tx)
     }
     .identity();
     // A recorded lock hold outranks the logical key: under XKB `grp:caps_toggle`, releasing
