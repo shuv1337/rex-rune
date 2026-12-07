@@ -4,7 +4,9 @@
 //! Tooltips name each control's shortcut from the effective keymap (`keycaps.rs`), never from a
 //! literal.
 use super::{
-    activity::{progress_bar, tab_activity, tab_name, tab_programs, tab_progress, tab_word},
+    activity::{
+        progress_bar, tab_activity, tab_name, tab_programs, tab_progress, tab_word_with_working,
+    },
     panel::Intent,
     tab_icons,
     tabs::{muted_mark, number_digits, number_width, tab_number, target_ring},
@@ -277,8 +279,10 @@ pub(super) fn tab_track(s: &Workspace, track: f32, pill: f32) -> El {
             );
             let shown = s.tab_activity_shown(s.active, &id);
             let quiet = s.tab_muted(s.active, &id);
+            let working = shown && s.settings.notifications.show_working_in_tabs;
             let word =
-                tab_word(&activity, s.unseen(&id), s.bell_on(s.active, &id)).filter(|_| shown);
+                tab_word_with_working(&activity, s.unseen(&id), s.bell_on(s.active, &id), working)
+                    .filter(|_| shown);
             let (press_id, rename_id, menu_id) = (id.clone(), id.clone(), id.clone());
             let menu_session = session.clone();
             let mut tab_el = row()
@@ -361,6 +365,11 @@ pub(super) fn tab_track(s: &Workspace, track: f32, pill: f32) -> El {
             // The label truncates first; the word always stays whole.
             if let Some((word, tone)) = word {
                 let done = word == "Done";
+                let tone = if tone == muted() {
+                    muted_on_pill()
+                } else {
+                    tone
+                };
                 let mut mark = text(word)
                     .key(format!("tab-word:{id}"))
                     .font(medium(11.5))

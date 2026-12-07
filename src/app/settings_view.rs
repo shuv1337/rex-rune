@@ -520,6 +520,18 @@ fn notifications(s: &Workspace) -> El {
                     ),
                 ),
                 setting(
+                    "Working in tabs",
+                    "A muted Working word on tabs and sidebar session rows while a program runs \
+                     without a progress report. Needs Activity in tabs.",
+                    notify_switch(
+                        "notify-working-tabs",
+                        "Show working in tabs",
+                        n.show_working_in_tabs,
+                        !n.show_in_tabs,
+                        |n| &mut n.show_working_in_tabs,
+                    ),
+                ),
+                setting(
                     "Desktop notifications",
                     "For tabs you aren't looking at. Clicking one shows its tab.",
                     notify_switch(

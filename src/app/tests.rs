@@ -114,6 +114,8 @@ mod updates_tests;
 mod window_controls_tests;
 #[path = "wiring_tests.rs"]
 mod wiring_tests;
+#[path = "working_word_tests.rs"]
+mod working_word_tests;
 #[path = "workspace_fixes_tests.rs"]
 mod workspace_fixes_tests;
 use super::{

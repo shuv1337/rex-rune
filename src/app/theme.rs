@@ -72,6 +72,9 @@ pub struct Palette {
     /// `MUTED` for a sidebar row's second line: nudged toward `INK` where it misses 4.5:1 on
     /// the sidebar, on a hovered row or on the selected row's fill.
     pub muted_on_rail: u32,
+    /// `MUTED` for a word on a toolbar pill: nudged toward `INK` where it misses 4.5:1 on the
+    /// ground or on the active pill's fill.
+    pub muted_on_pill: u32,
 }
 impl std::ops::Deref for Palette {
     type Target = PaletteSpec;
@@ -123,9 +126,17 @@ impl Palette {
             spec.ink,
             4.5,
         );
+        // The active pill's fill is the weakest ground a pill's word sits on.
+        let muted_on_pill = readable(
+            spec.muted,
+            over(rail_tint(&spec), spec.ground, 0.11),
+            spec.ink,
+            4.5,
+        );
         Self {
             selection_strength,
             muted_on_rail,
+            muted_on_pill,
             match_ink: readable(spec.accent, spec.popover, spec.ink, 4.55),
             match_ink_selected: readable(spec.accent, selected, spec.ink, 4.55),
             match_danger: readable(spec.danger, spec.popover, spec.ink, 4.55),
@@ -176,6 +187,9 @@ pub fn muted() -> u32 {
 }
 pub fn muted_on_rail() -> u32 {
     palette().muted_on_rail
+}
+pub fn muted_on_pill() -> u32 {
+    palette().muted_on_pill
 }
 pub fn accent() -> u32 {
     palette().accent
@@ -688,6 +702,10 @@ mod tests {
                 contrast(p.muted, selected) < 4.5 || p.muted_on_rail == p.muted,
                 "{name}: MUTED itself where it reads"
             );
+            // A word on a toolbar pill reads on the bar and on the active pill's fill.
+            for under in [p.ground, over(overlay, p.ground, 0.11)] {
+                assert!(contrast(p.muted_on_pill, under) >= 4.5, "{name}: pill word");
+            }
             let field = p
                 .surface_raised
                 .unwrap_or_else(|| over(overlay, rail, 0.055));

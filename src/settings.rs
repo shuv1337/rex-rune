@@ -95,6 +95,10 @@ pub enum PaneHeader {
 #[serde(default)]
 pub struct NotificationsConfig {
     pub show_in_tabs: bool,
+    /// A muted "Working" word on tabs and session rows while a program works. Needs
+    /// `show_in_tabs`; off by default and omitted from `workspace.json` when off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub show_working_in_tabs: bool,
     pub system_notifications: bool,
     /// Independent local sound channel; updates must never start making noise.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -111,6 +115,7 @@ impl Default for NotificationsConfig {
     fn default() -> Self {
         Self {
             show_in_tabs: true,
+            show_working_in_tabs: false,
             system_notifications: true,
             play_sounds: false,
             working: false,
@@ -1456,6 +1461,54 @@ mod tests {
         let reloaded = Settings::load(&path).unwrap();
         assert!(reloaded.prompt_cancel_cooldown);
         assert!(reloaded.sidebar_open);
+    }
+
+    #[test]
+    fn working_in_tabs_defaults_off_and_round_trips_through_merged_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let mut settings = Settings::load(&path).unwrap();
+        assert!(!settings.notifications.show_working_in_tabs);
+        settings.save_merged(&path).unwrap();
+        assert!(
+            on_disk(&path)["notifications"]
+                .get("show_working_in_tabs")
+                .is_none(),
+            "off is omitted, so existing files stay identical"
+        );
+
+        // One window turns it on...
+        let mut a = Settings::load(&path).unwrap();
+        let mut b = Settings::load(&path).unwrap();
+        a.notifications.show_working_in_tabs = true;
+        a.save_merged(&path).unwrap();
+        assert_eq!(
+            on_disk(&path)["notifications"]["show_working_in_tabs"],
+            true
+        );
+
+        // ...another changes a sibling switch, and neither undoes the other.
+        b.notifications.show_in_tabs = false;
+        b.save_merged(&path).unwrap();
+        let saved = Settings::load(&path).unwrap();
+        assert!(saved.notifications.show_working_in_tabs);
+        assert!(!saved.notifications.show_in_tabs);
+
+        // Turning it off again omits the key.
+        a.notifications.show_working_in_tabs = false;
+        a.save_merged(&path).unwrap();
+        let saved = on_disk(&path);
+        assert!(
+            saved["notifications"].get("show_working_in_tabs").is_none(),
+            "off is omitted again"
+        );
+        assert_eq!(saved["notifications"]["show_in_tabs"], false);
+        assert!(
+            !Settings::load(&path)
+                .unwrap()
+                .notifications
+                .show_working_in_tabs
+        );
     }
 
     #[test]

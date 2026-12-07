@@ -1,7 +1,9 @@
 //! The optional host → session sidebar. It slides in and out; rows activate on click only
 //! (keyboard session navigation is the Ctrl K switcher, so arrows never switch sessions).
 use super::{
-    activity::{progress_bar, tab_activity, tab_name, tab_programs, tab_progress, tab_word},
+    activity::{
+        progress_bar, tab_activity, tab_name, tab_programs, tab_progress, tab_word_with_working,
+    },
     keycaps::keycaps,
     panel::Intent,
     panes::divider_handle,
@@ -229,7 +231,11 @@ fn session_row(s: &Workspace, index: usize, id: &str, label: &str) -> El {
                 .label(format!("{word}: {tab}"))
                 .help(tab)
                 .font(medium(10.5))
-                .color(rgb(tone)),
+                .color(rgb(if tone == muted() {
+                    muted_on_rail()
+                } else {
+                    tone
+                })),
         );
     }
     if let Some(count) = count {
@@ -284,14 +290,25 @@ fn window_row(
     let (menu_session, menu_window) = (session.to_owned(), id.to_owned());
     let shown = s.tab_activity_shown(index, id);
     let quiet = s.tab_muted(index, id);
+    let working = shown && s.settings.notifications.show_working_in_tabs;
+    let word = shown
+        .then(|| {
+            tab_word_with_working(
+                &activity,
+                s.unseen_on(index, id),
+                s.bell_on(index, id),
+                working,
+            )
+        })
+        .flatten();
     let mut row = row()
         .key(format!("sidebar-tab:{index}:{session}:{id}"))
         .role("tab")
         .focus_selected(active)
-        .label(if quiet {
-            format!("{label} · Muted")
-        } else {
-            label.clone()
+        .label(match (&word, quiet) {
+            (Some((word, _)), _) => format!("{label} · {word}"),
+            (None, true) => format!("{label} · Muted"),
+            (None, false) => label.clone(),
         })
         .h(32.)
         .ml(12.)
@@ -359,11 +376,12 @@ fn window_row(
     } else {
         row = row.hover(tint(0.05));
     }
-    if shown
-        && let Some((word, tone)) =
-            tab_word(&activity, s.unseen_on(index, id), s.bell_on(index, id))
-    {
-        row = row.child(text(word).font(medium(10.5)).color(rgb(tone)));
+    if let Some((word, tone)) = word {
+        row = row.child(text(word).font(medium(10.5)).color(rgb(if tone == muted() {
+            muted_on_rail()
+        } else {
+            tone
+        })));
     }
     if quiet {
         row = row.child(muted_mark(id));

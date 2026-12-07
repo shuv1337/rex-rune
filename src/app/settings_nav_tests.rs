@@ -166,6 +166,30 @@ fn the_sidebar_lists_the_sections_in_groups_behind_their_tiles() {
 }
 
 #[test]
+fn typing_working_lists_the_opt_in_row_and_sidebar_finds_it() {
+    let mut rt = settings(1, (1440., 1000.));
+    click(&mut rt, "settings-search");
+    type_text(&mut rt, "working");
+    assert!(
+        hits(&rt)
+            .iter()
+            .any(|(label, place)| label == "Working in tabs" && place == "Notifications"),
+        "the opt-in row is found: {:?}",
+        hits(&rt)
+    );
+    press(&mut rt, Key::Escape);
+    type_text(&mut rt, "sidebar");
+    assert!(
+        hits(&rt)
+            .iter()
+            .any(|(label, place)| label == "Working in tabs" && place == "Notifications"),
+        "the page's discovery words find it: {:?}",
+        hits(&rt)
+    );
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
 fn settings_opens_on_its_section_list_and_a_typed_letter_starts_a_search() {
     let mut rt = settings(1, (1440., 1000.));
     assert!(

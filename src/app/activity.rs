@@ -225,11 +225,24 @@ fn fold_activity<'a>(
 /// The word a pill shows after its label, with its colour: trouble always, then a bell that
 /// rang while the tab was out of sight, then a paused or failed progress report, and Done
 /// until the tab is seen. Idle and Working records show nothing: a program's progress while
-/// it works is a bar ([`tab_progress`]), not a word.
+/// it works is a bar ([`tab_progress`]), not a word. Settings → Notifications' opt-in Working
+/// word is [`tab_word_with_working`].
 pub fn tab_word(
     activity: &TabActivity,
     unseen_done: bool,
     unseen_bell: bool,
+) -> Option<(Cow<'static, str>, u32)> {
+    tab_word_with_working(activity, unseen_done, unseen_bell, false)
+}
+
+/// The same word, plus Settings → Notifications' **Working in tabs**: a working program with
+/// no progress report adds "Working" in `MUTED`, after every other word. A reported progress
+/// is already a bar on the pill, so this never doubles it.
+pub fn tab_word_with_working(
+    activity: &TabActivity,
+    unseen_done: bool,
+    unseen_bell: bool,
+    working: bool,
 ) -> Option<(Cow<'static, str>, u32)> {
     use TerminalProgress::{Error, Paused};
     match activity.state {
@@ -241,6 +254,12 @@ pub fn tab_word(
             Some(Paused(Some(n))) => Some((format!("Paused {n}%").into(), warning())),
             Some(Paused(None)) => Some(("Paused".into(), warning())),
             _ if unseen_done => Some(("Done".into(), accent())),
+            _ if working
+                && activity.state == ProgramState::Working
+                && activity.progress.is_none() =>
+            {
+                Some(("Working".into(), muted()))
+            }
             _ => None,
         },
     }
@@ -572,8 +591,9 @@ impl Workspace {
 
     /// The word that speaks for a session whose tabs are out of sight: the most pressing of
     /// its tabs' own words (needs you, then error, then a bell or pause, then an unseen
-    /// Done), with the tab it comes from. Tabs that show no word say nothing here either:
-    /// muted ones, and all of them when activity in tabs is switched off.
+    /// Done, then an optional Working), with the tab it comes from. Tabs that show no word
+    /// say nothing here either: muted ones, and all of them when activity in tabs is
+    /// switched off.
     pub fn session_word(
         &self,
         host: usize,
@@ -586,6 +606,7 @@ impl Workspace {
             return None;
         }
         let generated = self.generated_titles();
+        let working = self.settings.notifications.show_working_in_tabs;
         model
             .views
             .get(session)?
@@ -597,13 +618,24 @@ impl Workspace {
                     return None;
                 }
                 let activity = tab_activity(model, window);
-                let (word, tone) =
-                    tab_word(&activity, self.unseen_on(host, id), self.bell_on(host, id))?;
+                let (word, tone) = tab_word_with_working(
+                    &activity,
+                    self.unseen_on(host, id),
+                    self.bell_on(host, id),
+                    working,
+                )
+                // A session row has no progress bar: a working program with a percentage
+                // still says "Working" there, below every other word.
+                .or_else(|| {
+                    (working && activity.state == ProgramState::Working)
+                        .then(|| (Cow::Borrowed("Working"), muted()))
+                })?;
                 let rank = match activity.state {
                     ProgramState::Blocked => 0,
                     _ if tone == danger() => 1,
                     _ if tone == warning() => 2,
-                    _ => 3,
+                    _ if tone == accent() => 3,
+                    _ => 4,
                 };
                 Some((rank, word, tone, tab_name(model, window, generated)))
             })
@@ -918,5 +950,43 @@ mod tests {
             let (model, window) = tab("window", label);
             assert_eq!(tab_name(&model, &window, false), "dotfiles");
         }
+    }
+
+    #[test]
+    fn the_working_word_is_opt_in_and_ranks_below_every_other_word() {
+        use rex_rune::connection::activity::TerminalProgress::{Paused, Set};
+        let mut activity = TabActivity {
+            state: ProgramState::Working,
+            ..Default::default()
+        };
+        // The default is the old wordless Working.
+        assert_eq!(tab_word(&activity, false, false), None);
+        assert_eq!(
+            tab_word_with_working(&activity, false, false, true)
+                .map(|(word, tone)| (word.into_owned(), tone)),
+            Some(("Working".into(), muted()))
+        );
+        // A report already draws a bar on the pill.
+        activity.progress = Some(Set(Some(25)));
+        assert_eq!(tab_word_with_working(&activity, false, false, true), None);
+        // Done, a pause, trouble and a bell all outrank it.
+        activity.progress = None;
+        assert_eq!(
+            tab_word_with_working(&activity, true, false, true).map(|(word, _)| word.into_owned()),
+            Some("Done".into())
+        );
+        activity.progress = Some(Paused(Some(30)));
+        assert_eq!(
+            tab_word_with_working(&activity, true, false, true).map(|(word, _)| word.into_owned()),
+            Some("Paused 30%".into())
+        );
+        activity.progress = None;
+        activity.state = ProgramState::Blocked;
+        assert_eq!(
+            tab_word_with_working(&activity, true, false, true).map(|(word, _)| word.into_owned()),
+            Some("Needs input".into())
+        );
+        activity.state = ProgramState::Idle;
+        assert_eq!(tab_word_with_working(&activity, false, false, true), None);
     }
 }
