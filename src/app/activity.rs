@@ -634,8 +634,8 @@ impl Workspace {
                     ProgramState::Blocked => 0,
                     _ if tone == danger() => 1,
                     _ if tone == warning() => 2,
-                    _ if tone == accent() => 3,
-                    _ => 4,
+                    _ if word == "Working" => 4,
+                    _ => 3,
                 };
                 Some((rank, word, tone, tab_name(model, window, generated)))
             })

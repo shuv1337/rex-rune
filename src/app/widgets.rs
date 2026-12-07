@@ -290,7 +290,15 @@ pub fn list_row(
     let detail = if let Some(activity) = r.activity {
         rgb(activity.tone)
     } else if let Some(tone) = r.tone {
-        rgb(tone)
+        rgb(if tone == muted() {
+            if r.selected {
+                muted_on_selected()
+            } else {
+                muted_on_popover()
+            }
+        } else {
+            tone
+        })
     } else if r.selected {
         rgb(ink()).alpha(0.75)
     } else {

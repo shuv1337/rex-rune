@@ -521,8 +521,9 @@ fn notifications(s: &Workspace) -> El {
                 ),
                 setting(
                     "Working in tabs",
-                    "A muted Working word on tabs and sidebar session rows while a program runs \
-                     without a progress report. Needs Activity in tabs.",
+                    "A muted Working word on tabs, sidebar rows and the session switcher while a \
+                     program reports it is working (tabs with a progress bar keep the bar alone). \
+                     Needs Activity in tabs.",
                     notify_switch(
                         "notify-working-tabs",
                         "Show working in tabs",

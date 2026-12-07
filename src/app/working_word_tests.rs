@@ -306,9 +306,11 @@ fn the_activity_switch_and_a_mute_silence_the_working_word() {
 
 #[test]
 fn the_working_word_uses_legible_inks_on_a_pill_and_a_rail() {
-    use crate::app::theme::{muted, muted_on_pill, muted_on_rail, rgb};
-    // Gruvbox is one of the palettes whose plain muted ink misses 4.5:1 on both a pill's
-    // active fill and the rail's selected fill, so both variants must be different inks.
+    use crate::app::theme::{
+        muted, muted_on_pill, muted_on_popover, muted_on_rail, muted_on_selected, rgb,
+    };
+    // Gruvbox is one of the palettes whose plain muted ink misses 4.5:1 on a pill's
+    // active fill, the rail's selected fill, the resting popover and the selected row.
     let (mut ws, _rx) = fixture();
     ws.set_chrome(
         rex_rune::settings::ChromeTheme::from_id("gruvbox_dark"),
@@ -320,9 +322,114 @@ fn the_working_word_uses_legible_inks_on_a_pill_and_a_rail() {
     let rt = runtime(ws);
     assert_ne!(muted_on_pill(), muted(), "Gruvbox needs a pill variant");
     assert_ne!(muted_on_rail(), muted(), "Gruvbox needs a rail variant");
+    assert_ne!(
+        muted_on_popover(),
+        muted(),
+        "Gruvbox needs a popover variant"
+    );
+    assert_ne!(
+        muted_on_selected(),
+        muted(),
+        "Gruvbox needs a selected popover variant"
+    );
     let pill = word(&rt, "tab-word:split").expect("the pill's word").1;
     let row = word(&rt, "session-word:0:other").expect("the row's word").1;
     assert_eq!(pill, Some(rgb(muted_on_pill())));
     assert_eq!(row, Some(rgb(muted_on_rail())));
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn the_switcher_draws_working_with_legible_popover_and_selected_inks() {
+    use crate::app::theme::{muted_on_popover, muted_on_selected, rgb};
+    let (mut ws, _rx) = fixture();
+    ws.set_chrome(
+        rex_rune::settings::ChromeTheme::from_id("gruvbox_dark"),
+        &mut rune::Tx::default(),
+    );
+    working(&mut ws, "block:build");
+    ws.picker(true);
+    let mut rt = runtime(ws);
+    let switcher_working = |rt: &Runtime<Workspace>| -> Option<Option<rune::Color>> {
+        rt.elements()
+            .into_iter()
+            .find(|e| {
+                !e.exiting && e.path.contains("entry:") && e.text.as_deref() == Some("Working")
+            })
+            .map(|e| e.text_color)
+    };
+    // Default off: Switch session stays quiet.
+    assert_eq!(switcher_working(&rt), None);
+
+    // Opt in: unselected row uses `muted_on_popover`, selected row uses `muted_on_selected`.
+    rt.update(|s, _| {
+        s.settings.notifications.show_working_in_tabs = true;
+        // Start with the first row (`s`, current session) highlighted so `other` is at rest.
+        s.panel.as_mut().unwrap().selected = 0;
+    });
+    for _ in 0..4 {
+        rt.frame(1. / 60.);
+    }
+    assert_eq!(
+        switcher_working(&rt),
+        Some(Some(rgb(muted_on_popover()))),
+        "resting switcher row uses muted_on_popover"
+    );
+
+    rt.update(|s, _| {
+        let at = s
+            .entries()
+            .iter()
+            .position(|e| matches!(&e.action, Intent::Select(0, id) if id == "other"))
+            .expect("other session row");
+        s.panel.as_mut().unwrap().selected = at;
+    });
+    for _ in 0..4 {
+        rt.frame(1. / 60.);
+    }
+    assert_eq!(
+        switcher_working(&rt),
+        Some(Some(rgb(muted_on_selected()))),
+        "selected switcher row uses muted_on_selected"
+    );
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn a_disconnected_host_shows_no_working_word_anywhere() {
+    let (mut ws, _rx) = fixture();
+    ws.settings.notifications.show_working_in_tabs = true;
+    working(&mut ws, "block:b");
+    working(&mut ws, "block:build");
+    ws.hosts[0].model.connected = false;
+    ws.picker(true);
+    let rt = runtime(ws);
+    assert!(
+        word(&rt, "tab-word:split").is_none(),
+        "no Working word on a disconnected toolbar pill"
+    );
+    assert!(
+        word(&rt, "session-word:0:other").is_none(),
+        "no Working word on a disconnected session row"
+    );
+    assert_eq!(rt.state.session_word(0, "other"), None);
+    assert!(
+        !rt.elements().into_iter().any(|e| !e.exiting
+            && e.path.contains("entry:")
+            && e.text.as_deref() == Some("Working")),
+        "no Working word in the switcher for a disconnected host"
+    );
+    std::fs::remove_file(&rt.state.settings_path).ok();
+
+    let (mut ws, _rx) = fixture();
+    ws.settings.vertical_tabs = true;
+    ws.settings.notifications.show_working_in_tabs = true;
+    working(&mut ws, "block:b");
+    ws.hosts[0].model.connected = false;
+    let rt = runtime(ws);
+    assert!(
+        sidebar_tab_word(&rt, "s", "split").is_none(),
+        "no Working word on a disconnected sidebar tab row"
+    );
     std::fs::remove_file(&rt.state.settings_path).ok();
 }

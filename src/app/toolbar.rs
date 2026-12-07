@@ -279,7 +279,7 @@ pub(super) fn tab_track(s: &Workspace, track: f32, pill: f32) -> El {
             );
             let shown = s.tab_activity_shown(s.active, &id);
             let quiet = s.tab_muted(s.active, &id);
-            let working = shown && s.settings.notifications.show_working_in_tabs;
+            let working = shown && model.connected && s.settings.notifications.show_working_in_tabs;
             let word =
                 tab_word_with_working(&activity, s.unseen(&id), s.bell_on(s.active, &id), working)
                     .filter(|_| shown);

@@ -290,7 +290,7 @@ fn window_row(
     let (menu_session, menu_window) = (session.to_owned(), id.to_owned());
     let shown = s.tab_activity_shown(index, id);
     let quiet = s.tab_muted(index, id);
-    let working = shown && s.settings.notifications.show_working_in_tabs;
+    let working = shown && model.connected && s.settings.notifications.show_working_in_tabs;
     let word = shown
         .then(|| {
             tab_word_with_working(
