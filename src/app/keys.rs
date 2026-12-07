@@ -107,7 +107,7 @@ pub fn mods(m: Mods) -> String {
 }
 
 /// Text a key types into the terminal: what the server expects (Enter `\n`, Tab `\t`, no text
-/// with Ctrl/Alt/Super).
+/// with Ctrl/Super). A Control chord's character is added by `payload` (`control_text`).
 fn text(ev: &KeyEvent) -> String {
     let m = ev.mods;
     let plain = !(m.ctrl || m.cmd || m.logo);
@@ -116,6 +116,55 @@ fn text(ev: &KeyEvent) -> String {
         Key::Enter if plain && !m.alt => "\n".into(),
         Key::Tab if plain && !m.alt => "\t".into(),
         _ => String::new(),
+    }
+}
+
+/// The character a Control chord's key types under the active layout and Shift, before
+/// Control turns it into a control byte: `c` for Ctrl+C wherever the layout puts C, `_` for
+/// Ctrl+Shift+-, `!` for Ctrl+Shift+1. Without it Ghostty's encoder falls back to the
+/// physical key, so Colemak's Ctrl+C would send ^X, and most shifted or punctuation chords
+/// would send nothing at all. Ghostty's own apprts hand it this character too.
+///
+/// Rune's logical key already carries it on every desktop platform (`Command('c')` off macOS,
+/// lowercased; `Text("C")` under Control on macOS), so no physical-input text is needed. It
+/// is trusted only where it agrees with `base`, the key's unmodified character:
+/// - A key whose layout types no ASCII character (Ctrl+С, Ctrl+Ö) arrives as Rune's US
+///   stand-in at that position, which is not what the layout types: no text, as before.
+/// - On a letter key the logical key is that letter, in Shift's case.
+/// - Elsewhere Shift must change the character and its absence must not: German Shift+3 types
+///   `§`, which Rune also replaces with the US `3`, and `3` under Control would encode Escape.
+///
+/// Physical-less events (scripts, `pane.send_key`) are named after their character already.
+fn control_text(
+    ev: &KeyEvent,
+    physical: Option<PhysicalKeyCode>,
+    base: Option<char>,
+) -> Option<char> {
+    let m = ev.mods;
+    if physical.is_none() || !super::platform::keys::control(m) || m.logo {
+        return None;
+    }
+    let c = match &ev.key {
+        Key::Command(c) => *c,
+        Key::Text(t) => {
+            let mut chars = t.chars();
+            chars.next().filter(|_| chars.next().is_none())?
+        }
+        _ => return None,
+    };
+    let base = base.filter(char::is_ascii)?;
+    if !c.is_ascii_graphic() {
+        return None;
+    }
+    if base.is_ascii_alphabetic() {
+        let letter = c.eq_ignore_ascii_case(&base).then_some(c)?;
+        Some(if m.shift {
+            letter.to_ascii_uppercase()
+        } else {
+            letter.to_ascii_lowercase()
+        })
+    } else {
+        ((c != base) == m.shift).then_some(c)
     }
 }
 
@@ -167,9 +216,14 @@ pub fn payload(
         Action::Release => "release",
     };
     let typed = text(ev);
+    // Shift stays unconsumed on a Control chord, so Ctrl+Shift+C is not Ctrl+C.
     let consumed = shift_consumed(ev, &typed, base);
     let text = if action == "release" {
         String::new()
+    } else if typed.is_empty()
+        && let Some(c) = control_text(ev, physical, base)
+    {
+        c.to_string()
     } else {
         typed
     };
