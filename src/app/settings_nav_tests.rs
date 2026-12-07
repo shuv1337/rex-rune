@@ -183,7 +183,7 @@ fn typing_working_lists_the_opt_in_row_and_sidebar_finds_it() {
         hits(&rt)
             .iter()
             .any(|(label, place)| label == "Working in tabs" && place == "Notifications"),
-        "the page's discovery words find it: {:?}",
+        "the helper text finds it: {:?}",
         hits(&rt)
     );
     std::fs::remove_file(&rt.state.settings_path).ok();

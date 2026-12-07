@@ -146,7 +146,7 @@ impl Palette {
             over(overlay, float_track, 0.05),
             over(overlay, float_track, 0.11),
         ];
-        let muted_on_pill = readable_on_all(spec.muted, &pill_surfaces, spec.ink, 4.5);
+        let muted_on_pill = readable_on_all(spec.muted, &pill_surfaces, spec.ink, overlay, 4.5);
         let muted_on_popover = readable(spec.muted, spec.popover, spec.ink, 4.5);
         let muted_on_selected = readable(spec.muted, selected, spec.ink, 4.5);
         Self {
@@ -216,15 +216,21 @@ pub fn muted_on_selected() -> u32 {
     palette().muted_on_selected
 }
 
-fn readable_on_all(ink: u32, surfaces: &[u32], toward: u32, floor: f32) -> u32 {
+fn readable_on_all(ink: u32, surfaces: &[u32], toward: u32, extreme: u32, floor: f32) -> u32 {
+    let meets = |c: u32| {
+        surfaces
+            .iter()
+            .all(|&bg| rex_rune::color::contrast(c, bg) >= floor)
+    };
     (0..=32)
         .map(|i| rex_rune::color::blend(ink, toward, i as f32 / 32.))
-        .find(|&c| {
-            surfaces
-                .iter()
-                .all(|&bg| rex_rune::color::contrast(c, bg) >= floor)
+        .find(|&c| meets(c))
+        .or_else(|| {
+            (1..=32)
+                .map(|i| rex_rune::color::blend(toward, extreme, i as f32 / 32.))
+                .find(|&c| meets(c))
         })
-        .unwrap_or(toward)
+        .unwrap_or(extreme)
 }
 pub fn accent() -> u32 {
     palette().accent

@@ -405,6 +405,10 @@ fn a_disconnected_host_shows_no_working_word_anywhere() {
     ws.picker(true);
     let rt = runtime(ws);
     assert!(
+        element(&rt, "tab:split").is_some(),
+        "the disconnected tab pill is still drawn"
+    );
+    assert!(
         word(&rt, "tab-word:split").is_none(),
         "no Working word on a disconnected toolbar pill"
     );
@@ -413,6 +417,12 @@ fn a_disconnected_host_shows_no_working_word_anywhere() {
         "no Working word on a disconnected session row"
     );
     assert_eq!(rt.state.session_word(0, "other"), None);
+    assert!(
+        rt.elements().into_iter().any(|e| !e.exiting
+            && e.path.contains("entry:")
+            && e.text.as_deref() == Some("other-label")),
+        "the switcher row for the disconnected session is drawn"
+    );
     assert!(
         !rt.elements().into_iter().any(|e| !e.exiting
             && e.path.contains("entry:")
@@ -427,6 +437,10 @@ fn a_disconnected_host_shows_no_working_word_anywhere() {
     working(&mut ws, "block:b");
     ws.hosts[0].model.connected = false;
     let rt = runtime(ws);
+    assert!(
+        element(&rt, "sidebar-tab:0:s:split").is_some(),
+        "the disconnected sidebar tab row is still drawn"
+    );
     assert!(
         sidebar_tab_word(&rt, "s", "split").is_none(),
         "no Working word on a disconnected sidebar tab row"
