@@ -3169,7 +3169,7 @@ dependencies = [
 
 [[package]]
 name = "rex-rune"
-version = "0.16.4"
+version = "0.16.5"
 dependencies = [
  "anyhow",
  "arboard",

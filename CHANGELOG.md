@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.16.5 - 2026-12-06
+
+Rex Server API 37 compatibility (#270, API 33 `undoable_for_secs`), per-client independent active tabs (#237), Caps Lock and Num Lock kitty keyboard protocol forwarding (#240), Powerline `U+E0B0..U+E0BF` device-pixel sprites (#275), true `pt` terminal font sizing (`96/72` off macOS, `11 pt` default) with one-time non-macOS config migration (#280), per-pane status/title/process sequence ordering across layout reads (#279), newest equal-state activity reports and 4.5:1 muted sidebar contrast (#276), plus Rune upgraded to `80b1b01f` (+273 commits since `v0.16.4`, including Wayland clipboard #3801, Wayland GPU-loss recovery #4084, grid row clipping #3994, `xkbcommon-dl` #3986, and `resvg 0.50` #4035).
+
 ### Added
 
 - **Powerline separators are drawn by the client (#275):** Powerline glyphs (U+E0B0..U+E0BF) are now device-pixel sprites like box drawing, instead of font glyphs rasterized at the font's own vertical metrics. Prompt capsules built from U+E0B4 and U+E0B6 meet their background cells at the row's exact top and bottom edges whatever the font, line height or display scale, so the capsule no longer ends in a vertical step. Solid triangles, thin chevrons, rounded half-pills and diagonal dividers follow Ghostty's geometry, and characters outside the range still come from the font. Contributed by [@hellc3c](https://github.com/hellc3c).
