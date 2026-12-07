@@ -827,7 +827,7 @@ fn recording_spells_a_higher_layout_levels_character() {
         ),
         (
             "alt+[",
-            Key::Command('['),
+            Key::Text("[".into()),
             alt(),
             Some(Code::KeyE),
             Some('e'),
@@ -863,4 +863,124 @@ fn recording_spells_a_higher_layout_levels_character() {
         assert!(matches(&chord, input), "{spelled} finds its own press");
         assert_eq!(Chord::parse(spelled).unwrap(), chord);
     }
+}
+
+#[test]
+fn unspellable_higher_level_characters_never_fall_back_to_physical_codes() {
+    for (key, mods, code, base, alt_graph) in [
+        // Neo Mod3+I types `>`, which is the sequence separator and cannot be parsed as a key.
+        (
+            Key::Text(">".into()),
+            Mods::default(),
+            Some(Code::KeyI),
+            Some('i'),
+            true,
+        ),
+        (Key::Command('>'), ctrl(), Some(Code::KeyI), Some('i'), true),
+        // Neo Mod3+Space types NBSP (U+00A0), which is whitespace and has no chord spelling.
+        (
+            Key::Text("\u{00a0}".into()),
+            Mods::default(),
+            Some(Code::Space),
+            Some(' '),
+            true,
+        ),
+    ] {
+        let event = KeyEvent { key, mods };
+        let input = Input {
+            event: &event,
+            code,
+            base,
+            repeat: false,
+            alt_graph,
+        };
+        assert_eq!(
+            chord_of(input),
+            None,
+            "unspellable higher-level press must not record as a physical code"
+        );
+    }
+}
+
+#[test]
+fn turkish_and_greek_caps_lock_stays_on_the_base_key() {
+    // Turkish Caps Lock: `i` (on Quote) types `İ` (two-char lowercase "i\u{307}"),
+    // and `ı` (on KeyI) types `I`. Neither is a higher layout level, and `i` vs `ı` stay distinct.
+    assert!(press(
+        "i",
+        Key::Text("İ".into()),
+        Mods::default(),
+        Some(Code::Quote),
+        Some('i'),
+        false
+    ));
+    assert!(!press(
+        "ı",
+        Key::Text("İ".into()),
+        Mods::default(),
+        Some(Code::Quote),
+        Some('i'),
+        false
+    ));
+    assert!(press(
+        "ı",
+        Key::Text("I".into()),
+        Mods::default(),
+        Some(Code::KeyI),
+        Some('ı'),
+        false
+    ));
+    // Distinct lowercase letters stay distinct when no US physical fallback applies.
+    assert!(!press(
+        "i",
+        Key::Text("ı".into()),
+        Mods::default(),
+        None,
+        Some('ı'),
+        false
+    ));
+    // Turkish Caps Lock + Ctrl+i: Rune remaps `Command('İ')` on Quote to `Command('\'')`,
+    // while `base` is ASCII `'i'`. Off macOS this stays `ctrl+i`, not `ctrl+'`.
+    let turkish_ctrl_i = KeyEvent {
+        key: Key::Command('\''),
+        mods: ctrl(),
+    };
+    let turkish_input = Input {
+        event: &turkish_ctrl_i,
+        code: Some(Code::Quote),
+        base: Some('i'),
+        repeat: false,
+        alt_graph: false,
+    };
+    assert!(matches_on(
+        &Chord::parse("ctrl+i").unwrap(),
+        turkish_input,
+        false
+    ));
+    assert!(!matches_on(
+        &Chord::parse("ctrl+'").unwrap(),
+        turkish_input,
+        false
+    ));
+    assert_eq!(
+        chord_of_on(turkish_input, false).unwrap().spelling(),
+        "ctrl+i"
+    );
+    // Greek Caps Lock: `ς` uppercases to `Σ`, which still matches `ς`, while `σ` stays distinct.
+    assert!(press(
+        "ς",
+        Key::Text("Σ".into()),
+        Mods::default(),
+        Some(Code::KeyW),
+        Some('ς'),
+        false
+    ));
+    assert!(!press(
+        "ς",
+        Key::Text("σ".into()),
+        Mods::default(),
+        Some(Code::KeyS),
+        Some('σ'),
+        false
+    ));
 }

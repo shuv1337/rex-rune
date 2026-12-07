@@ -82,9 +82,14 @@ fn character(key: &Key) -> Option<char> {
 }
 
 /// Whether two characters are the same key, Caps Lock's case change included. Unlike
-/// `eq_ignore_ascii_case` this also folds non-ASCII letters, so `ö` and `Ö` are one key.
+/// `eq_ignore_ascii_case` this also folds non-ASCII letters (`ö`/`Ö`, `ß`/`ẞ`, Greek
+/// `ς`/`Σ`, Turkish `ı`/`I` and `i`/`İ`) without equating distinct lowercase letters
+/// such as `i` and `ı` or `σ` and `ς`.
 fn same_char_case_insensitive(a: char, b: char) -> bool {
-    a == b || a.to_lowercase().eq(b.to_lowercase())
+    a == b
+        || a.to_lowercase().eq(b.to_lowercase())
+        || (a.is_uppercase() != b.is_uppercase() && a.to_uppercase().eq(b.to_uppercase()))
+        || matches!((a, b), ('İ', 'i') | ('i', 'İ'))
 }
 
 /// Whether `typed` is a higher XKB layout level's character rather than the key's own.
@@ -95,10 +100,11 @@ fn same_char_case_insensitive(a: char, b: char) -> bool {
 /// Option+A on macOS (`m.alt`, no AltGr) and a Shift or Ctrl+Shift chord on a US layout
 /// stay the key's base character.
 ///
-/// Rune remaps a non-ASCII key held under a non-AltGr modifier to its US character
-/// (Russian Ctrl+М arrives as `Key::Command('v')`), so that is not a higher level either:
-/// such chords keep matching both the base letter and the US fallback.
-fn higher_level_char(input: Input<'_>, typed: char) -> bool {
+/// Off macOS Rune remaps a non-ASCII `Key::Command` to its US physical character (Russian
+/// `Ctrl+М` -> `'v'`, German `Ctrl+Ö` -> `';'`, Turkish Caps Lock `Ctrl+İ` -> `'\''`), and
+/// macOS switches non-Latin layouts to Latin under `Cmd`: those are Level-1 chords, not
+/// higher layout levels, so they keep matching both the base letter and the US fallback.
+fn higher_level_char(input: Input<'_>, typed: char, command: bool) -> bool {
     let Some(base) = input.base else {
         return false;
     };
@@ -108,7 +114,7 @@ fn higher_level_char(input: Input<'_>, typed: char) -> bool {
     let m = input.event.mods;
     if !input.alt_graph
         && matches!(input.event.key, Key::Command(_))
-        && !base.is_ascii()
+        && (!command || !base.is_ascii())
         && input.code.and_then(us_character) == Some(typed)
     {
         return false;
@@ -141,7 +147,7 @@ pub fn matches_on(chord: &Chord, input: Input<'_>, command: bool) -> bool {
             // A higher layout level's character is the key's own: `Mod3+E` is `[`, never
             // `e`, and AltGr's `€` never falls back to its US physical spelling.
             if let Some(t) = typed
-                && higher_level_char(input, t)
+                && higher_level_char(input, t, command)
             {
                 return same_char_case_insensitive(t, *wanted);
             }
@@ -220,9 +226,11 @@ pub fn chord_of_on(input: Input<'_>, command: bool) -> Option<Chord> {
         _ if typed == Some(' ') => spellings.push("space".into()),
         _ => {}
     }
-    let characters = if typed.is_some_and(|t| higher_level_char(input, t)) {
-        // A higher layout level's character is spelled as itself, with no base or US
-        // fallback: recording `Mod3+E` is `[`, not `e`, and AltGr+E is `€`.
+    let higher_level = typed.is_some_and(|t| higher_level_char(input, t, command));
+    let characters = if higher_level {
+        // A higher layout level's character is spelled as itself, with no base, US or
+        // physical fallback: recording `Mod3+E` is `[`, not `e`, and an unspellable
+        // character like `>` or NBSP is refused instead of saving bare `[KeyI]`.
         [typed, None, None]
     } else {
         [input.base, typed, input.code.and_then(us_character)]
@@ -230,11 +238,11 @@ pub fn chord_of_on(input: Input<'_>, command: bool) -> Option<Chord> {
     for ascii in [true, false] {
         for c in characters.into_iter().flatten() {
             if c.is_ascii() == ascii {
-                spellings.extend(c.to_lowercase().next().map(String::from));
+                spellings.push(c.to_lowercase().to_string());
             }
         }
     }
-    if let Some(code) = input.code {
+    if !higher_level && let Some(code) = input.code {
         spellings.push(match code {
             Code::SuperLeft => "[MetaLeft]".into(),
             Code::SuperRight => "[MetaRight]".into(),
