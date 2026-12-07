@@ -510,7 +510,19 @@ fn press_repeat_and_release_carry_the_same_identity() {
 /// The bytes Ghostty's encoder (the library the Rex server encodes `client.key` with) writes
 /// for a payload, in legacy mode or with Kitty flags `CSI > 3 u`.
 fn encode(p: &Value, kitty: bool) -> Vec<u8> {
-    use ghostty_vt::key::{self as g, Encoder, Event, KittyKeyFlags};
+    use ghostty_vt::key::KittyKeyFlags;
+    encode_with_flags(
+        p,
+        if kitty {
+            KittyKeyFlags::DISAMBIGUATE | KittyKeyFlags::REPORT_EVENTS
+        } else {
+            KittyKeyFlags::empty()
+        },
+    )
+}
+
+fn encode_with_flags(p: &Value, kitty_flags: ghostty_vt::key::KittyKeyFlags) -> Vec<u8> {
+    use ghostty_vt::key::{self as g, Encoder, Event};
     let key = match p["key"].as_str().unwrap() {
         "tab" => g::Key::Tab,
         "enter" => g::Key::Enter,
@@ -525,17 +537,24 @@ fn encode(p: &Value, kitty: bool) -> Vec<u8> {
         "backspace" => g::Key::Backspace,
         "delete" => g::Key::Delete,
         "key_a" => g::Key::A,
+        "digit_0" => g::Key::Digit0,
         "digit_1" => g::Key::Digit1,
+        "digit_2" => g::Key::Digit2,
+        "digit_3" => g::Key::Digit3,
+        "digit_6" => g::Key::Digit6,
+        "digit_8" => g::Key::Digit8,
         "key_c" => g::Key::C,
         "key_u" => g::Key::U,
         "key_x" => g::Key::X,
         "minus" => g::Key::Minus,
+        "period" => g::Key::Period,
+        "quote" => g::Key::Quote,
+        "backquote" => g::Key::Backquote,
         "semicolon" => g::Key::Semicolon,
+        "bracket_left" => g::Key::BracketLeft,
         "bracket_right" => g::Key::BracketRight,
         "backslash" => g::Key::Backslash,
         "slash" => g::Key::Slash,
-        "digit_2" => g::Key::Digit2,
-        "digit_3" => g::Key::Digit3,
         other => panic!("no Ghostty key for {other}"),
     };
     let mods = |field: &str| {
@@ -573,8 +592,8 @@ fn encode(p: &Value, kitty: bool) -> Vec<u8> {
         event.set_unshifted_codepoint(c);
     }
     let mut encoder = Encoder::new().unwrap();
-    if kitty {
-        encoder.set_kitty_flags(KittyKeyFlags::DISAMBIGUATE | KittyKeyFlags::REPORT_EVENTS);
+    if !kitty_flags.is_empty() {
+        encoder.set_kitty_flags(kitty_flags);
     }
     let mut out = Vec::new();
     encoder.encode_to_vec(&event, &mut out).unwrap();
@@ -1085,7 +1104,177 @@ fn control_rows() -> Vec<ControlRow<'static>> {
             b"",
             b"\x1b[51;6u",
         ),
+        // European shifted non-ASCII punctuation whose base is ASCII punctuation different
+        // from the US key at `physical`: Rune's US stand-in (`\\`, `]`, `` ` ``) must be
+        // rejected so it never emits SIGQUIT (`0x1c`), Ctrl+] (`0x1d`), or a fake backtick.
+        (
+            "French AZERTY Ctrl+Shift+* (Backslash, Shift='µ' -> US '\\\\')",
+            ev(Key::Command('\\'), ctrl_shift),
+            C::Backslash,
+            Some('*'),
+            "",
+            b"",
+            b"\x1b[42;6u",
+        ),
+        (
+            "Swiss Ctrl+Shift+$ (Backslash, Shift='£' -> US '\\\\')",
+            ev(Key::Command('\\'), ctrl_shift),
+            C::Backslash,
+            Some('$'),
+            "",
+            b"",
+            b"\x1b[36;6u",
+        ),
+        (
+            "French AZERTY Ctrl+Shift+$ (BracketRight, Shift='£' -> US ']')",
+            ev(Key::Command(']'), ctrl_shift),
+            C::BracketRight,
+            Some('$'),
+            "",
+            b"",
+            b"\x1b[36;6u",
+        ),
+        (
+            "German nodeadkeys Ctrl+Shift+^ (Backquote, Shift='°' -> US '`')",
+            ev(Key::Command('`'), ctrl_shift),
+            C::Backquote,
+            Some('^'),
+            "",
+            b"",
+            b"\x1b[94;6u",
+        ),
+        // Turkish Caps Lock Ctrl+İ (Quote, base='i', Rune remaps 'İ' to '\'').
+        (
+            "Turkish Caps Lock Ctrl+İ",
+            ev(Key::Command('\''), CTRL),
+            C::Quote,
+            Some('i'),
+            "",
+            b"",
+            b"\x1b[105;5u",
+        ),
+        // French AZERTY Ctrl+0 (Digit0, base='à', Rune remaps 'à' to '0'): text stays empty
+        // and Ghostty's legacy encoder emits the digit from physical Digit0, as before.
+        (
+            "French AZERTY Ctrl+0",
+            ev(Key::Command('0'), CTRL),
+            C::Digit0,
+            Some('à'),
+            "",
+            b"0",
+            b"\x1b[224;5u",
+        ),
+        // QWERTY punctuation and digit Control chords matching Ghostty's legacy/fixterms table.
+        (
+            "Ctrl+[",
+            ev(Key::Command('['), CTRL),
+            C::BracketLeft,
+            Some('['),
+            "[",
+            b"\x1b[91;5u",
+            b"\x1b[91;5u",
+        ),
+        (
+            "Ctrl+.",
+            ev(Key::Command('.'), CTRL),
+            C::Period,
+            Some('.'),
+            ".",
+            b"\x1b[46;5u",
+            b"\x1b[46;5u",
+        ),
+        (
+            "Ctrl+6",
+            ev(Key::Command('6'), CTRL),
+            C::Digit6,
+            Some('6'),
+            "6",
+            b"\x1e",
+            b"\x1b[54;5u",
+        ),
+        (
+            "Ctrl+Shift+6",
+            ev(Key::Command('^'), ctrl_shift),
+            C::Digit6,
+            Some('6'),
+            "^",
+            b"\x1e",
+            b"\x1b[54;6u",
+        ),
+        (
+            "Ctrl+8",
+            ev(Key::Command('8'), CTRL),
+            C::Digit8,
+            Some('8'),
+            "8",
+            b"\x7f",
+            b"\x1b[56;5u",
+        ),
+        // macOS Text preserves the layout's actual case (e.g. Caps Lock + Shift typing 'c').
+        (
+            "macOS-shaped Caps+Shift Ctrl+c keeps Text case",
+            ev(
+                text("c"),
+                Mods {
+                    cmd: false,
+                    ..ctrl_shift
+                },
+            ),
+            C::KeyX,
+            Some('c'),
+            "c",
+            b"\x03",
+            b"\x1b[99;6u",
+        ),
     ]
+}
+
+#[test]
+fn kitty_alternate_reporting_receives_shifted_control_layout_character() {
+    use ghostty_vt::key::KittyKeyFlags;
+    let flags = KittyKeyFlags::DISAMBIGUATE
+        | KittyKeyFlags::REPORT_EVENTS
+        | KittyKeyFlags::REPORT_ALTERNATES;
+    let ctrl_shift = with(CTRL, SHIFT);
+    let show = |b: &[u8]| String::from_utf8_lossy(b).escape_debug().to_string();
+    for (label, event, code, base, expected) in [
+        (
+            "Colemak-DH Ctrl+Shift+C",
+            ev(Key::Command('c'), ctrl_shift),
+            C::KeyX,
+            Some('c'),
+            &b"\x1b[99:67:120;6u"[..],
+        ),
+        (
+            "Ctrl+Shift+-",
+            ev(Key::Command('_'), ctrl_shift),
+            C::Minus,
+            Some('-'),
+            b"\x1b[45:95;6u",
+        ),
+        (
+            "Ctrl+Shift+1",
+            ev(Key::Command('!'), ctrl_shift),
+            C::Digit1,
+            Some('1'),
+            b"\x1b[49:33;6u",
+        ),
+    ] {
+        let press = payload(&event, Some(code), base, Action::Press).unwrap();
+        assert_eq!(
+            show(&encode_with_flags(&press, flags)),
+            show(expected),
+            "{label} (Kitty REPORT_ALTERNATES)"
+        );
+    }
+}
+
+#[test]
+fn windows_altgr_text_bypasses_control_text() {
+    // Windows delivers AltGr characters as Key::Text with ctrl+cmd+alt; text() keeps them.
+    let event = ev(text("@"), with(CTRL, ALT));
+    let press = payload(&event, Some(C::Digit2), Some('2'), Action::Press).unwrap();
+    assert_eq!(press["text"], "@");
 }
 
 #[test]

@@ -123,16 +123,21 @@ fn text(ev: &KeyEvent) -> String {
 /// Control turns it into a control byte: `c` for Ctrl+C wherever the layout puts C, `_` for
 /// Ctrl+Shift+-, `!` for Ctrl+Shift+1. Without it Ghostty's encoder falls back to the
 /// physical key, so Colemak's Ctrl+C would send ^X, and most shifted or punctuation chords
-/// would send nothing at all. Ghostty's own apprts hand it this character too.
+/// would send nothing at all. Ghostty itself hands the encoder this character too.
 ///
 /// Rune's logical key already carries it on every desktop platform (`Command('c')` off macOS,
 /// lowercased; `Text("C")` under Control on macOS), so no physical-input text is needed. It
 /// is trusted only where it agrees with `base`, the key's unmodified character:
 /// - A key whose layout types no ASCII character (Ctrl+С, Ctrl+Ö) arrives as Rune's US
 ///   stand-in at that position, which is not what the layout types: no text, as before.
-/// - On a letter key the logical key is that letter, in Shift's case.
-/// - Elsewhere Shift must change the character and its absence must not: German Shift+3 types
-///   `§`, which Rune also replaces with the US `3`, and `3` under Control would encode Escape.
+/// - Higher XKB layout levels (AltGr / Mod3) that disagree with `base` are left without text.
+/// - On a letter key the logical key is that letter, preserving `Text`'s own case (macOS) or
+///   using Shift's case for lowercased `Command`.
+/// - Elsewhere Shift must change the character and its absence must not, and a shifted
+///   `Key::Command` matching Rune's US stand-in for `physical` is rejected: German Shift+3
+///   (`§` -> `'3'`), French AZERTY Shift+* (`µ` on Backslash -> `'\\'`), Swiss Shift+$
+///   (`£` on Backslash -> `'\\'`), and French Shift+$ (`£` on BracketRight -> `']'`) would
+///   otherwise encode Escape, SIGQUIT (`0x1c`), or Ctrl+] (`0x1d`).
 ///
 /// Physical-less events (scripts, `pane.send_key`) are named after their character already.
 fn control_text(
@@ -141,14 +146,15 @@ fn control_text(
     base: Option<char>,
 ) -> Option<char> {
     let m = ev.mods;
-    if physical.is_none() || !super::platform::keys::control(m) || m.logo {
+    let physical = physical?;
+    if !super::platform::keys::control(m) || m.logo {
         return None;
     }
-    let c = match &ev.key {
-        Key::Command(c) => *c,
+    let (c, has_case) = match &ev.key {
+        Key::Command(c) => (*c, false),
         Key::Text(t) => {
             let mut chars = t.chars();
-            chars.next().filter(|_| chars.next().is_none())?
+            (chars.next().filter(|_| chars.next().is_none())?, true)
         }
         _ => return None,
     };
@@ -158,13 +164,19 @@ fn control_text(
     }
     if base.is_ascii_alphabetic() {
         let letter = c.eq_ignore_ascii_case(&base).then_some(c)?;
-        Some(if m.shift {
+        Some(if has_case {
+            letter
+        } else if m.shift {
             letter.to_ascii_uppercase()
         } else {
             letter.to_ascii_lowercase()
         })
+    } else if m.shift {
+        let us_remap =
+            matches!(ev.key, Key::Command(_)) && super::bindings::us_character(physical) == Some(c);
+        (c != base && !us_remap).then_some(c)
     } else {
-        ((c != base) == m.shift).then_some(c)
+        (c == base).then_some(c)
     }
 }
 
