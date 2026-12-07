@@ -145,7 +145,7 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
         && let (Some(spec), Some(laid)) = (&n.text, &n.text_layout)
     {
         let em = spec.spans.iter().filter_map(|sp| sp.size).fold(spec.style.size.max(spec.style.line_px()), f32::max);
-        let pad = 2.0 * em * s + 2.0 + spec.effect_bleed_pt() * s;
+        let pad = 2.0 * em * s + 2.0 + spec.paint_bleed_pt() * s;
         let flow = laid.view();
         let full_w = flow.full_width();
         let full_h = text_height(spec, flow, s);
@@ -284,9 +284,9 @@ pub(super) fn plan(
         return None;
     }
     let (ddx_px, ddy_px) = (ddx * s, ddy * s);
-    let shift_x = (pinh.rigid[0] * s + 0.5).floor() - (sr.origin[2] * s + 0.5).floor();
-    let shift_y = (pinh.rigid[1] * s + pcold.snap_phase + 0.5).floor()
-        - (sr.origin[3] * s + pcold.snap_phase + 0.5).floor();
+    let shift_x = (pixel_snap::quantize_px(pinh.rigid[0] * s) + 0.5).floor() - (pixel_snap::quantize_px(sr.origin[2] * s) + 0.5).floor();
+    let shift_y = (pixel_snap::quantize_px(pinh.rigid[1] * s + pcold.snap_phase) + 0.5).floor()
+        - (pixel_snap::quantize_px(sr.origin[3] * s + pcold.snap_phase) + 0.5).floor();
 
     // Avoid crossing 0 on a moving axis so `f32::round` half-quantum sign flips cannot occur.
     if ddy != 0.0 && !((sr.cull[1] > 0.0 && sr.cull[1] + ddy_px > 0.0) || (sr.cull[3] < 0.0 && sr.cull[3] + ddy_px < 0.0)) {

@@ -1,7 +1,7 @@
 # Vendored Rune
 
 `crates/rune` is [anomalyco/rune](https://github.com/anomalyco/rune) at
-`86c9e3dfa3f930455ac4ecea2ae1ee7f7da1fe90` (MIT, see `LICENSE`). Its `Cargo.toml`
+`105be317a92eb1f86e0dbf113ab6a39add1231c7` (MIT, see `LICENSE`). Its `Cargo.toml`
 expands inherited package fields and dependencies, pins internal dependencies
 to that revision, and drops the standalone crate's workspace lint reference.
 All other Rune crates and eight of upstream's nine registry patches, `winit`
@@ -67,10 +67,12 @@ desktop's session bus out of reach
 button layout, and an earlier test in the set starts the settings portal
 listener, which stores the desktop's own layout. Unsetting the variable is not
 enough, since zbus then finds the bus under `/run/user/<uid>/bus`. At
-`86c9e3df` all 105 selected tests passed that way, including
+`105be317` all 107 selected tests passed that way, including
 `el::tx::cold_tests::default_tx_is_small_and_boxes_nothing` (400-byte ceiling;
-`Tx` is 360 bytes with the patch), and the patched crate checks for
-`wasm32-unknown-unknown` with and without default features. With the bus in reach on a desktop holding a
+`Tx` is 368 bytes with the patch, 360 without), and the patched crate checks for
+`wasm32-unknown-unknown` with and without default features. Checking it there
+needs that upstream checkout: alone, `vendor/rune/crates/rune/Cargo.toml` has no
+`[patch]` table and cannot resolve `parley_engine`. With the bus in reach on a desktop holding a
 Close-only layout, that one test passed alone but failed in
 the set, even with one test thread, so keep the bus out.
 
@@ -91,6 +93,10 @@ the set, even with one test thread, so keep the bus out.
   Upstream [#4222](https://github.com/anomalyco/rune/pull/4222) (`e821b305`)
   adds a `keyboard_cues_latched` flag to `Tx` beside the snapshot; `Tx` stays
   360 bytes, and the patched `latch.rs` sets both in the same initializer.
+  Upstream [#4315](https://github.com/anomalyco/rune/pull/4315) (`e5e151da`)
+  adds a `key_on_focused` flag to `Tx`, which takes upstream's last spare
+  byte: unpatched `Tx` stays 360 bytes, and the patch's `Option<bool>` now
+  rounds it up to 368, still 32 bytes under the guard. The patch is unchanged.
 - **Presentation override:** upstream [#2681](https://github.com/anomalyco/rune/pull/2681)
   chooses Mailbox when a frame-callback-paced Wayland surface advertises it,
   including paced overlays, and AutoVsync otherwise by default. Rune's
@@ -116,6 +122,12 @@ the set, even with one test thread, so keep the bus out.
   false there), are also compiled on wasm so the platform-independent
   test API can reuse Rune's policy. Surface configuration and environment
   reads still compile only on native targets.
+  Upstream [#4252](https://github.com/anomalyco/rune/pull/4252) (`5b1deb98`)
+  feeds macOS `PresentDrain` lag recovery from the configured mode
+  (`present_mode_tracks_fifo_drain` in `src/window/surface.rs`, true for
+  `Fifo` and `AutoVsync`). It reads the mode the override already wrote into
+  the surface configuration, so `RUNE_PRESENT_MODE=fifo` takes part and
+  `mailbox` or `immediate` do not; the patch is unchanged.
 - **IME purpose read-back:** `Runtime::ime_purpose` reports the content purpose
   sent with the frame's `ime_area` (`El::ime_purpose`), beside the public
   `ime_area` field, so Rex's headless tests can check that the terminal caret

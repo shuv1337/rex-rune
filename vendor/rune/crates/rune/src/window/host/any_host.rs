@@ -46,6 +46,8 @@ impl AnyHost for Host {
         false
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    fn reconcile_wayland_flash(&mut self, el: &ActiveEventLoop, mode: crate::platform::wayland::flash::FlashReconcile) -> bool { self.in_turn(|h| h.reconcile_wayland_flash_in_turn(el, mode)) }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     fn primary_selection_lost(&mut self) {
         #[cfg(target_os = "linux")]
         self.app.rt_mut().primary_selection_lost();
@@ -413,8 +415,8 @@ impl Host {
     fn terminate_in_turn(&mut self) {
         self.idle_inhibit.release();
         self.reset_frame_hold();
-        self.shared.close_overlays();
-        self.app.close_shared_windows();
+        self.native_handle.mark_closed(None);
+        self.app.close_shared();
         // Once: a window that already closed ran its hook then.
         if !self.closes() { return; }
         self.recover_wake.disconnect();
@@ -754,7 +756,12 @@ fn dxgi_present_deadline(win: Option<&Win>, has_pending: bool) -> Option<Instant
 
 impl Host {
     /// Drains any landed presentation timestamps on the active platform without blocking.
-    pub(in crate::window) fn drain_frame_presented(&mut self) {
+    pub(in crate::window) fn drain_frame_presented(&mut self) { self.drain_frame_presented_with(true); }
+
+    /// Drains landed presentation timestamps, optionally suppressing Wayland discard retries
+    /// during close, hide, surface replacement, or GPU device loss.
+    #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(unused_variables))]
+    pub(in crate::window) fn drain_frame_presented_with(&mut self, allow_wayland_retry: bool) {
         #[cfg(target_os = "macos")]
         {
             let mut comps = Vec::new();
@@ -769,7 +776,7 @@ impl Host {
         #[cfg(target_os = "windows")]
         self.poll_dxgi_present();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        self.poll_wayland_present();
+        self.poll_wayland_present_with(allow_wayland_retry);
         self.poll_window_after_presented_next_turn();
     }
 
@@ -777,7 +784,7 @@ impl Host {
     /// surface replacement, hide, release, or device loss.
     pub(in crate::window) fn reset_frame_presented(&mut self) {
         self.frame_reports.clear_input();
-        self.drain_frame_presented();
+        self.drain_frame_presented_with(false);
         self.frame_presented.reset();
         #[cfg(target_os = "windows")]
         if let Some(w) = self.win.as_mut() {

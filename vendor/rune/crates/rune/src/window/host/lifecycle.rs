@@ -133,7 +133,7 @@ impl Host {
             WindowRequest::Open(token) => self.open(event_loop, token),
             WindowRequest::Show => self.show(event_loop),
             WindowRequest::Hide => self.hide(event_loop),
-            WindowRequest::Close => self.close(event_loop),
+            WindowRequest::Close => self.close_programmatic(event_loop),
         }
     }
 
@@ -392,6 +392,10 @@ impl Host {
     /// pop-up or file dialog (a tracking menu holds the event loop until it ends), and exits the
     /// event loop unless suppressed.
     pub(in crate::window::host) fn quit_from(&mut self, event_loop: &ActiveEventLoop, after: crate::quit::After) {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if self.try_defer_quit_for_wayland_flash(event_loop, after) {
+            return;
+        }
         let exit_now = crate::quit::request_programmatic_quit(after);
         self.app.popup_cancel(&mut self.popup);
         self.app.file_dialog_cancel(&mut self.file_dialog);
@@ -628,10 +632,14 @@ impl Host {
             if !native_dialogs { self.refuse_offscreen_in_shell(); }
             match take_shell_action(self.app.rt_mut()) {
                 ShellCloseAction::Quit(after) => self.quit_from(event_loop, after),
-                ShellCloseAction::ProgrammaticClose => self.close(event_loop),
+                ShellCloseAction::ProgrammaticClose => self.close_programmatic(event_loop),
                 ShellCloseAction::UserCloseRequest => self.close_requested_with_native_dialogs(event_loop, native_dialogs),
                 ShellCloseAction::Minimize => self.minimize(),
                 ShellCloseAction::None => {}
+            }
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            if self.deferred_flash_close.is_pending() || crate::platform::wayland::flash::has_deferred_quit() {
+                return;
             }
             if self.life.finished() || event_loop.exiting() || crate::quit::cleanup::has_pending_quit() {
                 if !native_dialogs { self.app.driver(|rt, app| { rt.refuse_offscreen_requests(app, false); }); }
@@ -682,34 +690,6 @@ impl Host {
         }
     }
 
-    /// Creates the window. When the first window can't be created and the app didn't ask to stay
-    /// alive without one (`keep_running` / `windowless`), finishes this host with the error so
-    /// `run` / `try_run` ends with it; otherwise logs it and leaves the app windowless so a later
-    /// open can retry.
-    pub(in crate::window) fn create(&mut self, event_loop: &ActiveEventLoop, token: Option<String>, focus: bool) {
-        let result = self.try_create(event_loop, token, focus);
-        if let Err(ref error) = result && self.is_terminal_gpu_policy() {
-            self.latch_loss_latch(crate::render::loss_latch::GpuFailureKind::InitFailed, error.clone());
-        }
-        self.finish_create(result);
-    }
-
-    pub(crate) fn finish_create(&mut self, result: Result<(), String>) {
-        match result {
-            Ok(()) => if !self.gpu_loss_failed() { self.shared.set_window_error(None); },
-            Err(error) => {
-                let key = self.native_handle.key();
-                if !self.gpu_loss_failed() {
-                    self.shared.set_window_error(Some(error.clone()));
-                }
-                if self.life.fail_create(self.keep_running, self.shown) {
-                    self.startup_error = Some(format!("could not create the window {key}: {error}"));
-                } else {
-                    eprintln!("rune: could not create the window {key}: {error}");
-                }
-            }
-        }
-    }
 
     /// `cover` starts or stops covering the window. Covered, it stops pacing and rests, and is
     /// no longer live; uncovered, its first frame paints the settled state of what changed
@@ -789,6 +769,11 @@ impl Host {
         self.app.rt_mut().trim_unused();
         if let Some((gpu, renderer)) = &mut self.gpu {
             self.retire.trim_unused(gpu, renderer, self.app.rt_mut());
+        } else {
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            if let Some(p) = self.win.as_mut().and_then(|w| w.native.mode.cpu_painter_mut()) {
+                p.trim_unused(&mut self.app.rt_mut().text.atlas.resident_caches);
+            }
         }
         crate::window::rest::maybe_trim_heap();
     }
@@ -806,6 +791,10 @@ impl Host {
             // Out of sight, what the last frame used goes too, and the staging chunks, without
             // waiting on the GPU: work still in flight retires on a later turn (`retire_due`).
             self.retire.give_back(gpu, renderer, self.app.rt_mut(), all, crate::time::now());
+        } else {
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            if let Some(p) = self.win.as_mut().and_then(|w| w.native.mode.cpu_painter_mut())
+                && p.give_back(all, &mut self.app.rt_mut().text.atlas.resident_caches) { self.app.rt_mut().invalidate(); }
         }
         crate::window::rest::maybe_trim_heap();
     }

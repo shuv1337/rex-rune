@@ -164,6 +164,11 @@ impl<S: 'static> WindowSpec<S> {
         ///     .app_id("io.example.Main.FileChooser");
         /// ```
         app_id(id: impl Into<String>);
+        /// Maximum time on Wayland for programmatic close or app quit to wait for a pending
+        /// [`WindowHandle::flash(true)`](crate::WindowHandle::flash) request to be processed by
+        /// the compositor, like [`App::flash_wait`]. `None` (default) and `Some(Duration::ZERO)`
+        /// disable waiting. Ignored off Wayland, headless, and on web.
+        flash_wait(wait: Option<std::time::Duration>);
         /// Open this window without taking focus from the window that has it, such as a window a
         /// tab is dragged into while the press stays with its strip. A later `open` or `focus`
         /// activates it.
@@ -401,6 +406,9 @@ impl<S: 'static> WindowSpec<S> {
         ///     });
         /// ```
         on_quit_request_with_reason(f: fn(&mut S, crate::QuitReason, &mut crate::Tx) -> crate::QuitResponse);
+        /// Runs once with the failure reason when initial native creation fails and the host
+        /// finishes, immediately before `on_close`, like [`App::on_open_failed`].
+        on_open_failed(f: fn(&mut S, &str, &mut crate::Tx));
         /// Runs whenever this window closes, like `App::on_close`.
         on_close(f: fn(&mut S, &mut crate::Tx));
         /// Runs in this window when the app starts to quit, like `App::on_quit`.

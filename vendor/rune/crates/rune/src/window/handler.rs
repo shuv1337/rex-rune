@@ -90,7 +90,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
             let mut on_displays = Vec::new();
             this.hosts = start_all(specs, |slot, spec| {
                 let traced = trace_window.as_deref() == Some(spec.key());
-                spec.start(this.args.clone(), Start { proxy: this.proxy.clone(), slot, gpu: this.gpu.clone(), wayland, traced, overlays: &mut overlays, on_display_close: &mut on_display_close, on_displays: &mut on_displays, #[cfg(all(debug_assertions, not(target_os = "android")))] dev_states: &mut pending_dev_states })
+                spec.start(this.args.clone(), Start { proxy: this.proxy.clone(), slot, gpu: this.gpu.clone(), wayland, traced, dynamic: false, overlays: &mut overlays, on_display_close: &mut on_display_close, on_displays: &mut on_displays, #[cfg(all(debug_assertions, not(target_os = "android")))] dev_states: &mut pending_dev_states })
             }, |host| host.resumed(event_loop));
             for (slot, host) in this.hosts.iter().enumerate() {
                 if host.is_some() {
@@ -382,6 +382,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
             // is reconciled before the loop sleeps.
             if this.hosts.iter().flatten().any(|host| host.finished() || host.has_pending_overlays() || host.has_pending_focus_window())
                 || crate::quit::cleanup::has_pending_quit()
+                || this.needs_wayland_flash_cleanup()
             {
                 this.cleanup(event_loop);
             }
@@ -456,6 +457,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
             return;
         }
         let _handling = crate::quit::handling();
+        self.reset_wayland_flash_wait();
         self.quit_cleanup.on_exiting();
         crate::marks::mark("loop.exiting");
         #[cfg(not(target_arch = "wasm32"))]

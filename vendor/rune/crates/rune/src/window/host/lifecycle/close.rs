@@ -27,7 +27,11 @@ impl Host {
             &mut self.ends_app,
         );
         match decision {
-            CloseDecision::Close => self.close(event_loop),
+            CloseDecision::Close => {
+                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                self.cancel_wayland_flash();
+                self.close(event_loop);
+            }
             CloseDecision::Defer => {
                 self.shell_with_native_dialogs(event_loop, native_dialogs);
                 if self.life.finished() || event_loop.exiting() || self.gpu_loss_failed() {
@@ -116,7 +120,19 @@ impl Host {
         }
     }
 
+    /// Programmatic window close (`WindowHandle::close`, `AppHandle::close`, `Tx::close_window`):
+    /// defers on Wayland while an opted-in, non-latched `flash(true)` wait is still pending.
+    pub(in crate::window) fn close_programmatic(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if self.try_defer_close_for_wayland_flash(event_loop) {
+            return;
+        }
+        self.close(event_loop);
+    }
+
     pub(in crate::window) fn close(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        self.deferred_flash_close.clear();
         if crate::quit::cleanup::is_active()
             && (self.closed_for_quit_cleanup || self.app.keep_visible_during_quit_cleanup())
         {
@@ -211,7 +227,7 @@ impl Host {
         // While the window still shows its last frames.
         if let Some(trace) = &mut self.trace { trace.settle_presents(crate::frame::present_time::SETTLE); }
         if self.keep_running {
-            self.drain_frame_presented();
+            self.drain_frame_presented_with(false);
         } else {
             self.reset_frame_presented();
         }
@@ -243,13 +259,75 @@ impl Host {
             if !ends && let Some(w) = &mut self.win { w.apply_pointer_lock_core(self.app.rt_mut(), false); w.apply_cursor_core(self.app.rt(), false); w.hide(); }
             crate::marks::mark("window.hidden");
             self.recover_wake.disconnect();
-            self.life.finish();
+            self.finish_host();
             if self.keeps_loop {
                 crate::quit::cleanup::on_main_host_finished();
             }
             return;
         }
         self.hide_window(event_loop, true);
+    }
+
+    /// Marks this host permanently finished, closing its `WindowHandle` and `AppHandle` queues
+    /// so queued and subsequent requests drop instead of waking a dead slot.
+    pub(in crate::window) fn finish_host(&mut self) {
+        self.life.finish();
+        self.native_handle.mark_closed(None);
+        self.app.close_shared();
+    }
+
+    /// Creates the native window. On failed initial creation, finishes the host (running
+    /// `on_open_failed` then `on_close` once, freeing its key, and closing its handles) unless
+    /// this is a startup `keep_running` / `windowless` host or a window that already showed.
+    pub(in crate::window) fn create(&mut self, event_loop: &ActiveEventLoop, token: Option<String>, focus: bool) {
+        let result = self.try_create(event_loop, token, focus);
+        if let Err(ref error) = result && self.is_terminal_gpu_policy() {
+            self.latch_loss_latch(crate::render::loss_latch::GpuFailureKind::InitFailed, error.clone());
+        }
+        self.finish_create(result);
+        if self.life.finished()
+            && let Some(after) = self.app.rt_mut().shell_request.take().and_then(Shell::after)
+        {
+            self.quit_from(event_loop, after);
+        }
+    }
+
+    pub(crate) fn finish_create(&mut self, result: Result<(), String>) {
+        let gpu_loss_failed = self.gpu_loss_failed();
+        let finished = finish_create_core(
+            FinishCreateState {
+                life: &mut self.life,
+                keep_running: self.keep_running,
+                dynamic: self.dynamic,
+                shown: self.shown,
+                gpu_loss_failed,
+                closed_for_quit_cleanup: &mut self.closed_for_quit_cleanup,
+                startup_error: &mut self.startup_error,
+                shared: &self.shared,
+                native_handle: &self.native_handle,
+                app: &mut *self.app,
+                clipboard: &mut self.clipboard,
+            },
+            result,
+        );
+        if finished {
+            self.recover_wake.disconnect();
+            self.idle_inhibit.release();
+            self.reset_frame_hold();
+            self.app.popup_cancel(&mut self.popup);
+            self.app.file_dialog_cancel(&mut self.file_dialog);
+            self.cancel_window_after_presented();
+            self.files = FileDrop::default();
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            {
+                self.cancel_wayland_activation();
+                self.flush_wayland_external_links(None);
+                self.wayland_drop_closed();
+            }
+            if self.keeps_loop {
+                crate::quit::cleanup::on_main_host_finished();
+            }
+        }
     }
 
     /// Detaches `self.native_handle` from a released or destroyed native window so queries
@@ -275,6 +353,8 @@ impl Host {
     }
 
     pub(in crate::window) fn hide(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        self.deferred_flash_close.clear();
         self.hide_window(event_loop, false);
     }
 
@@ -494,6 +574,70 @@ impl Host {
     }
 }
 
+/// Host fields updated by [`finish_create_core`] after a native window creation attempt.
+pub(in crate::window) struct FinishCreateState<'a> {
+    pub(in crate::window) life: &'a mut Life,
+    pub(in crate::window) keep_running: bool,
+    pub(in crate::window) dynamic: bool,
+    pub(in crate::window) shown: bool,
+    pub(in crate::window) gpu_loss_failed: bool,
+    pub(in crate::window) closed_for_quit_cleanup: &'a mut bool,
+    pub(in crate::window) startup_error: &'a mut Option<String>,
+    pub(in crate::window) shared: &'a crate::app::SharedCore,
+    pub(in crate::window) native_handle: &'a crate::window::WindowHandle,
+    pub(in crate::window) app: &'a mut dyn WindowApp,
+    pub(in crate::window) clipboard: &'a mut crate::clipboard::Client,
+}
+
+/// Completes a native window creation attempt without touching platform handles.
+///
+/// Returns `true` when the host finished permanently: dynamically opened windows
+/// (`open_window` / `open_shared_window`) always finish on a failed first create even if they
+/// set `keep_running`, while startup `keep_running` / `windowless` hosts stay alive to retry.
+/// When finishing, closes `native_handle` with the failure reason and closes `Shared` before
+/// running optional `on_open_failed` followed by `on_close` once; `on_ready` never runs.
+pub(in crate::window) fn finish_create_core(
+    state: FinishCreateState<'_>,
+    result: Result<(), String>,
+) -> bool {
+    match result {
+        Ok(()) => {
+            if !state.gpu_loss_failed {
+                state.shared.set_window_error(None);
+                state.native_handle.set_failure(None);
+            }
+            false
+        }
+        Err(error) => {
+            let key = state.native_handle.key();
+            if !state.gpu_loss_failed {
+                state.shared.set_window_error(Some(error.clone()));
+            }
+            let effective_keep_running = state.keep_running && !state.dynamic;
+            if state.life.fail_create(effective_keep_running, state.shown) {
+                state.native_handle.mark_closed(Some(error.clone()));
+                state.app.close_shared();
+                if !*state.closed_for_quit_cleanup {
+                    *state.closed_for_quit_cleanup = true;
+                    state.app.run_on_open_failed(&error);
+                    state.app.run_on_close();
+                    state.clipboard.flush_core(state.app.rt_mut());
+                }
+                state.app.share_cancel();
+                state.app.user_presence_cancel();
+                state.app.frame_capture_cancel(crate::CaptureError::WindowClosed);
+                state.app.rt_mut().cancel_pointer();
+                *state.startup_error = Some(format!("could not create the window {key}: {error}"));
+                true
+            } else {
+                state.native_handle.set_failure(Some(error.clone()));
+                eprintln!("rune: could not create the window {key}: {error}");
+                false
+            }
+        }
+    }
+}
+
 /// Pure policy deciding whether `Host::close` defers hiding and destroying the last main window
 /// so it can stay visible rendering `App::on_quit_cleanup` progress UI.
 pub(in crate::window) const fn should_defer_close_for_quit_cleanup(
@@ -551,3 +695,7 @@ pub(in crate::window) const fn should_park_released_gpu(
         && strong_count > 1
         && pool_matches
 }
+
+#[cfg(test)]
+#[path = "close_tests.rs"]
+mod tests;

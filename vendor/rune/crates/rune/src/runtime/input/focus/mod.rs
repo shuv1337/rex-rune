@@ -53,7 +53,7 @@ pub(in crate::runtime) struct ModalScope {
 /// Sequential Tab-order sort key for node `i`: positive `tab_index` values ascending before
 /// document-order (`tab_index <= 0`) nodes, tie-broken by tree index.
 #[inline]
-fn tab_sort_key(nodes: &[Node], i: usize) -> (i32, usize) {
+pub(in crate::runtime) fn tab_sort_key(nodes: &[Node], i: usize) -> (i32, usize) {
     let n = nodes[i].focus.order;
     (if n > 0 { n } else { i32::MAX }, i)
 }
@@ -110,9 +110,16 @@ fn input_needs_sync(input: &crate::el::InputSpec, focused: bool, sync_single_lin
 }
 
 /// Pushes focus (and a secure flag) into an input's app-owned editor and mirrors it back.
-fn sync_input_focus(input: &mut crate::el::InputSpec, states: crate::states::States<'_>, focused: bool) -> bool {
+/// When `select_all` is true and no IME composition is active, selects the entire buffer.
+fn sync_input_focus(input: &mut crate::el::InputSpec, states: crate::states::States<'_>, focused: bool, select_all: bool) -> bool {
     let Some(access) = &input.access else {
         input.edit.focused = focused;
+        if select_all && !input.edit.is_composing() {
+            let len = input.edit.text.len();
+            if input.edit.anchor != 0 || input.edit.focus != len || input.edit.secondary_carets().next().is_some() {
+                input.edit.set_selection(0, len);
+            }
+        }
         input.model_flags.focused = focused;
         return false;
     };
@@ -144,6 +151,13 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, states: crate::states::Sta
         edit.break_history_group();
         changed = true;
     }
+    if select_all && !edit.is_composing() {
+        let len = edit.text.len();
+        if edit.anchor != 0 || edit.focus != len || edit.secondary_carets().next().is_some() {
+            edit.set_selection(0, len);
+            changed = true;
+        }
+    }
     input.model_flags = crate::el::InputModelFlags::of(edit);
     if edit.is_secure() {
         // Drop the previous copy whole so `TextEdit::drop` wipes its buffer instead of freeing
@@ -169,7 +183,7 @@ fn is_landmark(nodes: &[Node], i: usize) -> bool {
 }
 
 /// Node `j` is node `i` or inside it.
-fn path_inside(nodes: &[Node], j: usize, i: usize) -> bool {
+pub(in crate::runtime) fn path_inside(nodes: &[Node], j: usize, i: usize) -> bool {
     let (p, root) = (nodes[j].path.as_str(), nodes[i].path.as_str());
     p == root || root.is_empty() || (p.len() > root.len() && p.starts_with(root) && p.as_bytes()[root.len()] == b'/')
 }

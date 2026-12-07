@@ -620,6 +620,9 @@ impl RuntimeCore {
     /// viewport in the chain to yield to.
     fn wheel_scroll_pick(&mut self, gesture: Attempt, ev: crate::WheelEvent, phased: bool, rubber_band: bool, start: crate::runtime::gesture_dispatch::WheelStart) -> Option<(bool, f32, f32)> {
         let (mut dx, mut dy) = shift_scroll_delta(ev);
+        if !phased && let Some((target, mapped_dx)) = self.wheel_x_from_vertical(ev, start) {
+            return Some((self.scroll.wheel_lock.repick(gesture, Some(target)), mapped_dx, 0.0));
+        }
         if let Some(h) = self.scroll.wheel_lock.keeps_axis(gesture, dx, dy, phased) {
             return Some((h, dx, dy));
         }
@@ -685,7 +688,7 @@ impl RuntimeCore {
         });
         let Some(id) = latched.or_else(|| self.scroll_at_axis_from(x, y, true, start)) else {
             self.release_hover_hold();
-            self.dismiss_help();
+            self.dismiss_help_on_scroll();
             return;
         };
         self.interrupt_scroll_coast(Some((id, true)));
@@ -694,7 +697,7 @@ impl RuntimeCore {
         let scale = f64::from(self.env.scale * self.zoom());
         let Some(st) = self.scroll.scrolls.get_mut(&id) else {
             self.release_hover_hold();
-            self.dismiss_help();
+            self.dismiss_help_on_scroll();
             return;
         };
         let before = st.x.offset;
@@ -713,7 +716,7 @@ impl RuntimeCore {
             }
             // Release hover hold after entering XMotion::Wheel so layout_moving() is true.
             self.release_hover_hold();
-            self.dismiss_help();
+            self.dismiss_help_on_scroll();
             if moved {
                 log_event!(self, "wheel-x-notch {dx:.1}");
                 self.pointer.scroll_cancels_press(&self.tree, id);
@@ -728,7 +731,7 @@ impl RuntimeCore {
             st.note_source(if momentum { crate::ScrollSource::Momentum } else { crate::ScrollSource::Direct });
         }
         self.release_hover_hold();
-        self.dismiss_help();
+        self.dismiss_help_on_scroll();
         log_event!(self, "wheel-x {dx:.1}");
         if moved {
             self.pointer.scroll_cancels_press(&self.tree, id);
@@ -744,7 +747,7 @@ impl RuntimeCore {
             return;
         }
         self.release_hover_hold();
-        self.dismiss_help();
+        self.dismiss_help_on_scroll();
         let Some(id) = self.scroll_at_axis(x, y, true) else { return };
         if let Some(st) = self.scroll.scrolls.get_mut(&id) {
             st.x.motion = XMotion::Momentum(st.x.toward(f64::from(vx)) as f32);

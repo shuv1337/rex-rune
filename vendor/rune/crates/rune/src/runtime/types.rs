@@ -85,6 +85,10 @@ pub(crate) struct NodeCold {
     pub(crate) help_icons: Vec<(u32, crate::el::HelpKeyIcon)>,
     /// `El::help_when_truncated`.
     pub(crate) help_cut: bool,
+    /// Relative descendant key path whose visible text node gates `help_cut`.
+    pub(crate) help_cut_target: Option<String>,
+    /// Byte offset inside `help` of trailing rows kept visible when untruncated (`0` = none).
+    pub(crate) help_cut_rest: usize,
     /// `El::help_side`.
     pub(super) help_side: Option<crate::Side>,
     /// `El::help_delay`.
@@ -125,7 +129,7 @@ impl crate::cold::Empty for NodeCold {
         above: None, above_boundary: None, span_y_of: None, resolved_anchor: None,
         scroll: None,
         scroll_axes: crate::el::ScrollAxes::Y,
-        scroll_edges: crate::el::ScrollEdges { fade: 0.0, fade_style: crate::el::FadeStyle::SMOOTH, margin: 0.0, anchor: false, no_anchor: false, resize_proportion: false, drag_auto_scroll: None },
+        scroll_edges: crate::el::ScrollEdges { fade: 0.0, fade_style: crate::el::FadeStyle::SMOOTH, margin: 0.0, anchor: false, no_anchor: false, resize_proportion: false, x_wheel: false, drag_auto_scroll: None },
         wheel_scrolls: None,
         sticky: None,
         growth: None,
@@ -137,6 +141,8 @@ impl crate::cold::Empty for NodeCold {
         help: None,
         help_icons: Vec::new(),
         help_cut: false,
+        help_cut_target: None,
+        help_cut_rest: 0,
         help_side: None,
         help_delay: None,
         help_anchor: None,

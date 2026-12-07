@@ -20,7 +20,7 @@ impl RuntimeCore {
         let video_clock = crate::video::Clock::Virtual(self.clock);
         let mut video_signature = 0u64;
         let mut glyph_count = 0usize;
-        let sel_ranges = self.selection_ranges();
+        let sel_ranges = self.painted_selection_ranges();
         let mark_ranges = self.mark_ranges();
         let default_ring = self.default_ring_owner();
         let flying = !self.motion.flying.is_empty();
@@ -290,7 +290,7 @@ impl RuntimeCore {
                 (pcold.anchor, pcold.anchor_to)
             };
             let blur = pcold.blur + p.blur * sc;
-            let text_bleed = n.text.as_deref().map_or(0.0, TextSpec::effect_bleed_pt);
+            let text_bleed = n.text.as_deref().map_or(0.0, TextSpec::paint_bleed_pt);
             let filter_margin = blur * s * 3.0 + (n.vis.effect.map_or(0.0, |e| e.bleed) + text_bleed) * sc * s;
 
             let mut raw_edges = p.rect.edges();
