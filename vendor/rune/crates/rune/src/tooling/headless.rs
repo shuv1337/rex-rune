@@ -25,7 +25,7 @@ mod timeline;
 mod windows;
 #[cfg(test)]
 use app::HeadlessApp;
-use capture::{OutputSink, rebind_capture_target, report_run_summary};
+use capture::{OutputSink, rebind_capture_target, report_run_summary, resize_capture_target};
 pub(super) use chrome::paint_traffic_lights;
 #[cfg(test)]
 pub(super) use chrome::traffic_light_overlaps;
@@ -355,6 +355,8 @@ fn run_headless_pool(
     let wall = crate::time::now();
     let mut next_ev = 0;
     let has_video = args.video.is_some();
+    let pending_sink = pool.take_frame_sink();
+    let has_sink = pending_sink.is_some();
     let clip_crop = std::cell::Cell::new(None::<[u32; 4]>);
     let snap_crop = std::cell::Cell::new(None::<[u32; 4]>);
     let cpu_boot = std::cell::RefCell::new(args.cpu_boot.clone().map(|dir| {
@@ -366,7 +368,10 @@ fn run_headless_pool(
         start_frame,
         gap,
         writer,
+        pending_sink,
         strip: Vec::new(),
+        strip_size: None,
+        video_size: None,
         crops_px,
         frames_written: 0,
         snap_crop: &snap_crop,
@@ -388,6 +393,7 @@ fn run_headless_pool(
         limits,
         has_comp,
         has_video,
+        has_sink,
         start_frame,
         frames,
         snap_frame,
@@ -431,8 +437,10 @@ fn run_headless_pool(
             state.early_place = Some(p);
         }
         for w in &mut pool.windows {
-            w.app.frame(0.0);
-            w.app.open_popup_headless();
+            if !w.finished() {
+                w.app.frame(0.0);
+                w.app.open_popup_headless();
+            }
         }
         pool.drain_opened(&args, &desktop, Some(0), false)?;
     }
@@ -440,24 +448,12 @@ fn run_headless_pool(
     let mut stop = clip::IdleStop::default();
     let mut last_rendered = 0;
     for k in 0..=last_frame {
-        last_rendered = k;
+        if pool.exited() { break; }
         let real_t = k as f64 * dt;
         #[cfg(not(target_arch = "wasm32"))]
         if args.realtime {
-            let deadline = std::time::Duration::try_from_secs_f64(real_t)
-                .ok()
-                .and_then(|wait| wall.checked_add(wait))
-                .ok_or_else(|| StartError::Headless(format!("--realtime frame {k}: {real_t} s is beyond the clock")))?;
-            let mut wake_err = None;
-            wait_realtime_tick(&state.wake, deadline, || {
-                if wake_err.is_some() { return; }
-                match pool.drain_all(&args, &desktop, real_t, Some(k)) {
-                    Ok(Some(place)) => state.early_place = Some(place),
-                    Ok(None) => {}
-                    Err(err) => wake_err = Some(err),
-                }
-            });
-            if let Some(err) = wake_err { return Err(err); }
+            pool.wait_realtime_frame(&args, &desktop, wall, real_t, k, &mut state.early_place)?;
+            if pool.exited() { break; }
         }
         let mut frame_start = crate::time::now();
         let script_before = next_ev;
@@ -475,6 +471,7 @@ fn run_headless_pool(
             }
             if let Kind::AwaitKey { key, wait_s } = &e.kind {
                 let waited = await_key_in_pool(&mut pool, &state.wake, &args, &desktop, real_t, k, key, *wait_s)?;
+                if pool.exited() { break; }
                 if waited {
                     frame_start = crate::time::now();
                 }
@@ -489,24 +486,22 @@ fn run_headless_pool(
                     std::io::stdout().flush().ok();
                 }
                 Kind::Mark(_) | Kind::SelectWindow(_) | Kind::AwaitKey { .. } => {}
-                Kind::Reopen => {
+                Kind::Reopen if !pool.quitting() => {
                     for w in &mut pool.windows {
                         if !w.finished() { w.app.run_reopen(); }
                     }
                 }
+                Kind::Reopen => {}
                 Kind::Power(event) => {
                     for w in &mut pool.windows {
                         if !w.finished() { w.app.run_power(*event); }
                     }
                 }
-                Kind::CloseRequest => { pool.windows[target_idx].close_requested(); }
+                Kind::CloseRequest if !pool.quitting() => { pool.windows[target_idx].close_requested(); }
+                Kind::CloseRequest => {}
                 Kind::QuitRequest(reason) => {
-                    let reason = reason.unwrap_or(crate::QuitReason::User);
-                    for w in &mut pool.windows {
-                        if !w.finished() && w.app.run_quit_request(reason) == crate::QuitResponse::Defer {
-                            break;
-                        }
-                    }
+                    pool.handle_quit_request(reason.unwrap_or(crate::QuitReason::User), real_t);
+                    if pool.exited() { break; }
                 }
                 Kind::OpenUrl(url) => pool.windows[target_idx].app.run_open_url(url),
                 Kind::OpenFiles(paths) => pool.windows[target_idx].app.run_open_files(paths),
@@ -529,9 +524,15 @@ fn run_headless_pool(
                     pool.windows[i].app.rt_mut().resolve_file_dialog_files(Some(paths.clone()))
                         .map_err(|e| StartError::Headless(format!("script file dialog: {e}")))?;
                 }
+                Kind::UserPresence(res) => {
+                    let i = pool.probe_order().into_iter().find(|&i| pool.windows[i].app.rt().user_presence().is_some()).unwrap_or(target_idx);
+                    pool.windows[i].app.rt_mut().resolve_user_presence(res.clone())
+                        .map_err(|e| StartError::Headless(format!("script user presence: {e}")))?;
+                }
                 &Kind::Resize(dw, dh) => {
                     let w = &mut pool.windows[target_idx];
                     eased_input::step_resize(w.app.rt_mut(), &mut w.resize_from, (dw, dh), scale);
+                    w.size = w.app.rt().window_viewport();
                 }
                 kind => {
                     pool.windows[target_idx].app.script_input(kind, (x, y));
@@ -560,26 +561,33 @@ fn run_headless_pool(
         }
 
         let mut requested_place = pool.drain_all(&args, &desktop, real_t, Some(k))?;
+        if pool.exited() { break; }
         let mut bg = 0;
         while bg < pool.windows.len() {
             if pool.capture != Some(bg) {
                 let step = if k == 0 || pool.windows[bg].opened_on_frame == Some(k) { 0.0 } else { dt };
-                pool.windows[bg].step_background(step, real_t, scale, &desktop);
+                let quitting = pool.quitting();
+                pool.windows[bg].step_background(step, real_t, scale, &desktop, quitting);
             }
             bg += 1;
         }
         if let Some(p) = pool.drain_all(&args, &desktop, real_t, Some(k))? {
             requested_place = Some(p);
         }
+        if pool.exited() { break; }
 
-        if bound_capture != pool.capture
-            && let Some(cap) = pool.capture
-        {
-            rebind_capture_target(&mut state, &mut sink, &mut pool.windows[cap], &args, &script, &timeline, scale, fps, gate_out.as_ref())
-                .map_err(StartError::Headless)?;
-            bound_capture = Some(cap);
+        if let Some(cap) = pool.capture {
+            if bound_capture != Some(cap) {
+                rebind_capture_target(&mut state, &mut sink, &mut pool.windows[cap], &args, &script, &timeline, scale, fps, gate_out.as_ref())
+                    .map_err(StartError::Headless)?;
+                bound_capture = Some(cap);
+            } else if pool.windows[cap].size != state.size {
+                resize_capture_target(&mut state, &mut sink, &pool.windows[cap], scale)
+                    .map_err(StartError::Headless)?;
+            }
         }
 
+        last_rendered = k;
         if let Some(cap) = pool.capture {
             let win = &mut pool.windows[cap];
             #[cfg(feature = "frame-profile")]
@@ -624,12 +632,13 @@ fn run_headless_pool(
             win.frame_anim = state.frame_anim;
             win.idle = state.idle;
             win.placed = state.placed.clone();
-            if win.app.rt_mut().take_user_close_request() {
-                win.close_requested();
+            if pool.windows[cap].app.rt_mut().take_user_close_request() && !pool.quitting() {
+                pool.windows[cap].close_requested();
             }
             if let Some(p) = pool.drain_all(&args, &desktop, real_t, Some(k))? {
                 state.early_place = Some(p);
             }
+            if pool.exited() { break; }
             // Catch up any visible non-capture window dirtied by the capture window mutating shared `S`.
             for _ in 0..4 {
                 let mut stepped = false;
@@ -640,7 +649,8 @@ fn run_headless_pool(
                         && pool.windows[bg].visible()
                         && pool.windows[bg].app.rt().needs_commit()
                     {
-                        pool.windows[bg].step_background(0.0, real_t, scale, &desktop);
+                        let quitting = pool.quitting();
+                        pool.windows[bg].step_background(0.0, real_t, scale, &desktop, quitting);
                         stepped = true;
                     }
                     bg += 1;
@@ -651,14 +661,16 @@ fn run_headless_pool(
                 if let Some(p) = pool.drain_all(&args, &desktop, real_t, Some(k))? {
                     state.early_place = Some(p);
                 }
+                if pool.exited() { break; }
             }
+            if pool.exited() { break; }
         } else if (k == snap_frame && (args.snap.is_some() || args.tree.is_some()))
             || tree_frames.iter().any(|&(f, _)| f == k)
         {
             return Err(StartError::Headless(pool.missing_window_error()));
         }
-        let idle = pool.capture.is_some() && pool.windows.iter().filter(|w| !w.finished())
-            .all(clip::window_idle);
+        let idle = !pool.cleanup_waiting() && pool.capture.is_some()
+            && pool.windows.iter().filter(|w| !w.finished()).all(clip::window_idle);
         let can_stop = stop.frame(k, dt, idle, next_ev == script.len(), args.until_idle);
         // Explicit snapshots/tree checkpoints are obligations even if motion already stopped.
         let checkpoints_done = (args.at.is_none() && args.at_mark.is_none() || k >= snap_frame)
@@ -685,9 +697,9 @@ fn run_headless_pool(
     }
     rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).ok();
 
-    let pixel_size = clip_crop.get().map_or((state.wp, state.hp), |r| (r[2], r[3]));
+    let pixel_size = clip_crop.get().map(|r| (r[2], r[3])).or(sink.video_size).or(sink.strip_size).unwrap_or((state.wp, state.hp));
     if let Some(p) = &args.strip {
-        write_strip(p, &sink.strip, pixel_size, &sink.crops_px, gap, args.cols).map_err(StartError::Headless)?;
+        write_strip(p, &sink.strip, sink.strip_size.unwrap_or(pixel_size), &sink.crops_px, gap, args.cols).map_err(StartError::Headless)?;
     }
     clip::write(&args, &state, &script[..next_ev], pixel_size, written, stop.idle_at()).map_err(StartError::Headless)?;
     if let (Some(g), Some(p)) = (state.gate.take(), &gate_out) {
@@ -705,6 +717,7 @@ pub(crate) struct Shot {
     pub k: usize,
     pub dump: bool,
     pub video: bool,
+    pub sink: bool,
     pub snap: bool,
 }
 
@@ -744,7 +757,7 @@ fn await_key(
 /// Waits until `deadline` on the wall clock for a `--realtime` frame tick, waking early on
 /// `wake` notifications to run `on_wake` (draining queued updates and requests) before waiting
 /// out whatever time remains until `deadline`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 fn wait_realtime_tick(
     wake: &HeadlessWake,
     deadline: Instant,

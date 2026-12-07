@@ -95,7 +95,7 @@ impl RuntimeCore {
     /// [`Action::WheelRepost`] so the delta routes beneath once the dismissal commits.
     pub(super) fn dismiss_modal_on_wheel(&mut self, gesture: Attempt, ev: WheelEvent, phased: bool) -> bool {
         if ev.momentum { return false; }
-        let owner_allows = matches!(self.scroll.wheel_owner(), WheelOwner::Unpicked)
+        let owner_allows = matches!(self.scroll.wheel_owner(), WheelOwner::Unpicked { .. })
             || (!phased && matches!(self.scroll.wheel_owner(), WheelOwner::Vertical | WheelOwner::Horizontal(_)));
         if !owner_allows { return false; }
         let target = if let Some(i) = self.modal_blocking_point(ev.x, ev.y)
@@ -112,8 +112,8 @@ impl RuntimeCore {
         } else {
             return false;
         };
-        if self.scroll.wheel_owner() != &WheelOwner::Unpicked {
-            self.scroll.set_wheel_owner(gesture, WheelOwner::Unpicked);
+        if !matches!(self.scroll.wheel_owner(), WheelOwner::Unpicked { .. }) {
+            self.scroll.set_wheel_owner(gesture, WheelOwner::default());
             self.scroll.end_wheel_vertical();
         }
         match &target {
@@ -160,7 +160,7 @@ impl RuntimeCore {
         let (scrolls, handled) = match self.scroll.wheel_owner() {
             WheelOwner::Vertical | WheelOwner::Horizontal(_) => (true, false),
             WheelOwner::Handler(_) => (false, true),
-            WheelOwner::Unpicked => (false, false),
+            WheelOwner::Unpicked { .. } => (false, false),
         };
         if scrolls && !pending { return Some(WheelStart::Unknown); }
         let start = if handled { WheelStart::Unknown } else { WheelStart::At(self.chain_start(ev.x, ev.y)) };
@@ -184,7 +184,7 @@ impl RuntimeCore {
                 match self.call_wheel(app, &path, ev, tx) {
                     Some(true) => taken = true,
                     result => {
-                        self.scroll.set_wheel_owner(gesture, WheelOwner::Unpicked);
+                        self.scroll.set_wheel_owner(gesture, WheelOwner::default());
                         let rest = if result.is_some() {
                             let parent = self.live_index(&path).and_then(|i| self.tree.nodes[i].parent);
                             self.gesture_chain_from(parent, |g| g.wheel.is_some())
@@ -201,7 +201,7 @@ impl RuntimeCore {
                     }
                 }
             }
-            Some(WheelOwner::Unpicked) => {
+            Some(WheelOwner::Unpicked { .. }) => {
                 let chain = chain.unwrap_or_else(|| self.gesture_chain(ev.x, ev.y, |g| g.wheel.is_some()));
                 for path in chain {
                     if self.call_wheel(app, &path, ev, tx) == Some(true) {
@@ -648,19 +648,20 @@ impl RuntimeCore {
         self.interrupt_scroll_coast(None);
         let starts_gesture = !self.pointer.any_button_down() && !self.pointer.captured();
         self.pointer.note_button_down(button);
-        if self.pointer.autoscroll_press(button) { self.pointer.pos = Some((x, y)); return; }
-        if self.pointer.press.is_held() { return; }
+        if self.pointer.autoscroll_press(button) { self.pointer.clear_press_clicks(); self.pointer.pos = Some((x, y)); return; }
+        if self.pointer.press.is_held() { self.pointer.clear_press_clicks(); return; }
         let activation = Some(self.classify_mouse_press());
+        let prev_pos = self.pointer.pos;
         self.pointer.pos = Some((x, y));
         if starts_gesture { self.queue_any_press(button, x, y, false, activation); }
         if button == PointerButton::Middle { self.tint_down(x, y, button); }
         // On Linux a middle click in a text field pastes the primary selection there.
         #[cfg(any(target_os = "linux", test))]
-        if primary_paste && button == PointerButton::Middle && self.primary_paste_down(x, y) { return; }
+        if primary_paste && button == PointerButton::Middle && self.primary_paste_down(x, y) { self.pointer.clear_press_clicks(); return; }
         #[cfg(not(any(target_os = "linux", test)))]
         let _ = primary_paste;
         self.dismiss_help();
-        if self.modal_blocking_point(x, y).is_some() { return; }
+        if self.modal_blocking_point(x, y).is_some() { self.pointer.clear_press_clicks(); return; }
         let hit = self.hit.top_hit(|id, r| self.hit_contains(id, r, x, y)).and_then(|id| self.tree.node_index.get(&id).copied());
         let middle = button == PointerButton::Middle;
         let target = std::iter::successors(hit, |&i| self.tree.nodes[i].parent)
@@ -673,6 +674,7 @@ impl RuntimeCore {
                 h.on_middle_press.is_some().then_some((i, None))
             });
         let Some((i, link)) = target else {
+            self.pointer.clear_press_clicks();
             let chain = self.gesture_chain(x, y, |g| g.button.is_some());
             if !chain.is_empty() {
                 self.frame.queue.push_press(Action::Gesture(chain, Gesture::Button { button, x, y, released: None }), activation);
@@ -681,14 +683,16 @@ impl RuntimeCore {
             }
             return;
         };
-        let n = &self.tree.nodes[i];
-        let d = self.down_drag(i, x, y, 1, false);
-        let path = n.path.clone();
-        let drag_handler = self.drags_with(i, button).then(|| n.handlers.on_drag.clone()).flatten();
-        if drag_handler.is_some() { self.frame.queue.push_press(Action::Drag(path.clone(), d, button), activation); }
-        self.pointer.clear_press_clicks();
         let now = self.now_clock();
+        let path = self.tree.nodes[i].path.clone();
+        let clicks = self.pointer.press_click(&path, button, now, (x, y), self.double_click_interval);
+        let d = self.down_drag(i, x, y, clicks, false);
+        let drag_handler = self.drags_with(i, button).then(|| self.tree.nodes[i].handlers.on_drag.clone()).flatten();
+        if drag_handler.is_some() { self.frame.queue.push_press(Action::Drag(path.clone(), d, button), activation); }
         self.pointer.hold_press(capture::Held::new(path, d, button, (x, y), now, false, None).on_link(link).drag_handler(drag_handler).activation(activation));
+        if prev_pos.is_some_and(|p| p != (x, y)) {
+            self.refresh_hover(x, y);
+        }
     }
 
     /// Element `i` opted in to `button` ([`El::pointer_buttons`]); every element takes the

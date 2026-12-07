@@ -12,6 +12,8 @@ pub(crate) mod display_link;
 pub(crate) mod display_link_machine;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) mod present_drain;
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) mod promotion;
 #[cfg(target_os = "android")]
 pub mod android;
 #[cfg(all(test, not(target_os = "android")))]
@@ -79,5 +81,8 @@ pub(crate) mod win32_drop_target_session;
 #[cfg(all(test, not(target_os = "windows")))]
 #[path = "platform/win32/layered.rs"]
 pub(crate) mod win32_layered;
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "platform/win32/winrt.rs"]
+pub(crate) mod win32_winrt;
 #[cfg(any(test, x11))]
 pub(crate) mod x11;

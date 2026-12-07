@@ -69,9 +69,10 @@ pub(super) fn anchor_index_live_in(nodes: &[Node], index: Option<&KeyIndex>, ove
     pick_keyed(nodes, index, overlay, &a.key, exiting)
 }
 
-/// Where a walk from node `i` goes next: the node it is anchored above, else its parent.
+/// Where a walk from node `i` goes next: the node it is anchored above (excluding full-window
+/// `El::anchored_backdrop` layers that do not track their anchor's rect), else its parent.
 pub(super) fn step_up(nodes: &[Node], i: usize) -> Option<usize> {
-    nodes[i].above.as_ref().and_then(|a| anchor_index(nodes, i, a)).or(nodes[i].parent)
+    nodes[i].above.as_ref().filter(|a| !a.backdrop).and_then(|a| anchor_index(nodes, i, a)).or(nodes[i].parent)
 }
 
 /// Walks upward from `start` via [`step_up`], stopping before any cycle.
@@ -168,19 +169,21 @@ fn anchor_bounds_zoomed(nodes: &[Node], scrolls: &HashMap<NodeId, ScrollState>, 
     intersect_window(node_zoomed_rect(nodes, scrolls, virtuals, b, t, vp), vp)
 }
 
-/// How far an anchored overlay stays inside its bounds (window or `El::anchored_in` boundary).
-const MARGIN: f32 = 8.0;
-
 /// Where an anchored overlay of `size` goes next to `t` (x0, y0, x1, y1) inside `bounds`
 /// (x0, y0, x1, y1), flipped to the opposite side and alignment when it doesn't fit, then kept
-/// 8 points inside `bounds`. Returns `(x, y, resolved_side, resolved_align)`.
+/// `a.margin` points (default 8) inside `bounds`. Returns `(x, y, resolved_side, resolved_align)`.
 pub(crate) fn anchor_position(a: &Anchor, t: [f32; 4], size: (f32, f32), bounds: [f32; 4]) -> (f32, f32, Side, Align) {
     debug_assert!(t.iter().all(|v| v.is_finite()), "anchor_position called with non-finite target {t:?}");
     debug_assert!(bounds.iter().all(|v| v.is_finite()), "anchor_position called with non-finite bounds {bounds:?}");
+    if a.backdrop {
+        return (bounds[0], bounds[1], a.side, a.align);
+    }
     let (w, h) = size;
-    let margin = MARGIN;
-    let (left_min, top_min) = (bounds[0] + margin, bounds[1] + margin);
-    let (right_max, bottom_max) = (bounds[2] - margin, bounds[3] - margin);
+    let margin = a.effective_margin();
+    let mx = margin.min((bounds[2] - bounds[0]).max(0.0) * 0.5);
+    let my = margin.min((bounds[3] - bounds[1]).max(0.0) * 0.5);
+    let (left_min, top_min) = (bounds[0] + mx, bounds[1] + my);
+    let (right_max, bottom_max) = (bounds[2] - mx, bounds[3] - my);
     let along = |lo: f32, hi: f32, len: f32| match a.align {
         Align::Start => lo,
         Align::Center => (lo + hi - len) * 0.5,
@@ -247,9 +250,10 @@ pub(crate) fn anchor_position(a: &Anchor, t: [f32; 4], size: (f32, f32), bounds:
 /// side's on a tie), a little short of it so [`anchor_position`] puts the bounded overlay on
 /// that side.
 fn fit_bound(a: &Anchor, t: [f32; 4], len: f32, bounds: [f32; 4]) -> Option<f32> {
+    let margin = a.effective_margin();
     let (before, after) = match a.side {
-        Side::Top | Side::Bottom => (t[1] - a.gap - (bounds[1] + MARGIN), bounds[3] - MARGIN - (t[3] + a.gap)),
-        Side::Left | Side::Right => (t[0] - a.gap - (bounds[0] + MARGIN), bounds[2] - MARGIN - (t[2] + a.gap)),
+        Side::Top | Side::Bottom => (t[1] - a.gap - (bounds[1] + margin), bounds[3] - margin - (t[3] + a.gap)),
+        Side::Left | Side::Right => (t[0] - a.gap - (bounds[0] + margin), bounds[2] - margin - (t[2] + a.gap)),
     };
     let (own, other) = if matches!(a.side, Side::Top | Side::Left) { (before, after) } else { (after, before) };
     if len <= own || len <= other {
@@ -259,11 +263,12 @@ fn fit_bound(a: &Anchor, t: [f32; 4], len: f32, bounds: [f32; 4]) -> Option<f32>
 }
 
 /// The longest an `anchored_fit` overlay `cross_len` long may be along the cross axis inside
-/// `bounds`, or `None` when it already fits with [`MARGIN`] on both ends.
+/// `bounds`, or `None` when it already fits with the anchor's margin on both ends.
 fn cross_fit_bound(a: &Anchor, cross_len: f32, bounds: [f32; 4]) -> Option<f32> {
+    let margin = a.effective_margin();
     let room = match a.side {
-        Side::Top | Side::Bottom => bounds[2] - bounds[0] - 2.0 * MARGIN,
-        Side::Left | Side::Right => bounds[3] - bounds[1] - 2.0 * MARGIN,
+        Side::Top | Side::Bottom => bounds[2] - bounds[0] - 2.0 * margin,
+        Side::Left | Side::Right => bounds[3] - bounds[1] - 2.0 * margin,
     };
     let room = room.max(0.0);
     if cross_len <= room {
@@ -688,6 +693,41 @@ impl RuntimeCore {
         let motion = self.tree.nodes[j].parent.and_then(|jp| self.paint.inh_scratch.get(jp)).map_or(ScaleMotion::Still, |h| h.scale_motion);
         self.anchored_inh_at(i, a, target, k, bounds, motion, p, pinh, pcold);
         (target, k, bounds)
+    }
+
+    /// Variant of [`Self::anchored_inh`] for isolated scaled paint passes where `drawn` holds
+    /// geometry scaled by `scale_ratio = target_scale / self.env.scale`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn anchored_inh_scaled(&self, i: usize, j: usize, a: &Anchor, p: &rune_motion::Presented, scale_ratio: f32, pinh: &mut Inh, pcold: &mut InhCold) {
+        let tracked = |m: &Node| if m.scale_track { self.scene.get(m.id, P_SCALE).unwrap_or(m.static_scale) } else { m.static_scale };
+        let base_k = inherited_zoom_inner(&self.tree.nodes, self.key_index_for(&self.tree.nodes), i, &tracked, 0).max(MIN_ZOOM);
+        let d = self.paint.drawn[j];
+        let target = if d != [0.0; 4] { [d[0], d[1], d[0] + d[2], d[1] + d[3]] } else {
+            let t = sticky::anchored_target(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, j, self.viewport);
+            let mut r = if base_k == 1.0 { t } else { zoomed_rect(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, j, t, self.viewport) };
+            let dy = self.root_y_offset();
+            r[1] += dy;
+            r[3] += dy;
+            r.map(|v| v * scale_ratio)
+        };
+        let vp = (self.viewport.0 * scale_ratio, self.viewport.1 * scale_ratio);
+        let bounds = match boundary_index_live(&self.tree.nodes, self.key_index_for(&self.tree.nodes), i, |idx| self.subtree_exiting(idx)) {
+            None => [0.0, 0.0, vp.0, vp.1],
+            Some(b) => {
+                let bd = self.paint.drawn[b];
+                let raw = if bd != [0.0; 4] { [bd[0], bd[1], bd[0] + bd[2], bd[1] + bd[3]] } else {
+                    let t = sticky::anchored_target(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, b, self.viewport);
+                    let mut r = node_zoomed_rect(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, b, t, self.viewport);
+                    let dy = self.root_y_offset();
+                    r[1] += dy;
+                    r[3] += dy;
+                    r.map(|v| v * scale_ratio)
+                };
+                intersect_window(raw, vp)
+            }
+        };
+        let k = (base_k * scale_ratio).max(MIN_ZOOM);
+        self.anchored_inh_at(i, a, target, k, bounds, ScaleMotion::Still, p, pinh, pcold);
     }
 
     /// Places anchored overlay `i` against a resolved `(target, k, bounds)` rect, zoom and bounds.

@@ -184,6 +184,7 @@ impl RuntimeCore {
     }
 
     fn secondary_down_inner(&mut self, x: f32, y: f32, platform: SecondaryPlatform, touch: bool) {
+        self.kbd.access_keys.disarm_alt_tap();
         if !self.pointer.is_touch_input() {
             self.sync_primary_pointer(cx::PrimaryPointer::Hover);
         }
@@ -194,14 +195,16 @@ impl RuntimeCore {
         self.interrupt_scroll_coast(None);
         let starts_gesture = !self.pointer.any_button_down() && !self.pointer.captured();
         self.pointer.note_button_down(crate::PointerButton::Secondary);
+        let prev_pos = self.pointer.pos;
         self.pointer.pos = Some((x, y));
-        if self.pointer.autoscroll_press(crate::PointerButton::Secondary) { return; }
+        if self.pointer.autoscroll_press(crate::PointerButton::Secondary) { self.pointer.clear_press_clicks(); return; }
         let activation = (!touch).then(|| self.classify_mouse_press());
         if starts_gesture { self.queue_any_press(crate::PointerButton::Secondary, x, y, touch, activation); }
         self.release_hover_hold();
         self.kbd.focus.step(focus_machine::FocusEvent::Pointed);
         self.dismiss_help();
         if let Some(i) = self.modal_blocking_point(x, y) {
+            self.pointer.clear_press_clicks();
             self.pointer.clear_tint();
             let modal = self.tree.nodes[i].handlers.modal.as_ref();
             let can_dismiss_outside = modal.is_some_and(|m| m.outside && m.dismiss.is_some());
@@ -231,6 +234,9 @@ impl RuntimeCore {
             Some(path) => capture::Secondary::Held { path, link: i.and_then(|i| self.secondary_link_kind_at(i, x, y)), left: false, activation },
             None => capture::Secondary::Up,
         });
+        if !touch && (self.pointer.secondary_held() || secondary_drag) && prev_pos.is_some_and(|p| p != (x, y)) {
+            self.refresh_hover(x, y);
+        }
         self.secondary_region_down(x, y, self.pointer.secondary_held() || secondary_drag);
         if let Some(control) = i.and_then(|i| self.secondary_focus_control(i)) {
             self.frame.queue.push(Action::FocusControl(control));
@@ -241,24 +247,32 @@ impl RuntimeCore {
     /// ancestor under (x, y) opted into `PointerButton::Secondary` via [`El::pointer_buttons`]
     /// and has `on_drag`.
     fn secondary_drag_down(&mut self, x: f32, y: f32, touch: bool, activation: Option<crate::PressActivation>) -> bool {
-        if self.pointer.press.is_held() { return false; }
+        if self.pointer.press.is_held() {
+            self.pointer.clear_press_clicks();
+            return false;
+        }
         let hit = self.hit.top_hit(|id, r| self.hit_contains(id, r, x, y))
             .and_then(|id| self.tree.node_index.get(&id).copied());
         let Some(di) = std::iter::successors(hit, |&i| self.tree.nodes[i].parent)
             .take_while(|&i| !self.subtree_exiting(i) && self.allowed(i))
             .find(|&i| self.drags_with(i, crate::PointerButton::Secondary))
         else {
+            self.pointer.clear_press_clicks();
             return false;
         };
-        let n = &self.tree.nodes[di];
-        let d = self.down_drag(di, x, y, 1, touch);
-        let path = n.path.clone();
-        let drag_handler = n.handlers.on_drag.clone();
+        let now = self.now_clock();
+        let path = self.tree.nodes[di].path.clone();
+        let clicks = if touch {
+            self.pointer.clear_press_clicks();
+            1
+        } else {
+            self.pointer.press_click(&path, crate::PointerButton::Secondary, now, (x, y), self.double_click_interval)
+        };
+        let d = self.down_drag(di, x, y, clicks, touch);
+        let drag_handler = self.tree.nodes[di].handlers.on_drag.clone();
         if drag_handler.is_some() {
             self.frame.queue.push_press(Action::Drag(path.clone(), d, crate::PointerButton::Secondary), activation);
         }
-        self.pointer.clear_press_clicks();
-        let now = self.now_clock();
         let mut held = capture::Held::new(path, d, crate::PointerButton::Secondary, (x, y), now, false, None)
             .drag_handler(drag_handler)
             .activation(activation);
@@ -338,9 +352,10 @@ impl RuntimeCore {
         let (x, y) = self.locked_point(x, y);
         self.pointer.note_button_up(crate::PointerButton::Secondary);
         let mut drag_left = false;
-        let dragged = if self.pointer.press.held().is_some_and(|h| h.button == crate::PointerButton::Secondary) {
+        let had_secondary_drag = self.pointer.press.held().is_some_and(|h| h.button == crate::PointerButton::Secondary);
+        let dragged = if had_secondary_drag {
             drag_left = self.pointer.press.held().is_some_and(|h| h.left);
-            self.release(app, x, y)
+            self.release_without_hover_sync(app, x, y)
         } else {
             false
         };
@@ -358,7 +373,11 @@ impl RuntimeCore {
                 } else if self.repost_allowed(&modal, outer.as_deref()) {
                     self.queue_secondary_repost(app, down, (x, y), activation);
                 }
-                self.leave_after_release(left || drag_left);
+                let was_left = left || drag_left;
+                if had_secondary_drag && !was_left {
+                    self.refresh_hover(x, y);
+                }
+                self.leave_after_release(was_left);
                 return;
             }
         };
@@ -391,7 +410,11 @@ impl RuntimeCore {
                 _ => {}
             }
         }
-        self.leave_after_release(left || drag_left);
+        let was_left = left || drag_left;
+        if !was_left && (self.in_viewport(x, y) || self.pointer_captured()) {
+            self.refresh_hover(x, y);
+        }
+        self.leave_after_release(was_left);
     }
 
     /// Resolves a reposted secondary click (`down` -> `up`) on the live, post-dismiss tree.

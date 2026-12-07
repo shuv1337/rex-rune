@@ -632,6 +632,18 @@ impl<S: 'static> Runtime<S> {
     /// ```
     #[inline(always)]
     pub fn set_keyboard_inset(&mut self, points: f32) { self.core_mut().set_keyboard_inset(points); }
+    /// Returns the foldable display features currently reported by
+    /// [`Cx::display_features`](crate::Cx::display_features).
+    #[inline(always)]
+    pub fn display_features(&self) -> &[crate::DisplayFeature] { self.core().display_features() }
+    /// Sets the foldable display features reported by
+    /// [`Cx::display_features`](crate::Cx::display_features) in logical window points. Negative
+    /// and non-finite coordinates clamp to `0.0`. Unchanged slices are a no-op; a change re-runs
+    /// the view and its memos.
+    #[inline(always)]
+    pub fn set_display_features(&mut self, features: impl IntoIterator<Item = crate::DisplayFeature>) {
+        self.core_mut().set_display_features(features);
+    }
     #[cfg(test)]
     #[inline(always)]
     pub(crate) fn set_caption(&mut self, caption: Option<crate::titlebar::Caption>) { self.core_mut().set_caption(caption); }
@@ -701,6 +713,13 @@ impl<S: 'static> Runtime<S> {
     pub fn resolve_file_dialog(&mut self, path: Option<PathBuf>) -> Result<(), FileDialogError> {
         self.core_mut().resolve_file_dialog(path)
     }
+    /// Answers the pending file dialog with a [`crate::SaveFileChoice`] (path plus optional
+    /// zero-based index into [`FileDialogOptions::filters`]), or cancels with `None`. Out-of-range
+    /// filter indices are normalized to `None`.
+    #[inline(always)]
+    pub fn resolve_save_file_dialog(&mut self, choice: Option<crate::SaveFileChoice>) -> Result<(), FileDialogError> {
+        self.core_mut().resolve_save_file_dialog(choice)
+    }
     /// Answers the open file dialog as if the user chose `paths`, or cancelled with `None`.
     /// For a single-file dialog, the first path (if any) is delivered. Its callback runs on
     /// the next frame. For tests and headless drivers; native dialogs answer themselves.
@@ -737,6 +756,15 @@ impl<S: 'static> Runtime<S> {
     }
     #[inline(always)]
     pub(crate) fn refuse_file_dialog(&mut self, why: &str) { self.core_mut().refuse_file_dialog(why); }
+
+    /// Refuses native dialogs queued by an offscreen gesture. A dialog already shown by the
+    /// normal host keeps its owner. Returns whether a dialog, deferred link, or system window
+    /// menu was refused.
+    pub fn refuse_offscreen_dialogs(&mut self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _guard = crate::compose::suppress_offscreen_dialogs();
+        self.with_scoped_driver(|core, app| core.refuse_offscreen_requests(app, true))
+    }
     #[inline(always)]
     pub(crate) fn cancel_file_dialogs(&mut self) {
         self.with_scoped_driver(|core, app| core.cancel_file_dialogs(app));

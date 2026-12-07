@@ -488,6 +488,7 @@ impl Host {
         app.set_live_visible(false);
         let mut terminal_loss = crate::render::loss_latch::TerminalLoss::new(gpu_loss_policy, gpu_loss_latch);
         terminal_loss.connect_wake(gpu_loss::publish_and_wake(shared.clone(), waker.clone()));
+        let recover_wake = gpu_loss::RecoverLossWake::new(&shared);
         let mut clipboard = crate::clipboard::Client::default();
         clipboard.connect(waker.clone());
         let mut frame_capture = crate::frame::capture::CaptureClient::default();
@@ -526,6 +527,8 @@ impl Host {
             exclude_from_capture,
             color_scheme,
             window_backdrop,
+            backdrop_wants_transparent: false,
+            recreating_for_transparency: false,
             resize_anchor,
             aspect_ratio,
             frame_latency,
@@ -560,6 +563,7 @@ impl Host {
             #[cfg(target_os = "windows")]
             resize_sync,
             terminal_loss,
+            recover_wake,
             prewarm_effects,
             open_at_start,
             float_on_open,
@@ -606,6 +610,7 @@ impl Host {
             trace_start: None,
             trace_frames: 0,
             window_script,
+            inspect: Default::default(),
             meter,
             idle_inhibit: crate::platform::idle_inhibit::IdleInhibit::new(keep_awake, geometry.title),
             #[cfg(target_os = "macos")]

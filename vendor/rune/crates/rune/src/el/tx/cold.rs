@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use crate::el::{ClipboardFormatRead, ClipboardFormatsRead, ClipboardRead, CopyImageCallback, PickRead, PrimarySelectionRead};
 
-use super::{FocusAsk, FullScreenRequest, KeyedWake, KeyedWakeOp, SelectRequest, Shell, SubtreeCaptureRequest, WakeKey};
+use super::{FocusAsk, FullScreenRequest, KeyedWake, KeyedWakeOp, MenuReturnFocusOp, SelectRequest, Shell, SubtreeCaptureRequest, WakeKey};
 
 /// Type-erased `SharedWindowSpec<S>` + `WindowHandle` queued by `Tx::open_shared_window`.
 #[derive(Clone)]
@@ -180,6 +180,7 @@ tx_cold_fields! {
             popups: Vec<crate::popup_menu::Call>,
             file_dialogs: Vec<crate::file_dialog::Call>,
             shares: Vec<crate::share::Call>,
+            user_presence: Vec<crate::user_presence::Call>,
             superseded_copy_images: Vec<CopyImageCallback>,
             /// `Tx::send_key`, in order.
             keys: Vec<crate::KeyEvent>,
@@ -216,6 +217,8 @@ tx_cold_fields! {
             cancel_pointer: bool,
             /// `Tx::recover_panic`: clears this window's panic-recovery fallback state.
             recover_panic: bool,
+            /// `Tx::register_remote_notifications`: calls `UIApplication.registerForRemoteNotifications` on iOS.
+            register_remote_notifications: bool,
         }
 
         later {
@@ -239,6 +242,8 @@ tx_cold_fields! {
             title: Option<String>,
             color_scheme: Option<crate::ColorScheme>,
             window_backdrop: Option<crate::WindowBackdrop>,
+            /// `Tx::set_window_transparent`: toggles native window transparency at runtime.
+            window_transparent: Option<bool>,
             resize_anchor: Option<crate::ResizeAnchor>,
             window_size_limits: Option<crate::window::spec::WindowSizeLimits>,
             /// `Tx::set_window_aspect_ratio`: `Some(Some((w, h)))` sets, `Some(None)` clears.
@@ -258,6 +263,10 @@ tx_cold_fields! {
             rewind: Option<Option<crate::rewind::Rewind>>,
             /// `Tx::focus` and `Tx::return_focus`: the key, whether its ring shows, and which asked.
             focus_to: Option<(String, bool, FocusAsk)>,
+            /// `Tx::set_keyboard_cues`: latch or clear menu access-key underline cues.
+            keyboard_cues: Option<bool>,
+            /// `Tx::save_menu_return_focus` / `restore_menu_return_focus` / `clear_menu_return_focus`.
+            menu_return_focus: Option<MenuReturnFocusOp>,
             /// `Tx::focus_window`: monotonic request order and key of the open window to activate.
             focus_window: Option<(std::num::NonZeroU64, String)>,
         }

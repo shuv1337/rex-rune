@@ -1,11 +1,12 @@
 # Vendored Rune
 
 `crates/rune` is [anomalyco/rune](https://github.com/anomalyco/rune) at
-`80b1b01f040d9eecff14b1ac6c0bc0853de57bd5` (MIT, see `LICENSE`). Its `Cargo.toml`
+`86c9e3dfa3f930455ac4ecea2ae1ee7f7da1fe90` (MIT, see `LICENSE`). Its `Cargo.toml`
 expands inherited package fields and dependencies, pins internal dependencies
 to that revision, and drops the standalone crate's workspace lint reference.
-All other Rune crates and the nine upstream registry patches, `winit`
-included, come from the same git revision.
+All other Rune crates and eight of upstream's nine registry patches, `winit`
+included, come from the same git revision; the ninth, `sctk-adwaita`, is left
+out (see `wayland-csd-frame` below).
 
 Rex Rune enables `accessibility`, `dbus`, `metal-backend`, `ogg-audio`, `svg`,
 `tooling` and `x11`. It does not use Hunspell or Rune's default embedded faces, nor
@@ -37,6 +38,20 @@ its `winit` already did, instead of linking `-lxkbcommon`; nothing in Rex links
 it any more, so `libxkbcommon` is a run-time library like Wayland's (the Nix
 wrapper's `LD_LIBRARY_PATH` and the `.deb`'s explicit `libxkbcommon0`
 dependency carry it).
+Since `d7e11676` ([#4144](https://github.com/anomalyco/rune/pull/4144))
+`winit/wayland-csd-adwaita-notitle`, and with it `sctk-adwaita` and its
+`tiny-skia` 0.11, comes only with Rune's `wayland-csd-frame` feature (a default
+upstream, implied by `wayland-csd-title`) instead of always. Rex leaves it off:
+its Linux window is borderless (`WindowOptions::borderless`,
+`src/app/platform/chrome.rs`) and takes no Rune `Titlebar` there, and Rune's
+overlays are undecorated, so winit creates its Wayland frame hidden and never
+draws it; without the feature that hidden frame is sctk's built-in
+`FallbackFrame` instead of `AdwaitaFrame`. Nothing in Rex's graph uses
+`sctk-adwaita` any more, so Rex does not carry upstream's `sctk-adwaita`
+registry patch: Cargo would record it as `[[patch.unused]]`, and an offline
+build from a vendored tree (Nix's `importCargoLock`, `cargo vendor`) then fails
+because the vendored source has no `sctk-adwaita` to resolve the patch against.
+Turning `wayland-csd-frame` on means adding that patch back.
 
 To refresh the copy: replace `crates/rune` with upstream's at the new revision,
 expand `workspace = true` in its `Cargo.toml` from upstream's workspace table
@@ -52,10 +67,10 @@ desktop's session bus out of reach
 button layout, and an earlier test in the set starts the settings portal
 listener, which stores the desktop's own layout. Unsetting the variable is not
 enough, since zbus then finds the bus under `/run/user/<uid>/bus`. At
-`80b1b01f` all 104 selected tests passed that way, including
+`86c9e3df` all 105 selected tests passed that way, including
 `el::tx::cold_tests::default_tx_is_small_and_boxes_nothing` (400-byte ceiling;
 `Tx` is 360 bytes with the patch), and the patched crate checks for
-`wasm32-unknown-unknown`. With the bus in reach on a desktop holding a
+`wasm32-unknown-unknown` with and without default features. With the bus in reach on a desktop holding a
 Close-only layout, that one test passed alone but failed in
 the set, even with one test thread, so keep the bus out.
 
@@ -73,6 +88,9 @@ the set, even with one test thread, so keep the bus out.
   `AppleInterfaceStyle` and ignores the theme echoed by a window or app
   `ColorScheme` override, as Linux already did. It adds nothing to `Tx`, so the
   patch stays as it was and the snapshot follows the decoupled value.
+  Upstream [#4222](https://github.com/anomalyco/rune/pull/4222) (`e821b305`)
+  adds a `keyboard_cues_latched` flag to `Tx` beside the snapshot; `Tx` stays
+  360 bytes, and the patched `latch.rs` sets both in the same initializer.
 - **Presentation override:** upstream [#2681](https://github.com/anomalyco/rune/pull/2681)
   chooses Mailbox when a frame-callback-paced Wayland surface advertises it,
   including paced overlays, and AutoVsync otherwise by default. Rune's

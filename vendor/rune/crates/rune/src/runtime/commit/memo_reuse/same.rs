@@ -41,7 +41,12 @@ fn same_visual_cold(a: &crate::el::VisualCold, b: &crate::el::VisualCold) -> boo
         }
         && a.icon_inked == *icon_inked && a.icon_one_color == *icon_one_color && a.icon_stroke_scale == *icon_stroke_scale && a.icon_anim_rate == *icon_anim_rate && a.icon_playback == *icon_playback
         && opt_box_eq(&a.gradient, gradient) && opt_box_eq(&a.radial, radial)
-        && a.outline == *outline && opt_rc_eq(&a.shape, shape) && opt_rc_eq(&a.shape_builder, shape_builder)
+        && a.outline == *outline && opt_rc_eq(&a.shape, shape)
+        && match (&a.shape_builder, shape_builder) {
+            (None, None) => true,
+            (Some(sa), Some(sb)) => crate::el::ShapeBuilder::same_for_reuse(sa, sb),
+            _ => false,
+        }
         // A grid built again from the same rows is the same grid.
         && match (&a.grid, grid) {
             (None, None) => true,
@@ -106,7 +111,7 @@ fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold, expanded_virtual_r
     let crate::el::ElCold {
         focus, looping, loop_times, trace_name, trace_namespace, ride_bottom, role, label, live, above, above_boundary, span_y_of, motion, frame_motion, opacity_motion, lead,
         animated_changes, instant_entrances, option_as_alt, ime_purpose, window_resize, transition, transition_motion, enter_in_instant, matched, matched_motion, scroll, scroll_axes, sticky, scroll_edges, growth, virtual_estimate, virtual_axis, virtual_grid, virtual_rows,
-        virtual_rows_version, virtual_rows_append_only, virtual_overscan, virtual_row_heights, virtual_row_heights_version, virtual_row_set_pos, virtual_sticky_headers, virtual_items, glide, input, time_scale, help, help_icons, help_cut, help_side, help_delay, help_anchor, help_open, material, aspect_fit, list_disc, a11y, selection_enabled, trailing_space_on_double_click, wheel_scrolls, on_path, data,
+        virtual_rows_version, virtual_rows_append_only, virtual_selection_skip_eager, virtual_overscan, virtual_row_heights, virtual_row_heights_version, virtual_row_estimates, virtual_row_estimates_version, virtual_row_set_pos, virtual_sticky_headers, virtual_items, glide, input, time_scale, help, help_icons, help_cut, help_side, help_delay, help_anchor, help_open, material, aspect_fit, list_disc, a11y, selection_enabled, trailing_space_on_double_click, wheel_scrolls, on_path, data,
         expanded_memo: _,
         virtual_flat: _,
         #[cfg(debug_assertions)]
@@ -156,6 +161,7 @@ fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold, expanded_virtual_r
         && (opt_rc_eq(&a.virtual_rows, virtual_rows) || (expanded_virtual_root && a.virtual_rows.is_none() && virtual_rows.is_some()))
         && a.virtual_rows_version == *virtual_rows_version
         && a.virtual_rows_append_only == *virtual_rows_append_only
+        && a.virtual_selection_skip_eager == *virtual_selection_skip_eager
         && a.virtual_overscan == *virtual_overscan
         && match (&a.virtual_row_heights, virtual_row_heights) {
             (Some(x), Some(y)) => x.ptr_eq(y),
@@ -163,6 +169,12 @@ fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold, expanded_virtual_r
             _ => false,
         }
         && a.virtual_row_heights_version == *virtual_row_heights_version
+        && match (&a.virtual_row_estimates, virtual_row_estimates) {
+            (Some(x), Some(y)) => x.ptr_eq(y),
+            (None, None) => true,
+            _ => false,
+        }
+        && a.virtual_row_estimates_version == *virtual_row_estimates_version
         && match (&a.virtual_row_set_pos, virtual_row_set_pos) {
             (Some(x), Some(y)) => x.ptr_eq(y),
             (None, None) => true,
@@ -299,6 +311,7 @@ fn same_handlers(
         on_escape,
         key_layer,
         key_layer_up,
+        menu_bar_key,
         on_press,
         on_double_press,
         on_secondary_press,
@@ -355,6 +368,7 @@ fn same_handlers(
         && opt_rc_eq(&a.on_escape, on_escape)
         && opt_rc_eq(&a.key_layer, key_layer)
         && opt_rc_eq(&a.key_layer_up, key_layer_up)
+        && opt_rc_eq(&a.menu_bar_key, menu_bar_key)
         && opt_rc_eq(&a.on_a11y_action, on_a11y_action)
         && match (&a.custom_a11y_actions, custom_a11y_actions) {
             (None, None) => true,

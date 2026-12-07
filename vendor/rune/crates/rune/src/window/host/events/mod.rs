@@ -31,6 +31,8 @@ mod user;
 mod window;
 pub(in crate::window) use window::window_key_fallback;
 #[cfg(test)]
+pub(in crate::window) use user::note_wake_pacing;
+#[cfg(test)]
 pub(in crate::window) use window::{clear_surface_cover_on_resize, is_windows_close_chord, resolve_window_key_fallback};
 
 impl Host {
@@ -41,7 +43,7 @@ impl Host {
         // Updates queued before launch (the link that launched the app) show in the first frame.
         self.app.drain_startup(&self.shortcuts, &mut self.menus);
         self.apply_tx_color_scheme();
-        self.apply_tx_window_backdrop();
+        self.apply_tx_window_appearance(event_loop);
         self.apply_tx_resize_anchor();
         self.apply_tx_size_limits();
         self.apply_tx_aspect_ratio();
@@ -182,4 +184,24 @@ pub(super) fn cursor_moved_core(
         loop_frame.touched();
     }
     (redraw, drag_out)
+}
+
+/// Maps a physical-pixel pointer move through the window app's pointer map (or default
+/// `input_scale`), leaving hover quietly when the point maps off-plane (`None`).
+pub(super) fn cursor_moved_physical_core(
+    app: &mut dyn WindowApp,
+    timer_frame: &mut crate::window::surface::TimerFrame,
+    loop_frame: &mut crate::window::surface::LoopFrame,
+    px: f64,
+    py: f64,
+) -> (bool, Option<crate::drag_out::DragOutStart>) {
+    let Some((x, y)) = app.map_physical_point(px, py) else {
+        let redraw = app.rt_mut().observe_pointer_leave();
+        if redraw {
+            timer_frame.no_longer_quiet();
+            loop_frame.touched();
+        }
+        return (redraw, None);
+    };
+    cursor_moved_core(app, timer_frame, loop_frame, x, y)
 }

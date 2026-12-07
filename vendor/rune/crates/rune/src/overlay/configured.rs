@@ -6,6 +6,16 @@ use super::{ConfiguredOverlay, OverlayCreated, OverlayOptions, WaylandSurface};
 
 impl<T: 'static> ConfiguredOverlay<T> {
     pub fn on_focus(mut self, f: fn(&mut T, bool, &mut crate::Tx)) -> Self { self.runtime.on_focus = Some(f); self }
+    /// Maps pointer, wheel, and touch coordinates from logical window points to logical view
+    /// points before hit testing, returning `None` when off-plane or occluded, like
+    /// [`App::map_pointer`](crate::App::map_pointer).
+    pub fn map_pointer(
+        mut self,
+        f: impl Fn(&T, (f32, f32)) -> Option<(f32, f32)> + 'static,
+    ) -> Self {
+        self.runtime.map_pointer = Some(std::rc::Rc::new(f));
+        self
+    }
     /// Selects the Wayland surface role for this overlay (defaults to [`WaylandSurface::Layer`]).
     ///
     /// [`WaylandSurface::SessionLock`] binds an `ext_session_lock_surface_v1` to the app's active
@@ -559,6 +569,24 @@ impl<T: 'static> ConfiguredOverlay<T> {
         self.outside_layer = Some(layer);
         self
     }
+    /// Selects the coordinate frame for [`OutsideArea::holes`](crate::OutsideArea::holes) on the
+    /// Wayland outside-press catcher (default
+    /// [`OutsideHoleFrame::Catcher`](crate::OutsideHoleFrame::Catcher)).
+    ///
+    /// Requires [`Self::outside`]. With
+    /// [`OutsideHoleFrame::Overlay`](crate::OutsideHoleFrame::Overlay), holes are measured from
+    /// the overlay's own top-left corner in compositor logical points and translated into the
+    /// catcher's frame from the overlay's anchors, margins, and size whenever both share the same
+    /// layout box (`exclusive_zone` `0` or `-1`). Translated holes are clipped only to the
+    /// catcher's bounds (not the overlay's own box), so negative or extended coordinates can
+    /// exclude adjacent controls. [`OutsideArea::bands`](crate::OutsideArea::bands) stay in the
+    /// catcher's frame either way, and holes still apply only to the overlay's own output. Under
+    /// [`ExclusiveZone::Reserve`](crate::ExclusiveZone::Reserve) (positive zone), overlay-local
+    /// holes are ignored while `bands` still apply. Ignored on other platforms.
+    pub fn outside_hole_frame(mut self, frame: crate::OutsideHoleFrame) -> Self {
+        self.outside_hole_frame = frame;
+        self
+    }
 }
 
 impl<T: 'static> OverlaySpec<T> {
@@ -574,7 +602,7 @@ impl<T: 'static> OverlaySpec<T> {
             macos_color_space: crate::MacColorSpace::Srgb, window_backdrop: crate::WindowBackdrop::None,
             frame_latency: None, wide_color: false, vsync: true, keyboard_dispatch: crate::KeyboardDispatch::Batched, pointer_dispatch: crate::PointerDispatch::Batched, on_materials: None, animate_reveal: false, release_after: None,
             renderer: crate::RendererKind::Gpu, sizing: crate::ContentSizing::Fixed, min_size: None, max_size: None,
-            outside_namespace: None, outside_all_outputs: false, outside_layer: None, on_outside_press: None,
+            outside_namespace: None, outside_all_outputs: false, outside_layer: None, outside_hole_frame: crate::OutsideHoleFrame::Catcher, on_outside_press: None,
             wayland_layer: crate::overlay::wayland_layer::WaylandLayerConfig::default(),
             wayland_surface: WaylandSurface::Layer,
         }

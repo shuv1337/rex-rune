@@ -414,8 +414,12 @@ impl<S: 'static> App<S> {
     /// URL value (`--server http://localhost:4096`) is one too. Linux: the same (never a `file:`
     /// URI), and `org.freedesktop.Application.Open`'s links; see the README. iOS: custom URL
     /// schemes and universal links delivered to `RuneIosAppDelegate`, `RuneIosSceneDelegate`,
-    /// embedded `RuneView`, or `rune::ios::handle_open_url` / `rune_ios_open_url`. Never called
-    /// on other platforms.
+    /// embedded `RuneView`, or `rune::ios::handle_open_url` / `rune_ios_open_url`. Android:
+    /// `Intent.ACTION_VIEW` data URIs forwarded by `RuneActivity` (the launch intent from
+    /// `onCreate` when `savedInstanceState == null` and warm-launch intents from `onNewIntent`,
+    /// skipping `Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY`) or by `RuneView.handleViewIntent` /
+    /// `RuneView.handleOpenUrl`; declare an `intent-filter` in `AndroidManifest.xml` (see
+    /// `ANDROID.md`). Never called on other platforms.
     pub fn on_open_url(mut self, f: fn(&mut S, &str, &mut Tx)) -> Self {
         self.on_open_url = Some(f);
         self
@@ -501,6 +505,64 @@ impl<S: 'static> App<S> {
     /// ```
     pub fn on_spotlight_open(mut self, f: impl Fn(&mut S, String, &mut Tx) + 'static) -> Self {
         self.on_spotlight_open = Some(Box::new(f));
+        self
+    }
+
+    /// iOS: runs on the UI thread with the result of registering for remote (APNs) notifications
+    /// via [`Tx::register_remote_notifications`] or `rune::ios::register_remote_notifications`.
+    ///
+    /// Wired to `UIApplicationDelegate`'s `application:didRegisterForRemoteNotificationsWithDeviceToken:`
+    /// (`Ok(raw_token_bytes)`) and `application:didFailToRegisterForRemoteNotificationsWithError:`
+    /// (`Err(localized_description)`). Callbacks arriving before the first frame are buffered in
+    /// arrival order and delivered before the first frame; callbacks arriving while running
+    /// (including while backgrounded) wake the app and run in a normal update transaction.
+    /// `UNUserNotificationCenter.delegate` is left untouched for the app to own. Never called on
+    /// non-iOS platforms.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// let spec = AppSpec::new("Push", (390.0, 844.0), Vec::<Result<Vec<u8>, String>>::new, |_, _| el());
+    /// let _app = App::new(spec).on_remote_notification_token(|seen, result, _| {
+    ///     seen.push(result);
+    /// });
+    /// ```
+    pub fn on_remote_notification_token(
+        mut self,
+        f: impl Fn(&mut S, Result<Vec<u8>, String>, &mut Tx) + 'static,
+    ) -> Self {
+        self.on_remote_notification_token = Some(Box::new(f));
+        self
+    }
+
+    /// iOS: runs on the UI thread when UIKit delivers a background or silent remote notification
+    /// (`application:didReceiveRemoteNotification:fetchCompletionHandler:`).
+    ///
+    /// Receives the `userInfo` dictionary serialized as a JSON string alongside a `Send + Sync`
+    /// [`crate::RemoteNotificationCompletion`] token. Call
+    /// [`crate::RemoteNotificationCompletion::finish`] with a
+    /// [`crate::RemoteNotificationFetchResult`] (on the UI thread or from a background worker)
+    /// once refresh work finishes. Dropping the token without calling `finish` (including on early
+    /// return or panic unwind), or leaving this hook unregistered, completes automatically with
+    /// [`crate::RemoteNotificationFetchResult::NoData`] so UIKit's completion block always runs
+    /// once. Deliveries arriving while backgrounded run on CPU without touching Metal or starting
+    /// `CADisplayLink`. `UNUserNotificationCenter.delegate` is left untouched. Never called on
+    /// non-iOS platforms.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, RemoteNotificationFetchResult, el};
+    ///
+    /// let spec = AppSpec::new("Push", (390.0, 844.0), Vec::<String>::new, |_, _| el());
+    /// let _app = App::new(spec).on_remote_notification(|payloads, user_info_json, done, _| {
+    ///     payloads.push(user_info_json);
+    ///     done.finish(RemoteNotificationFetchResult::NewData);
+    /// });
+    /// ```
+    pub fn on_remote_notification(
+        mut self,
+        f: impl Fn(&mut S, String, crate::RemoteNotificationCompletion, &mut Tx) + 'static,
+    ) -> Self {
+        self.on_remote_notification = Some(Box::new(f));
         self
     }
 
@@ -678,6 +740,32 @@ impl<S: 'static> App<S> {
     pub fn on_panic(mut self, f: impl Fn(&mut S, &crate::PanicReport, &mut Tx) + 'static) -> Self {
         self.runtime.recover_panics = true;
         self.runtime.on_panic = Some(std::rc::Rc::new(f));
+        self
+    }
+
+    /// Maps pointer, wheel, and touch coordinates from logical window points (physical pixels
+    /// divided by `window_scale`, independent of `Cx::zoom`) to logical view points before hit
+    /// testing, returning `None` when the pointer is off the UI or occluded (for example, a UI
+    /// textured onto a tilted 3D plane in a compositor scene).
+    ///
+    /// Moving off-plane leaves hover when idle without redundant redraws; active presses, drags,
+    /// and touches release cleanly when released off-plane without sticking capture or firing
+    /// spurious clicks. Non-finite inputs and outputs are rejected as `None`. `to_window` (IME
+    /// rects, popups, menus, share anchors, hit regions), wheel deltas, and file drops continue
+    /// to use `Zoom`.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("3D UI", (800.0, 600.0), || (), |_, _| el()))
+    ///     .map_pointer(|_state, (x, y)| (x >= 100.0).then_some((x - 100.0, y)))
+    ///     .run();
+    /// ```
+    pub fn map_pointer(
+        mut self,
+        f: impl Fn(&S, (f32, f32)) -> Option<(f32, f32)> + 'static,
+    ) -> Self {
+        self.runtime.map_pointer = Some(std::rc::Rc::new(f));
         self
     }
 }

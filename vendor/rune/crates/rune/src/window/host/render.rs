@@ -291,7 +291,7 @@ pub(super) fn prepare_window_render(
     // `Frame::draw_ui` included. A loop-only frame knows what changed.
     let part = {
         let rt = host.app.rt();
-        let copy_dst = l.config.usage.contains(wgpu::TextureUsages::COPY_DST);
+        let copy_dst = crate::render::damage_restore_via_copy(l.config.usage, gpu.backend());
         let whole = if l.alpha.is_some() {
             Some("alpha")
         } else if images_changed {
@@ -656,8 +656,7 @@ pub(super) fn submit_and_present_window(
     if finalize_present_retries(gpu.is_lost(), &mut l.surface_retries) {
         #[cfg(target_os = "windows")]
         l.native.video_layers.drawn(l.native.mode.handover(), |key| renderer.surface_drew_isolated(key));
-        crate::window::frame_presented();
-        crate::render::gpu_events::presented();
+        l.note_gpu_frame_presented();
         #[cfg(target_os = "macos")]
         if let Some(shadow) = &l.native.shadow { shadow.presented(); }
         renderer.warm_effects(&gpu.device);

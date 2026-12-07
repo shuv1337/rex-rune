@@ -39,6 +39,7 @@ pub use self::jni::jni_on_load;
 pub(super) use self::emit::schedule_a11y_wake;
 pub(super) use self::jni::{
     deliver_file_pick_from_jni, deliver_ime_edit, deliver_key_up, deliver_text_input,
+    deliver_user_presence_from_jni,
     query_ime_window,
 };
 pub(super) use self::selection::{
@@ -62,6 +63,7 @@ pub(super) struct ViewBridge {
     cancel_a11y_wake: jmethodID,
     api_level: i32,
     pub(super) start_document_pick: jmethodID,
+    pub(super) start_user_presence: jmethodID,
     pub(super) open_document_fd: jmethodID,
     pub(super) update_selection_ui: jmethodID,
     pub(super) set_surface_translucent: jmethodID,
@@ -78,6 +80,7 @@ pub(super) struct Host {
     selection: super::selection::State,
     started_at: std::time::Instant,
     pub(super) stack: PageStack,
+    pub(super) has_initial: bool,
     surface: Option<AndroidSurface>,
     surface_translucent: bool,
     native_window: *mut ndk_sys::ANativeWindow,
@@ -100,6 +103,7 @@ impl Host {
             selection: super::selection::State::default(),
             started_at: std::time::Instant::now(),
             stack,
+            has_initial: false,
             surface: None,
             surface_translucent: false,
             native_window: ptr::null_mut(),
@@ -195,14 +199,20 @@ pub(super) fn with_host_mut<R>(f: impl FnOnce(&mut Host) -> R) -> Option<R> {
 }
 
 fn install_initial_specs(specs: Vec<AnyWindowSpec>) {
-    HOST.with(|slot| {
+    let installed = HOST.with(|slot| {
         if let Some(host) = slot.borrow_mut().as_mut() {
             host.stack.set_initial(specs);
-            let _ = host.stack.pump();
+            host.has_initial = true;
+            host.stack.pump();
+            true
         } else {
             PENDING_SPECS.with(|pending| *pending.borrow_mut() = Some(specs));
+            false
         }
     });
+    if installed {
+        crate::open_url::incoming::settle();
+    }
 }
 
 /// Installs an `App<S>` (and any secondary windows added via `App::window`) into the Android

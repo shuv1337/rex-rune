@@ -1,6 +1,8 @@
 //! View environment (`Env`), background wake handle (`Waker`) and view context (`Cx`).
 use super::*;
 
+pub(super) mod display_features;
+pub(super) mod provided;
 mod window;
 
 #[derive(Clone, Copy, Debug)]
@@ -95,6 +97,8 @@ impl PrimaryPointer {
 pub(crate) struct CxCore {
     pub(super) env: Env,
     pub(super) window_key: Option<Rc<str>>,
+    pub(super) a11y_active: bool,
+    pub(super) a11y_read: std::cell::Cell<bool>,
     pub(super) titlebar_inset: f32,
     pub(super) chrome: crate::ChromeInsets,
     pub(super) maximized: bool,
@@ -136,8 +140,10 @@ pub(crate) struct CxCore {
     pub(super) app_drag_read: std::cell::Cell<u8>,
     pub(super) safe_area: [f32; 4],
     pub(super) keyboard_inset: f32,
+    pub(super) display_features: Option<Rc<[display_features::DisplayFeature]>>,
     pub(super) layout: layout_read::LayoutRects,
     pub(super) layout_reads: std::cell::RefCell<layout_read::LayoutReads>,
+    pub(super) provided: Option<Rc<provided::ScopeNode>>,
 }
 
 /// The host's safe-area insets in points, top/right/bottom/left: the browser's on the web,
@@ -156,6 +162,7 @@ impl CxCore {
         self.zoom = other.zoom;
         self.defaults = other.defaults;
         self.window_size_read.set(self.window_size_read.get() || other.window_size_read.get());
+        self.a11y_read.set(self.a11y_read.get() || other.a11y_read.get());
         self.caret_read.set(self.caret_read.get() || other.caret_read.get());
         self.wm_state_read.set(self.wm_state_read.get() || other.wm_state_read.get());
         self.primary_pointer_read.set(self.primary_pointer_read.get() || other.primary_pointer_read.get());
@@ -228,6 +235,9 @@ impl CxCore {
     pub(crate) fn focus_color(&self) -> Color { self.system_accent.focus(self.env.system_dark) }
     pub(crate) fn safe_area(&self) -> [f32; 4] { self.safe_area }
     pub(crate) fn keyboard_inset(&self) -> f32 { self.keyboard_inset }
+    pub(crate) fn display_features(&self) -> &[display_features::DisplayFeature] {
+        self.display_features.as_deref().unwrap_or_else(|| display_features::default_display_features())
+    }
     pub(crate) fn hover_none(&self) -> bool {
         #[cfg(target_arch = "wasm32")]
         { crate::platform::web::hover_none() }
@@ -330,6 +340,14 @@ impl<S> Cx<S> {
 
     #[inline(always)]
     pub fn env(&self) -> Env { self.core.env() }
+    /// Whether the native AccessKit adapter has activated this surface's accessibility tree.
+    /// Check before building accessibility-only proxy elements, and include it in the version
+    /// of any memo that depends on it. The view rebuilds when the active state changes.
+    #[inline(always)]
+    pub fn a11y_active(&self) -> bool {
+        self.core.a11y_read.set(true);
+        self.core.a11y_active
+    }
     #[inline(always)]
     pub fn system_dark(&self) -> bool { self.core.system_dark() }
     /// The theme's text colour, as CSS `color` on the page: text, icons and text fields that

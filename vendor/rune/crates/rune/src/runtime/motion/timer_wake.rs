@@ -343,6 +343,10 @@ impl FrameState {
         &self.live_only_warnings
     }
 
+    pub(in crate::runtime) fn rest(&mut self) {
+        crate::runtime::rest::shrink_map(&mut self.live_subscriptions, 16);
+    }
+
     #[inline]
     pub(in crate::runtime) fn has_live_subscriptions(&self) -> bool {
         !self.live_subscriptions.is_empty()
@@ -630,7 +634,7 @@ impl RuntimeCore {
     }
 
     /// `poll_hidden`, leaving the poll's `wake_after`s in `pending`.
-    fn poll_alone(&mut self, app: &mut dyn AppDriver) -> bool {
+    pub(in crate::runtime) fn poll_alone(&mut self, app: &mut dyn AppDriver) -> bool {
         self.frame.timer_wake = self.frame.timer_wake.step(TimerWakeEvent::PollAlone).0;
         if let Some(clock) = self.wall_clock() { self.clock = clock; }
         // An `update`'s `wake_after` counts from now; no frame may come to schedule it.

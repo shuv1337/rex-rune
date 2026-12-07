@@ -68,21 +68,15 @@ impl AnyHost for Host {
     #[cfg(all(debug_assertions, not(target_os = "android")))]
     fn has_dev_state(&self) -> bool { self.app.has_dev_state() }
     #[cfg(all(debug_assertions, not(target_os = "android")))]
-    fn save_dev_state(&mut self) -> Option<Vec<u8>> {
-        self.in_turn(|h| h.app.save_dev_state())
-    }
+    fn save_dev_state(&mut self) -> Option<Vec<u8>> { self.in_turn(|h| h.app.save_dev_state()) }
+    fn as_inspect_host(&mut self) -> Option<&mut Host> { Some(self) }
+    fn as_inspect_host_ref(&self) -> Option<&Host> { Some(self) }
     fn has_pending_overlays(&self) -> bool { self.shared.has_overlays() }
     fn take_pending_overlays(&mut self) -> Vec<Box<dyn crate::overlay::PendingOverlay>> {
-        self.shared
-            .take_overlays()
-            .into_iter()
-            .filter_map(|build| build(&self.overlay_defaults))
-            .collect()
+        self.shared.take_overlays().into_iter().filter_map(|build| build(&self.overlay_defaults)).collect()
     }
     fn has_pending_shared_windows(&self) -> bool { self.app.has_pending_shared_windows() }
-    fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> {
-        self.app.take_pending_shared_windows()
-    }
+    fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> { self.app.take_pending_shared_windows() }
     fn has_pending_focus_window(&self) -> bool { self.app.rt().host.pending_focus_window.is_some() }
     fn take_pending_focus_window(&mut self) -> Option<(std::num::NonZeroU64, String)> {
         self.app.rt_mut().host.pending_focus_window.take()
@@ -423,6 +417,7 @@ impl Host {
         self.app.close_shared_windows();
         // Once: a window that already closed ran its hook then.
         if !self.closes() { return; }
+        self.recover_wake.disconnect();
         self.life.finish();
         if !self.closed_for_quit_cleanup {
             self.closed_for_quit_cleanup = true;
@@ -431,6 +426,7 @@ impl Host {
         self.app.popup_cancel(&mut self.popup);
         self.app.file_dialog_cancel(&mut self.file_dialog);
         self.app.share_cancel();
+        self.app.user_presence_cancel();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
             self.cancel_wayland_activation();
@@ -452,6 +448,7 @@ impl Host {
         self.app.popup_cancel(&mut self.popup);
         self.app.file_dialog_cancel(&mut self.file_dialog);
         self.app.share_cancel();
+        self.app.user_presence_cancel();
     }
 
     fn reopen_hook_in_turn(&mut self, event_loop: &ActiveEventLoop, has_visible_windows: bool) -> bool {
@@ -498,10 +495,7 @@ impl Host {
         self.meter.turn(matches!(cause, StartCause::ResumeTimeReached { .. } | StartCause::Poll), crate::frame::surface_stats::slept(cause));
         if matches!(cause, StartCause::ResumeTimeReached { .. }) && let Some(w) = &self.win { w.cursor.reassert(); }
         if self.window_script.is_some() { self.replay_window_script(crate::time::now()); }
-        #[cfg(target_os = "windows")]
-        if let Some(w) = &self.win { w.native.cloak.lift_if_due(&w.window, crate::time::now(), self.native_handle.is_concealed()); }
-        #[cfg(any(target_os = "windows", target_os = "linux"))]
-        self.watch_handover(crate::time::now());
+        self.watch_turn_cloaks_and_handover(event_loop, crate::time::now());
         #[cfg(target_os = "windows")]
         self.watch_resize_sync(crate::time::now());
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -648,6 +642,7 @@ impl Host {
         if !self.win.as_ref().is_some_and(|w| self.life.shown() || w.first_frame.revealing()) {
             self.app.rt_mut().refuse_file_dialog("cannot open a file dialog while the window is hidden");
             self.app.rt_mut().refuse_share("cannot open a share sheet while the window is hidden");
+            self.app.rt_mut().refuse_user_presence();
         }
         self.hidden_input(event_loop);
         self.a11y_turn();

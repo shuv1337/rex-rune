@@ -15,7 +15,8 @@ macro_rules! measurement {
             titlebar_inset: $core.host.titlebar_inset / $core.host.zoom.k,
             chrome: $core.host.titlebar.insets.zoomed($core.host.zoom.k),
             safe_area: $core.safe_area(),
-            keyboard_inset: $core.keyboard_inset(),
+            keyboard_inset: $core.keyboard_inset(), keyboard_cues: $core.kbd.access_keys.show_cues(),
+            display_features: $core.host.display_features.clone(),
             maximized: $core.host.maximized,
             full_screen: $core.host.full_screen,
             keep_awake: $core.host.keep_awake,
@@ -366,6 +367,7 @@ impl CommitState {
         shrink_set(&mut self.mounted_seen_spare, 64);
         shrink_map(&mut self.virtuals, 16);
         self.virtual_items.rest();
+        self.resize_proportions.rest();
         shrink_set(&mut self.virtual_culled, 16);
         shrink_map(&mut self.virtual_inputs, 16);
         let fit_cap = (self.reuse.above_fit_styles.len().saturating_mul(2)).max(16);
@@ -565,6 +567,8 @@ impl CommitState {
 /// type has no Scene, growth tracks, reveal tracks, draw instances, or mutable app state.
 pub(super) struct Measurement<'a> {
     pub(super) app: &'a dyn ViewDriver,
+    pub(super) a11y_active: bool,
+    pub(super) a11y_view: Option<&'a mut Option<bool>>,
     pub(super) env: Env,
     pub(super) window_key: Option<Rc<str>>,
     pub(super) viewport: (f32, f32),
@@ -578,6 +582,7 @@ pub(super) struct Measurement<'a> {
     pub(super) chrome: crate::ChromeInsets,
     pub(super) safe_area: [f32; 4],
     pub(super) keyboard_inset: f32,
+    pub(super) display_features: Option<Rc<[crate::DisplayFeature]>>,
     pub(super) maximized: bool,
     pub(super) full_screen: bool,
     pub(super) keep_awake: bool,
@@ -652,7 +657,7 @@ pub(super) struct Measurement<'a> {
     pub(super) layout_reads: layout_read::LayoutReads,
     pub(super) released_layouts: &'a mut Vec<Option<(NodeId, crate::text::LayoutId)>>,
     pub(super) panic: &'a mut panic_recovery::PanicRecovery,
-    pub(super) clock: f64,
+    pub(super) keyboard_cues: bool, pub(super) clock: f64,
 }
 
 /// Owned result of completed measurement. Scene mutation consumes this once; retries never

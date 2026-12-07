@@ -417,11 +417,14 @@ impl FrameHost for WindowFrame<'_> {
         if self.state.hidden && self.host.win.as_ref().is_some_and(|l| l.first_frame.settles()) {
             self.host.app.rt_mut().settle_reveal();
         }
-        let stepped = if self.state.only_loops { loop_step(&mut self.host.clock, self.host.app.rt_mut(), frame_time) } else { Err("") };
+        let stepped = if self.state.only_loops && !self.host.inspect.virtual_clock_enabled() { loop_step(&mut self.host.clock, self.host.app.rt_mut(), frame_time) } else { Err("") };
         if let Err(why) = stepped && !why.is_empty() { self.state.profile.set_loop_why(why); }
         let (animating, dt) = if self.state.hidden {
             self.host.clock.hold(frame_time);
             (self.host.app.frame(0.0), 0.0)
+        } else if let Some(vdt) = self.host.inspect.take_virtual_dt() {
+            self.host.clock.hold(frame_time);
+            (self.host.app.frame(vdt) && self.host.inspect.has_pending_virtual_dt(), vdt)
         } else if let Ok((patched, dt)) = stepped {
             self.state.ran_loop_step = true;
             if !patched.is_empty() {
@@ -567,7 +570,7 @@ impl FrameHost for WindowFrame<'_> {
                 });
             }
             crate::haptics::flush_live(self.host.app.rt_mut(), false);
-            self.host.frame_reports.skipped();
+            self.host.frame_reports.skipped(crate::FrameSkip::from_missed(missed));
             return;
         }
         self.host.missed_frame(missed, stepped);
@@ -639,7 +642,7 @@ impl FrameHost for WindowFrame<'_> {
                 )
             } else {
                 self.host.idle = true;
-                self.host.frame_reports.skipped();
+                self.host.frame_reports.skipped(crate::FrameSkip::Surface);
                 LostPresent::Retry
             };
             crate::haptics::flush_live(self.host.app.rt_mut(), false);

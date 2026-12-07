@@ -59,7 +59,7 @@ pub(crate) fn handler_state_ref<S: 'static>(state: &S) -> &dyn Any {
 }
 
 pub(crate) mod driver;
-pub(crate) use driver::{AppDriver, AppRef, AppRefMut, RuntimeHooks, ViewDriver};
+pub(crate) use driver::{AppDriver, AppRef, AppRefMut, PointerMap, RuntimeHooks, ViewDriver};
 
 pub(crate) mod anchor;
 mod api;
@@ -91,6 +91,7 @@ mod node_lists;
 use node_index::NodeIndex;
 mod paint;
 pub(crate) use paint::build::drag_preview::PreparedDragPreview;
+pub use paint::ScaledPaint;
 pub(crate) use paint::SubtreeCapture;
 mod paint_probe;
 pub(crate) mod panic_recovery;
@@ -208,6 +209,13 @@ pub(crate) use selection::selectable;
 pub use selection::selectable::{
     SelectedText, SelectionChange, TextSelection, VirtualDocumentCopyRange, VirtualDocumentEndpoint,
 };
+pub use selection::selectable::virtual_selection::incremental_copy::{
+    SelectionCopyBudget, SelectionCopyInvalidated, SelectionCopyJob, SelectionCopyProgress,
+    SelectionCopyResult, SelectionCopyStep,
+};
+pub use selection::touch_ui::{
+    TouchHandleAnchor, TouchSelectionHandle, TouchSelectionKind, TouchSelectionSnapshot,
+};
 pub use selection::field_lines::TextLine;
 pub(crate) use selection::highlight_reads::HighlightReadRequest;
 pub use selection::highlight_reads::{HighlightAnchor, HighlightLayout, HighlightLayoutBatch, HighlightLayoutQuery};
@@ -224,9 +232,13 @@ pub(crate) use web::runtime as web_runtime;
 pub(crate) use anchor::anchor_position;
 use anchor::{anchor_ancestors, anchor_index, anchor_index_live, anchor_index_live_in, step_up};
 pub use cx::{Cx, Env, Waker, commit_generation};
+pub use cx::display_features::{DISPLAY_FEATURES_ENV, DisplayFeature, DisplayFeatureKind, DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState};
+pub use cx::provided::{Provided, provided};
+pub(crate) use cx::provided::{ScopeNode, capture_provided, with_provided};
 pub(crate) use cx::caret_of;
 use cx::COMMITS;
 pub use frame::scene_setup::{SceneClock, scene_clock, scene_focus, scene_hover, scene_window};
+pub use input::focus::access_keys::keyboard_cues_visible;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use frame::scene_setup::downcast_scene_windows;
 pub(crate) use frame::scene_setup::{SceneSetup, with_scene_clock, with_scene_setup, with_scene_setup_windows};

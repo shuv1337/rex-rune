@@ -81,6 +81,18 @@ impl RuntimeCore {
     /// Latches programmatic focus requests (`Tx::blur`, `Tx::focus*`) so the next commit's
     /// `sync_requested_focus` applies them against the new view's accessors.
     pub(in crate::runtime) fn latch_focus(&mut self, tx: &mut Tx) {
+        if let Some(show) = tx.take_cold(|cold| &mut cold.keyboard_cues)
+            && self.kbd.access_keys.set_cues_latched(show)
+        {
+            self.commit.dirty = true;
+        }
+        let return_op = tx.take_cold(|cold| &mut cold.menu_return_focus);
+        if let Some(crate::el::MenuReturnFocusOp::Save) = return_op {
+            self.kbd.access_keys.save_focus(self.focused_key());
+        } else if let Some(crate::el::MenuReturnFocusOp::Clear) = return_op {
+            self.kbd.access_keys.clear_saved_focus();
+        }
+        let had_explicit = tx.blur || tx.cold().is_some_and(|cold| cold.focus_to.is_some());
         if std::mem::take(&mut tx.blur) {
             if self.kbd.focus.path().is_some() {
                 self.kbd.focus_request = Some(focus_machine::FocusRequest::Blur);
@@ -96,6 +108,14 @@ impl RuntimeCore {
         if let Some((key, ring, ask)) = tx.take_cold(|cold| &mut cold.focus_to) {
             self.kbd.focus_request = Some(focus_machine::FocusRequest::Focus(key, ring, ask));
             self.commit.dirty = true;
+        } else if !had_explicit && matches!(return_op, Some(crate::el::MenuReturnFocusOp::Restore)) {
+            if let Some(saved) = self.kbd.access_keys.take_saved_focus() {
+                self.kbd.focus_request = Some(focus_machine::FocusRequest::Focus(saved, true, crate::el::FocusAsk::Return));
+                self.commit.dirty = true;
+            } else if self.kbd.focus.path().is_some() {
+                self.kbd.focus_request = Some(focus_machine::FocusRequest::Blur);
+                self.commit.dirty = true;
+            }
         }
     }
 
@@ -117,7 +137,10 @@ impl RuntimeCore {
         if tx.take_cold(|cold| &mut cold.minimize_order).is_some() { self.minimize_step(crate::window::MinimizeEvent::Asked); }
         self.host.titlebar.toggle_maximized |= tx.take_cold(|cold| &mut cold.toggle_maximized);
         if let Some(req) = tx.take_cold(|cold| &mut cold.full_screen) { self.host.titlebar.full_screen = Some(req); }
-        for ev in tx.take_cold(|cold| &mut cold.keys) { self.key(ev); }
+        let keys = tx.take_cold(|cold| &mut cold.keys);
+        if !crate::compose::offscreen_refusal_keys_suppressed() {
+            for ev in keys { self.key(ev); }
+        }
         self.latch_playground(app, tx);
         for prefix in tx.take_cold(|cold| &mut cold.evict_memos) { self.invalidate_memos_by_prefix(&prefix); }
         let open_urls = tx.take_cold(|cold| &mut cold.open_urls);
@@ -126,6 +149,12 @@ impl RuntimeCore {
         if !open_paths.is_empty() { self.open_paths(open_paths); }
         let url_schemes = tx.take_cold(|cold| &mut cold.url_schemes);
         if !url_schemes.is_empty() { self.host.claim_url_schemes(url_schemes); }
+        if tx.take_cold(|cold| &mut cold.register_remote_notifications) {
+            #[cfg(target_os = "ios")]
+            if self.host.open_urls_natively {
+                crate::platform::ios::register_remote_notifications();
+            }
+        }
         let shared_windows = tx.take_cold(|cold| &mut cold.shared_windows);
         if !shared_windows.is_empty() { self.host.pending_shared_windows.extend(shared_windows); }
         if let Some((order, key)) = tx.take_cold(|cold| &mut cold.focus_window) {
@@ -234,6 +263,9 @@ impl RuntimeCore {
         for request in tx.take_cold(|cold| &mut cold.shares).into_iter().filter_map(|call| call.take()) {
             self.request_share(request);
         }
+        for request in tx.take_cold(|cold| &mut cold.user_presence).into_iter().filter_map(|call| call.take()) {
+            self.request_user_presence(request);
+        }
         for request in tx.take_cold(|cold| &mut cold.frame_captures) {
             self.host.frame_captures.enqueue(request);
         }
@@ -262,6 +294,7 @@ impl RuntimeCore {
         if let Some(title) = tx.take_cold(|cold| &mut cold.title) { self.host.window_title.set(title); }
         if let Some(scheme) = tx.take_cold(|cold| &mut cold.color_scheme) { self.host.set_color_scheme(scheme); self.host.window_color_scheme = Some(scheme); }
         if let Some(backdrop) = tx.take_cold(|cold| &mut cold.window_backdrop) { self.host.window_backdrop_request = Some(backdrop); }
+        if let Some(transparent) = tx.take_cold(|cold| &mut cold.window_transparent) { self.host.window_transparent_request = Some(transparent); }
         if let Some(anchor) = tx.take_cold(|cold| &mut cold.resize_anchor) { self.host.resize_anchor = anchor; self.host.window_resize_anchor = Some(anchor); }
         if let Some(limits) = tx.take_cold(|cold| &mut cold.window_size_limits) { self.host.window_size_limits = Some(limits); }
         if let Some(ratio) = tx.take_cold(|cold| &mut cold.window_aspect_ratio) { self.host.window_aspect_ratio = Some(ratio); }
@@ -289,7 +322,7 @@ impl RuntimeCore {
         let focused_link = focused_at.and_then(|i| self.edit.focused_link_id(&self.tree.nodes[i])).map(String::into_boxed_str);
         let (selection, virtual_selection) = self.selection_state_snapshot(app);
         let mut tx = Tx { system_dark: Some(self.env.system_dark), mods: self.kbd.held_mods, key_modifier_state: self.kbd.key_modifier_state, selection,
-            input_time: crate::input::time::current(), clock: self.polled_at(), scale: self.env.scale, focus_visible: self.kbd.focus.keyboard(), keyboard_focus_only: self.commit.defaults.keyboard_focus_only,
+            input_time: crate::input::time::current(), clock: self.polled_at(), scale: self.env.scale, focus_visible: self.kbd.focus.keyboard(), keyboard_focus_only: self.commit.defaults.keyboard_focus_only, keyboard_cues_latched: self.kbd.access_keys.cues_latched(),
             focused: self.focused_key_at(focused_at).map(String::into_boxed_str), text_focused: self.text_focused(), focused_path: self.kbd.focus.owned().map(String::into_boxed_str), focused_link, hover: self.hover_snapshot(),
             assistive: self.host.a11y.is_some() || cfg!(target_arch = "wasm32"), window_hidden: !self.live_visible(), window_key: self.host.window_key.clone(), window_maximized: self.host.maximized, pointer_mode: self.pointer_mode(), raw_pointer: self.share_raw_pointer(), ..Tx::default() };
         if let Some(virtual_selection) = virtual_selection {

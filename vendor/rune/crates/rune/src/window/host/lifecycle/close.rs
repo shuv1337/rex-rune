@@ -9,6 +9,10 @@ impl Host {
     /// `CloseResponse::Defer` keeps the window open, applies any `Tx` requests made in the hook,
     /// and schedules a redraw (or covered frame / pending wakes).
     pub(in crate::window) fn close_requested(&mut self, event_loop: &ActiveEventLoop) {
+        self.close_requested_with_native_dialogs(event_loop, true);
+    }
+
+    pub(super) fn close_requested_with_native_dialogs(&mut self, event_loop: &ActiveEventLoop, native_dialogs: bool) {
         if crate::quit::cleanup::is_active()
             && (self.closed_for_quit_cleanup || self.app.keep_visible_during_quit_cleanup())
         {
@@ -25,7 +29,7 @@ impl Host {
         match decision {
             CloseDecision::Close => self.close(event_loop),
             CloseDecision::Defer => {
-                self.shell(event_loop);
+                self.shell_with_native_dialogs(event_loop, native_dialogs);
                 if self.life.finished() || event_loop.exiting() || self.gpu_loss_failed() {
                     return;
                 }
@@ -33,8 +37,9 @@ impl Host {
                     if !self.life.covered() && !w.minimized() {
                         w.request_redraw();
                     } else {
+                        let _guard = (!native_dialogs).then(crate::compose::suppress_offscreen_dialogs);
                         self.covered_frame();
-                        self.shell(event_loop);
+                        self.shell_with_native_dialogs(event_loop, native_dialogs);
                     }
                 } else {
                     self.app.rt_mut().schedule_pending_wakes();
@@ -143,6 +148,7 @@ impl Host {
             self.app.popup_cancel(&mut self.popup);
             self.app.file_dialog_cancel(&mut self.file_dialog);
             self.app.share_cancel();
+            self.app.user_presence_cancel();
             crate::quit::cleanup::queue_pending_quit(after, crate::QuitReason::User, true);
             if self.app.rt().needs_commit()
                 && let Some(w) = self.shown_win()
@@ -209,6 +215,9 @@ impl Host {
         } else {
             self.reset_frame_presented();
         }
+        if crate::compose::offscreen_dialogs_suppressed() {
+            self.app.driver(|rt, app| { rt.refuse_offscreen_requests(app, false); });
+        }
         if let Some(after) = self.app.rt_mut().shell_request.take().and_then(Shell::after) {
             self.quit_from(event_loop, after);
             return;
@@ -217,6 +226,7 @@ impl Host {
             self.app.popup_cancel(&mut self.popup);
             self.app.file_dialog_cancel(&mut self.file_dialog);
             self.app.share_cancel();
+            self.app.user_presence_cancel();
             self.app.frame_capture_cancel(crate::CaptureError::WindowClosed);
             self.cancel_window_after_presented();
             self.app.rt_mut().cancel_pointer();
@@ -232,6 +242,7 @@ impl Host {
             }
             if !ends && let Some(w) = &mut self.win { w.apply_pointer_lock_core(self.app.rt_mut(), false); w.apply_cursor_core(self.app.rt(), false); w.hide(); }
             crate::marks::mark("window.hidden");
+            self.recover_wake.disconnect();
             self.life.finish();
             if self.keeps_loop {
                 crate::quit::cleanup::on_main_host_finished();
@@ -244,7 +255,7 @@ impl Host {
     /// Detaches `self.native_handle` from a released or destroyed native window so queries
     /// (`placement`, `display`, `scale`, `with_raw_handle`, etc.) treat it as closed immediately
     /// even when `self.win` is intentionally kept alive for fast exit after `destroy_window_now`.
-    fn clear_native_handle(&self) {
+    pub(super) fn clear_native_handle(&self) {
         *crate::sync::lock_unpoisoned(&self.native_handle.native.window) = std::sync::Weak::new();
         self.native_handle.native.ready.store(false, Ordering::Release);
         self.native_handle.native.number.store(0, Ordering::Release);
@@ -317,6 +328,7 @@ impl Host {
     /// (`Host::replace_lost_surface`).
     pub(in crate::window) fn stop_showing(&mut self) {
         self.idle_inhibit.release();
+        self.recover_wake.disconnect();
         self.life.hide(crate::platform::reopen::stamp);
         self.app.rt_mut().minimize_step(MinimizeEvent::Lost);
         self.land_frame();
@@ -361,6 +373,7 @@ impl Host {
         self.app.popup_cancel(&mut self.popup);
         self.app.file_dialog_cancel(&mut self.file_dialog);
         self.app.share_cancel();
+        self.app.user_presence_cancel();
         self.app.frame_capture_cancel(crate::CaptureError::WindowClosed);
         self.cancel_window_after_presented();
         self.app.rt_mut().cancel_pointer();
@@ -422,6 +435,7 @@ impl Host {
         {
             self.parked_gpu = None;
         }
+        self.recover_wake.disconnect();
         match self.gpu.take() {
             Some((gpu, mut renderer)) => {
                 #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]

@@ -281,6 +281,7 @@ unsafe fn run_event(
                 inner.scroll_top.teardown();
             }
         }
+        let is_wake = matches!(ev, Event::Wake);
         let effects = machine::step(&mut inner.state, ev);
         for effect in effects {
             match effect {
@@ -334,6 +335,7 @@ unsafe fn run_event(
                 Effect::SetTextScale(scale) => inner.app.set_text_scale(scale),
                 Effect::SetSafeArea(insets) => inner.app.set_safe_area(insets),
                 Effect::SetKeyboardInset(points) => inner.app.set_keyboard_inset(points),
+                Effect::SetDisplayFeatures(features) => inner.app.set_display_features(features),
                 Effect::SetVisible(visible) => inner.app.set_visible(visible),
                 Effect::SetActive(active) => inner.app.set_active(active),
                 Effect::TrimMemory {
@@ -482,6 +484,9 @@ unsafe fn run_event(
                     inner.app.shutdown();
                 }
             }
+        }
+        if is_wake && !inner.state.can_draw() && !inner.state.destroyed {
+            inner.app.drain_background_remote_notifications();
         }
     }
     pending

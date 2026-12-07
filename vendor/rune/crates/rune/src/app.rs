@@ -34,11 +34,15 @@ use crate::tooling::{AppSpec, Args};
 
 mod config;
 pub(crate) mod dev_state;
+mod frame_sink;
 mod handle;
 mod hooks;
 mod observability;
 mod options;
 mod quit_request;
+pub(crate) mod remote_notification;
+#[cfg(test)]
+mod remote_notification_tests;
 mod requests;
 mod run;
 mod settle;
@@ -48,6 +52,7 @@ mod web_island;
 pub use handle::AppHandle;
 pub use hooks::CloseResponse;
 pub use quit_request::QuitResponse;
+pub use remote_notification::{RemoteNotificationCompletion, RemoteNotificationFetchResult};
 pub use web::{GpuFallback, GpuFallbackStage};
 pub use web_island::{IslandHandle, WebIsland};
 #[cfg(target_arch = "wasm32")]
@@ -119,6 +124,10 @@ pub struct App<S: 'static> {
     pub(crate) on_open_files: Option<crate::open_url::incoming::OnOpenFiles<S>>,
     pub(crate) on_open_args: Option<crate::open_url::incoming::OnOpenArgs<S>>,
     pub(crate) on_spotlight_open: Option<crate::spotlight::OnSpotlightOpen<S>>,
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    pub(crate) on_remote_notification_token: Option<remote_notification::OnRemoteNotificationToken<S>>,
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    pub(crate) on_remote_notification: Option<remote_notification::OnRemoteNotification<S>>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) single_instance_dbus: bool,
     pub(crate) shared: Arc<Shared<S>>,
@@ -204,6 +213,8 @@ pub struct App<S: 'static> {
     pub(crate) attach_playground: Option<crate::playground::Attach<S>>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) settle_ready: Option<settle::SettleReady<S>>,
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "android", target_os = "ios", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+    pub(crate) frame_sink: Option<Box<dyn crate::tooling::FrameSink>>,
     #[cfg(debug_assertions)]
     #[cfg_attr(target_os = "android", allow(dead_code))]
     pub(crate) dev_state: Option<DevState<S>>,
@@ -248,6 +259,8 @@ impl<S: 'static> App<S> {
             on_open_files: None,
             on_open_args: None,
             on_spotlight_open: None,
+            on_remote_notification_token: None,
+            on_remote_notification: None,
             single_instance_dbus: true,
             shared,
             shared_state: None,
@@ -306,6 +319,7 @@ impl<S: 'static> App<S> {
             playground: None,
             attach_playground: None,
             settle_ready: None,
+            frame_sink: None,
             #[cfg(debug_assertions)]
             dev_state: None,
         }

@@ -101,6 +101,8 @@ pub(in crate::runtime) enum Action {
     FileDialog(u64, crate::file_dialog::DialogOutcome),
     /// A `Tx::share` callback and what the share sheet answered.
     Shared(crate::share::DoneFn, crate::ShareResult),
+    /// A `Tx::request_user_presence` callback's id and outcome.
+    UserPresence(u64, crate::UserPresenceResult),
     /// A `Tx::open_url_then` callback and what came of the open.
     UrlOpened(crate::open_url::OpenedFn, Result<(), crate::open_url::OpenUrlError>),
     /// A `Tx::capture_frame*` callback's id and captured pixels.
@@ -244,8 +246,13 @@ impl RuntimeCore {
         let repeat = matches!(action, Action::DragRepeat(..));
         match action {
             Action::WindowFocus(focused) => {
-                if !focused { self.kbd.clear_held(); }
-                let Some(f) = self.tree.nodes.get(self.app_root()).and_then(|n| n.handlers.on_window_focus.clone()) else { return false };
+                let mut cues_changed = false;
+                if !focused {
+                    self.kbd.clear_held();
+                    cues_changed = self.kbd.access_keys.clear_transient();
+                    if cues_changed { self.commit.dirty = true; }
+                }
+                let Some(f) = self.tree.nodes.get(self.app_root()).and_then(|n| n.handlers.on_window_focus.clone()) else { return cues_changed };
                 f(app.states(), focused, one);
                 true
             }
@@ -553,6 +560,7 @@ impl RuntimeCore {
                 true
             }
             Action::FileDialog(id, result) => self.run_file_dialog(app, id, result, one),
+            Action::UserPresence(id, result) => self.run_user_presence(app, id, result, one),
             Action::SubtreeCapture(id, result) => self.run_subtree_capture(app, id, result, one),
             Action::CopyImageDone(id, result) => {
                 if let Some(f) = self.edit.take_copy_image_callback(id) {
@@ -587,6 +595,9 @@ impl RuntimeCore {
 
     pub(crate) fn queue_a11y(&mut self, path: String, act: crate::a11y::actions::A11yAct) {
         self.frame.queue.push(Action::A11y(path, act));
+    }
+    pub(crate) fn clear_a11y_proxy_actions(&mut self) {
+        self.frame.queue.retain(|a| !matches!(a, Action::A11y(_, crate::a11y::actions::A11yAct::Delegate { proxy: Some(_), .. })));
     }
     pub(crate) fn clear_a11y_steps(&mut self, path: &str) -> bool {
         let before = self.frame.queue.len();

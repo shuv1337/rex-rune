@@ -61,6 +61,9 @@ pub(crate) trait WindowApp {
     /// `Compositor::partial_frames`.
     fn compositor_partial_frames(&self) -> bool;
     fn render_compositor(&mut self, args: CompositorFrame<'_>) -> bool;
+    fn compositor_offscreen_pending(&self) -> bool;
+    fn compositor_offscreen_wake(&mut self, gpu: Option<(&crate::render::Gpu, &mut crate::render::Renderer)>) -> Option<crate::compose::OffscreenUpdate>;
+    fn compositor_offscreen_wake_finished(&mut self);
     fn release_compositor_gpu(&mut self);
     fn inspect_frame(&mut self);
     fn text_idle_owed(&self) -> bool;
@@ -104,12 +107,20 @@ impl dyn WindowApp + '_ {
         self.driver(|rt, app| rt.resting_wake(app))
     }
 
+    pub(in crate::window) fn app_wake(&mut self) -> Option<bool> {
+        self.driver(|rt, app| rt.app_wake(app))
+    }
+
     pub(in crate::window) fn file_dialog_cancel(&mut self, file_dialog: &mut crate::file_dialog::Presenter) {
         self.driver(|rt, app| file_dialog.cancel_core(rt, app));
     }
 
     pub(in crate::window) fn share_cancel(&mut self) {
         self.driver(|rt, app| rt.cancel_shares(app));
+    }
+
+    pub(in crate::window) fn user_presence_cancel(&mut self) {
+        self.driver(|rt, app| rt.cancel_user_presence(app));
     }
 
     pub(in crate::window) fn frame_capture_cancel(&mut self, error: crate::CaptureError) {
@@ -621,6 +632,21 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
     fn render_compositor(&mut self, args: CompositorFrame<'_>) -> bool {
         let Some(comp) = self.comp.as_deref_mut() else { return false };
         self.rt.with_runtime_mut(|rt| crate::frame::compositor::render(Some(comp), rt, args))
+    }
+
+    fn compositor_offscreen_pending(&self) -> bool {
+        self.comp.as_ref().is_some_and(|c| c.offscreen_work_pending())
+    }
+
+    fn compositor_offscreen_wake(&mut self, gpu: Option<(&crate::render::Gpu, &mut crate::render::Renderer)>) -> Option<crate::compose::OffscreenUpdate> {
+        let comp = self.comp.as_mut()?;
+        self.rt.with_runtime_mut(|rt| comp.offscreen_wake(rt, gpu))
+    }
+
+    fn compositor_offscreen_wake_finished(&mut self) {
+        if let Some(c) = self.comp.as_mut() {
+            self.rt.with_runtime_mut(|rt| c.offscreen_wake_finished(rt));
+        }
     }
 
     fn release_compositor_gpu(&mut self) {

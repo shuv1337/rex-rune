@@ -14,8 +14,16 @@ use crate::{WindowHandle, WindowSpec};
 
 // This module is itself loaded by `#[path]`, so a child's implicit directory is `headless/`
 // rather than `headless/windows/`; name the file so it is found beside this one.
+#[path = "windows/quit.rs"]
+mod quit;
 #[path = "windows/target.rs"]
 mod target;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "windows/focus_tests.rs"]
+mod focus_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "windows/quit_tests.rs"]
+mod quit_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "windows/target_tests.rs"]
 mod target_tests;
@@ -49,6 +57,7 @@ impl Drop for OpenedGuard {
 pub(super) struct WindowChanges {
     pub(super) front: bool,
     pub(super) keys: bool,
+    pub(super) quit: bool,
     pub(super) place: Option<crate::windows::PlaceRequest>,
 }
 
@@ -69,6 +78,7 @@ pub(crate) struct HostedWindow {
     pub(super) keep_running: bool,
     pub(super) on_top: bool,
     pub(super) initial_gpu: Option<Arc<crate::render::Gpu>>,
+    pub(super) frame_sink: Option<Box<dyn crate::tooling::FrameSink>>,
     pub(super) on_ready: Option<crate::app::OnWindow>,
     pub(super) on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
     pub(super) observability: crate::frame::stage::HostObservability,
@@ -83,6 +93,7 @@ pub(crate) struct HostedWindow {
     pub(super) opened_on_frame: Option<usize>,
     pub(super) last_down: (f32, f32),
     pub(super) drag_target: Option<(f32, f32)>,
+    pub(super) quit_hook_ran: bool,
 }
 
 fn inherited_headless_args(args: &Args, selected: bool, apply_scene: bool) -> Args {
@@ -153,9 +164,10 @@ impl HostedWindow {
         let (chrome, titlebar, fit_height, resize_anchor, color_scheme) = (app.chrome, app.titlebar, app.fit_content_height, app.resize_anchor, app.color_scheme);
         let (open, keep_running) = (app.open, app.keep_running || secondary);
         let initial_gpu = app.gpu.take().map(Arc::new);
+        let frame_sink = app.frame_sink.take();
         let comp = app.compositor.take();
-        let (on_close_request, on_quit_request, on_close, on_quit, on_reopen, on_power, on_open_url, on_open_files) = (
-            app.on_close_request, app.on_quit_request, app.on_close, app.on_quit, app.on_reopen, app.on_power, app.on_open_url, app.on_open_files,
+        let (on_close_request, on_quit_request, on_close, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup, on_reopen, on_power, on_open_url, on_open_files) = (
+            app.on_close_request, app.on_quit_request, app.on_close, app.on_quit, app.on_quit_cleanup, app.keep_visible_during_quit_cleanup, app.on_reopen, app.on_power, app.on_open_url, app.on_open_files,
         );
         let on_ready = app.on_ready.take().filter(|_| args.realtime);
         let on_frame_encoded = app.on_frame_encoded.take();
@@ -197,7 +209,7 @@ impl HostedWindow {
         };
         let mut typed: Box<dyn HeadlessApp> = Box::new(TypedHeadlessApp {
             rt, shared, shared_waker: wake.waker(), shared_defaults: Some(shared_defaults), comp, on_close_request, on_quit_request, on_close, on_quit,
-            on_reopen, on_power, on_open_url, on_open_files, settle_ready,
+            on_quit_cleanup, keep_visible_during_quit_cleanup, on_reopen, on_power, on_open_url, on_open_files, settle_ready,
         });
         typed.rt_mut().headless_chrome(chrome, titlebar, options.borderless);
         typed.rt_mut().transparent = transparent;
@@ -236,6 +248,7 @@ impl HostedWindow {
             keep_running,
             on_top,
             initial_gpu,
+            frame_sink,
             on_ready,
             on_frame_encoded,
             observability,
@@ -250,6 +263,7 @@ impl HostedWindow {
             opened_on_frame: None,
             last_down: (0.0, 0.0),
             drag_target: None,
+            quit_hook_ran: false,
         })
     }
 
@@ -274,13 +288,14 @@ impl HostedWindow {
         self.publish_visible();
     }
 
-    fn hide(&mut self) {
+    pub(super) fn hide(&mut self) {
         if !self.life.shown() { return; }
         self.life.hide(crate::platform::reopen::stamp);
         self.app.rt_mut().keys_lost();
         self.app.cancel_popups();
         self.app.cancel_file_dialogs();
         self.app.cancel_shares();
+        self.app.cancel_user_presence();
         self.app.rt_mut().cancel_pointer();
         self.publish_visible();
     }
@@ -304,13 +319,14 @@ impl HostedWindow {
             self.app.cancel_popups();
             self.app.cancel_file_dialogs();
             self.app.cancel_shares();
+            self.app.cancel_user_presence();
             self.life.finish();
         }
     }
 
-    fn request(&mut self, request: WindowRequest, changes: &mut WindowChanges) {
+    fn request(&mut self, request: WindowRequest, changes: &mut WindowChanges, quitting: bool) {
         match request {
-            WindowRequest::Open(_) | WindowRequest::Show if self.life.finished() => {}
+            WindowRequest::Open(_) | WindowRequest::Show if self.life.finished() || quitting => {}
             WindowRequest::Open(_) => {
                 self.show();
                 changes.front = true;
@@ -321,6 +337,7 @@ impl HostedWindow {
                 changes.front = true;
             }
             WindowRequest::Hide => self.hide(),
+            WindowRequest::Close if quitting => {}
             WindowRequest::Close => self.close(),
         }
     }
@@ -333,7 +350,7 @@ impl HostedWindow {
         self.placed = Some(record);
     }
 
-    pub(super) fn drain_requests(&mut self, desktop: &VirtualDesktop, t: f64, is_capture: bool) -> WindowChanges {
+    pub(super) fn drain_requests(&mut self, desktop: &VirtualDesktop, t: f64, is_capture: bool, quitting: bool) -> WindowChanges {
         let mut changes = WindowChanges::default();
         self.shortcuts.drain();
         let requests = self.shared_core.take_window();
@@ -347,7 +364,7 @@ impl HostedWindow {
             self.app.rt_mut().set_window_origin((x as f32, y as f32));
         }
         if let Some(req) = requests.window {
-            self.request(req, &mut changes);
+            self.request(req, &mut changes, quitting);
         }
         if requests.activation == Some(crate::app::Activation::Focus) && self.life.shown() {
             changes.front = true;
@@ -363,7 +380,7 @@ impl HostedWindow {
         let queued = self.handle.as_ref().map(WindowHandle::take_headless).unwrap_or_default();
         for event in queued {
             match event {
-                WakeEvent::Window(_, req) => self.request(req, &mut changes),
+                WakeEvent::Window(_, req) => self.request(req, &mut changes, quitting),
                 WakeEvent::Place(_, place) => {
                     if is_capture {
                         changes.place = Some(*place);
@@ -406,9 +423,10 @@ impl HostedWindow {
             for _ in 0..PASSES {
                 let user_close = self.app.rt_mut().take_user_close_request();
                 match self.app.rt_mut().shell_request.take() {
-                    Some(Shell::Close) => self.close(),
-                    Some(Shell::Quit | Shell::Relaunch) => {}
-                    None if user_close => self.close_requested(),
+                    Some(Shell::Close) if !quitting => self.close(),
+                    Some(Shell::Quit) => { changes.quit = true; break; }
+                    Some(Shell::Close | Shell::Relaunch) => {}
+                    None if user_close && !quitting => self.close_requested(),
                     None => {}
                 }
                 if self.life.shown() {
@@ -417,6 +435,7 @@ impl HostedWindow {
                     self.app.cancel_popups();
                     self.app.rt_mut().refuse_file_dialog("cannot open a file dialog while the window is hidden");
                     self.app.rt_mut().refuse_share("cannot open a share sheet while the window is hidden");
+                    self.app.rt_mut().refuse_user_presence();
                 }
                 if self.app.rt().shell_request.is_none() && !self.app.rt().has_user_close_request() {
                     break;
@@ -424,8 +443,9 @@ impl HostedWindow {
             }
         } else {
             match self.app.rt_mut().shell_request.take() {
-                Some(Shell::Close) => self.close(),
-                Some(Shell::Quit | Shell::Relaunch) | None => {}
+                Some(Shell::Close) if !quitting => self.close(),
+                Some(Shell::Quit) => changes.quit = true,
+                Some(Shell::Close | Shell::Relaunch) | None => {}
             }
         }
         changes
@@ -439,7 +459,7 @@ impl HostedWindow {
             || self.handle.as_ref().is_some_and(WindowHandle::headless_pending)
     }
 
-    pub(super) fn step_background(&mut self, dt: f64, real_t: f64, scale: f32, desktop: &VirtualDesktop) {
+    pub(super) fn step_background(&mut self, dt: f64, real_t: f64, scale: f32, desktop: &VirtualDesktop, quitting: bool) {
         if self.finished() { return; }
         take_window_frame(self.app.rt_mut(), &mut self.frame_anim, real_t, &mut self.limits);
         if !self.idle {
@@ -462,7 +482,7 @@ impl HostedWindow {
         if let Some(place) = self.shared_core.take_place().or(self.early_place.take()) {
             self.apply_place(desktop, &place, real_t);
         }
-        if self.app.rt_mut().take_user_close_request() {
+        if self.app.rt_mut().take_user_close_request() && !quitting {
             self.close_requested();
         }
     }
@@ -487,6 +507,7 @@ pub(super) struct WindowPool {
     pub(super) scale: f32,
     pub(super) dark: bool,
     pub(super) wake: HeadlessWake,
+    quit: quit::PoolQuit,
 }
 
 impl WindowPool {
@@ -523,6 +544,7 @@ impl WindowPool {
             scale,
             dark,
             wake,
+            quit: quit::PoolQuit::default(),
         };
         // Drain any windows opened during initial state creation (`init`, `--scene`, `setup`).
         pool.drain_opened(args, desktop, None, true)?;
@@ -534,16 +556,22 @@ impl WindowPool {
             }
             pool.active = Some(cap);
         }
+        if !args.list_windows && let Some(initial) = pool.active.take() {
+            pool.focus(Some(initial));
+        }
         Ok(pool)
     }
 
     pub(super) fn take_initial_gpu(&mut self) -> Option<Arc<crate::render::Gpu>> {
-        if let Some(cap) = self.capture
-            && let Some(gpu) = self.windows[cap].initial_gpu.take()
-        {
+        if let Some(cap) = self.capture && let Some(gpu) = self.windows[cap].initial_gpu.take() {
             return Some(gpu);
         }
         self.windows.iter_mut().find_map(|w| w.initial_gpu.take())
+    }
+
+    pub(super) fn take_frame_sink(&mut self) -> Option<Box<dyn crate::tooling::FrameSink>> {
+        self.capture.and_then(|c| self.windows[c].frame_sink.take())
+            .or_else(|| self.windows.iter_mut().find_map(|w| w.frame_sink.take()))
     }
 
     pub(super) fn bring_to_front(&mut self, i: usize) {
@@ -555,14 +583,11 @@ impl WindowPool {
 
     pub(super) fn focus(&mut self, next: Option<usize>) {
         if self.active == next { return; }
-        let had_multiple = self.windows.len() > 1 || self.active.is_some();
         if let Some(old) = self.active {
             if self.pointer_captured == Some(old) { self.pointer_captured = None; }
-            if had_multiple {
-                self.windows[old].app.window_focus(false);
-            }
+            self.windows[old].app.window_focus(false);
         }
-        if let Some(new) = next && had_multiple {
+        if let Some(new) = next {
             self.windows[new].app.window_focus(true);
         }
         self.active = next;
@@ -588,8 +613,9 @@ impl WindowPool {
     /// Drains any windows queued by `rune::open_window`. Returns true when at least one new
     /// window was hosted.
     fn has_pending_opens(&self) -> bool {
-        crate::windows::has_opened()
-            || self.windows.iter().any(|w| !w.finished() && w.app.has_pending_shared_windows())
+        !self.quitting()
+            && (crate::windows::has_opened()
+                || self.windows.iter().any(|w| !w.finished() && w.app.has_pending_shared_windows()))
     }
 
     pub(super) fn drain_opened(
@@ -670,30 +696,29 @@ impl WindowPool {
         t: f64,
         current_frame: Option<usize>,
     ) -> Result<Option<crate::windows::PlaceRequest>, crate::tooling::StartError> {
+        if self.poll_quit_cleanup(t) || self.exited() { return Ok(None); }
         let mut capture_place = None;
         for _ in 0..PASSES {
             self.drain_opened(args, desktop, current_frame, false)?;
             let mut i = 0;
             while i < self.windows.len() {
-                let is_capture = self.capture == Some(i);
-                let was_visible = self.windows[i].visible();
-                let changes = self.windows[i].drain_requests(desktop, t, is_capture);
+                let (is_capture, was_visible, quitting) = (self.capture == Some(i), self.windows[i].visible(), self.quitting());
+                let changes = self.windows[i].drain_requests(desktop, t, is_capture, quitting);
                 if was_visible && !self.windows[i].visible() && self.pointer_captured == Some(i) {
                     self.pointer_captured = None;
                 }
-                if is_capture && let Some(p) = changes.place {
-                    capture_place = Some(p);
-                }
-                if changes.front && self.windows[i].visible() {
-                    self.bring_to_front(i);
-                }
-                if changes.keys && self.windows[i].can_key() {
-                    self.focus(Some(i));
+                if is_capture && let Some(p) = changes.place { capture_place = Some(p); }
+                if changes.front && self.windows[i].visible() { self.bring_to_front(i); }
+                if changes.keys && self.windows[i].can_key() { self.focus(Some(i)); }
+                if changes.quit {
+                    self.begin_quit(crate::QuitReason::User, t);
+                    if self.exited() { return Ok(capture_place); }
                 }
                 i += 1;
             }
+            if self.poll_quit_cleanup(t) { return Ok(capture_place); }
             self.settle_active();
-            if !self.has_pending_opens() && !self.windows.iter().any(HostedWindow::pending) {
+            if !self.has_pending_opens() && !self.windows.iter().any(|w| !w.finished() && w.pending()) {
                 break;
             }
         }
@@ -741,6 +766,7 @@ pub(super) fn await_key_in_pool(
         .map_err(|msg| crate::tooling::StartError::Headless(format!("script: {msg}")))?;
     loop {
         pool.drain_all(args, desktop, real_t, Some(k))?;
+        if pool.exited() { return Ok(true); }
         for w in &mut pool.windows {
             if !w.finished() {
                 w.app.frame(0.0);

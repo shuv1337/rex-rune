@@ -146,6 +146,8 @@ impl RuntimeCore {
             app_drag_read: 0,
             layout_seen: self.commit.layout_seen.rects.clone(),
             layout_reads: Vec::new(),
+            a11y_active: self.host.a11y().is_some(),
+            a11y_view: committing.then_some(&mut self.commit.reuse.a11y_view),
             nodes: &mut self.tree.nodes,
             committing,
             spare_nodes: &mut self.tree.spare_nodes,
@@ -207,7 +209,8 @@ impl Measurement<'_> {
     /// The app's view, or with the playground attached, the view it composes (the bar, or the
     /// playground around its stage).
     fn root_view(&self, cx: cx::CxCore) -> (El, cx::CxCore) {
-        let (root, cx) = self.app.view(cx, self.viewport);
+        let cues = self.keyboard_cues;
+        let (root, cx) = input::focus::access_keys::with_keyboard_cues(cues, || self.app.view(cx, self.viewport));
         self.wrap_root_chrome(root, cx)
     }
 
@@ -370,6 +373,8 @@ impl Measurement<'_> {
         let fresh_cx = |this: &Self| cx::CxCore {
             env: this.env,
             window_key: this.window_key.clone(),
+            a11y_active: this.a11y_active,
+            a11y_read: Default::default(),
             titlebar_inset: this.titlebar_inset,
             chrome: this.chrome,
             maximized: this.maximized,
@@ -406,8 +411,10 @@ impl Measurement<'_> {
             app_drag_read: std::cell::Cell::new(0),
             safe_area: this.safe_area,
             keyboard_inset: this.keyboard_inset,
+            display_features: this.display_features.clone(),
             layout: this.layout_seen.clone(),
             layout_reads: Default::default(),
+            provided: None,
         };
         let mut keep_windows = true;
         loop {
@@ -497,6 +504,11 @@ impl Measurement<'_> {
             let (memo, replayed) = memo.finish();
             drop(view_time);
             *self.memo = memo;
+            if let Some(read) = &mut self.a11y_view
+                && (read.is_some() || cx.a11y_read.get())
+            {
+                **read = Some(cx.a11y_active);
+            }
             self.reduced_motion = cx.reduced_motion;
             self.time_scale = cx.time_scale;
             self.zoom = cx.zoom;

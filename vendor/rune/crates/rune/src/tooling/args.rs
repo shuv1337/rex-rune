@@ -95,6 +95,9 @@ pub struct Args {
     /// system's pointer events while it does (`window::host::window_script`). Tooling, like
     /// `--script`: only a command-line argument turns it on.
     pub(crate) window_script: Option<PathBuf>,
+    /// `--inspect-socket PATH`: experimental newline-delimited JSON-RPC 2.0 live inspector/input
+    /// socket for a real window (`tooling::inspect_socket`, Unix v1).
+    pub(crate) inspect_socket: Option<PathBuf>,
     /// `--cpu-boot DIR`: also paint the `--snap` frame on the CPU (`render::cpu_boot`), on
     /// `--cpu-boot-threads N` threads (6 by default).
     pub(crate) cpu_boot: Option<PathBuf>,
@@ -298,6 +301,7 @@ impl Args {
                 Some(FlagId::Native) => a.native = true,
                 Some(FlagId::Realtime) => a.realtime = true,
                 Some(FlagId::WindowScript) => a.window_script = Some(val(&mut i)?.into()),
+                Some(FlagId::InspectSocket) => a.inspect_socket = Some(val(&mut i)?.into()),
                 Some(FlagId::TraceAll) => a.trace_all = true,
                 Some(FlagId::Strip) => a.strip = Some(val(&mut i)?.into()),
                 Some(FlagId::Crop) => {
@@ -339,9 +343,11 @@ impl Args {
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
         if self.variant.is_some() && self.playground.is_none() { return Err("--variant needs --playground"); }
         let pixels = self.snap.is_some() || self.video.is_some() || self.out.is_some() || self.strip.is_some();
-        if self.crop_key.is_some() && !pixels { return Err("--crop KEY needs --snap, --video, --out or --strip"); }
-        if self.whole_window && !pixels { return Err("--whole-window needs --snap, --video, --out or --strip"); }
-        if self.stage_only && (self.playground.is_none() || !pixels) { return Err("--stage-only needs --playground and pixel output"); }
+        let frame_range = self.frames.is_some() || self.duration.is_some() || self.until_idle.is_some() || self.max_duration.is_some();
+        let crop_target = pixels || frame_range;
+        if self.crop_key.is_some() && !crop_target { return Err("--crop KEY needs --snap, --video, --out, --strip or a frame range"); }
+        if self.whole_window && !crop_target { return Err("--whole-window needs --snap, --video, --out, --strip or a frame range"); }
+        if self.stage_only && (self.playground.is_none() || !crop_target) { return Err("--stage-only needs --playground and pixel output"); }
         if self.stage_only && self.whole_window { return Err("--stage-only conflicts with --whole-window"); }
         if !self.fps.is_finite() || self.fps <= 0.0 { return Err("--fps must be finite and above zero"); }
         if self.video_fps.is_some_and(|v| !v.is_finite() || v <= 0.0) { return Err("--video-fps must be finite and above zero"); }
@@ -355,6 +361,8 @@ impl Args {
         if !self.tree_at.is_empty() && self.tree.is_none() { return Err("--tree-at needs --tree"); }
         if self.cpu_boot.is_some() && self.snap.is_none() { return Err("--cpu-boot needs --snap"); }
         if self.window_script.is_some() && self.headless() { return Err("--window-script replays in a real window: it does not combine with a headless run (--script, --snap, --tree, ...)"); }
+        if self.inspect_socket.as_ref().is_some_and(|p| p.as_os_str().is_empty()) { return Err("--inspect-socket needs a non-empty socket path"); }
+        if self.inspect_socket.is_some() && self.headless() { return Err("--inspect-socket inspects a real window: it does not combine with a headless run (--script, --snap, --tree, ...)"); }
         Ok(())
     }
 
@@ -388,7 +396,7 @@ impl Args {
 /// restart) takes the real pointer and keys instead of repeating them. Flags that isolate a run
 /// (`--harness-writes`, `--dirs-root`) or trace it stay. A program that restarts the app itself
 /// strips them with [`without_relaunch_drops`] rather than keeping its own list.
-pub const RELAUNCH_DROPS: &[&str] = &["--window-script"];
+pub const RELAUNCH_DROPS: &[&str] = &["--window-script", "--inspect-socket"];
 
 /// `args` without each [`RELAUNCH_DROPS`] flag and its value, given as `--flag VALUE` or
 /// `--flag=VALUE`, wherever it stands (a bare `--` ends nothing, as Rune's parser reads it). Every

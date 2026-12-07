@@ -25,13 +25,14 @@ use crate::platform::android::ime_window::ImeWindow;
 use super::AndroidPage;
 
 /// Display, inset, and theme state shared across every page in the Android activity.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct StackEnv {
     pub(crate) viewport: (f32, f32),
     pub(crate) scale: f32,
     pub(crate) dark: bool,
     pub(crate) safe_area: [f32; 4],
     pub(crate) keyboard_inset: f32,
+    pub(crate) display_features: Option<Rc<[crate::DisplayFeature]>>,
     pub(crate) touch_long_press: Option<f64>,
 }
 
@@ -43,6 +44,7 @@ impl Default for StackEnv {
             dark: true,
             safe_area: [0.0; 4],
             keyboard_inset: 0.0,
+            display_features: None,
             touch_long_press: None,
         }
     }
@@ -79,6 +81,7 @@ impl PageEntry {
             key,
             on_created,
         } = spec;
+        let incoming = crate::open_url::incoming::listen(&app);
         let handle = handle.unwrap_or_else(|| WindowHandle::new(&key));
         let start_visible = app.open && options.visible;
         let transparent = options.transparent;
@@ -139,6 +142,8 @@ impl PageEntry {
             renderer: None,
             #[cfg(target_os = "android")]
             renderer_generation: 0,
+            focused: false,
+            _incoming: incoming,
             ready_notified: false,
             announced: false,
         }))
@@ -199,6 +204,8 @@ impl PageEntry {
             renderer: None,
             #[cfg(target_os = "android")]
             renderer_generation: 0,
+            focused: false,
+            _incoming: crate::open_url::incoming::Listeners::default(),
             ready_notified: false,
             announced: false,
         }))
@@ -251,6 +258,8 @@ pub(super) struct TypedPage<S: 'static> {
     pub(super) renderer: Option<Renderer>,
     #[cfg(target_os = "android")]
     pub(super) renderer_generation: u64,
+    focused: bool,
+    _incoming: crate::open_url::incoming::Listeners,
     ready_notified: bool,
     announced: bool,
 }
@@ -352,6 +361,7 @@ impl<S: 'static> TypedPage<S> {
         {
             core.host.open_urls_natively = true;
             core.host.file_dialogs = true;
+            core.host.user_presence_host = true;
             core.host.text_menus = true;
         }
         let now = crate::time::now();
@@ -359,6 +369,7 @@ impl<S: 'static> TypedPage<S> {
         core.frame.set_record_events(false);
         core.set_safe_area(env.safe_area);
         core.set_keyboard_inset(env.keyboard_inset);
+        core.set_display_features(env.display_features.as_deref().unwrap_or(&[]).iter().copied());
         if let Some(secs) = env.touch_long_press {
             core.set_touch_long_press(secs);
         }
@@ -380,6 +391,7 @@ impl<S: 'static> TypedPage<S> {
             core.set_system_dark(dark);
             core.set_safe_area(env.safe_area);
             core.set_keyboard_inset(env.keyboard_inset);
+            core.set_display_features(env.display_features.as_deref().unwrap_or(&[]).iter().copied());
             core.set_touch_long_press(env.touch_long_press.unwrap_or(0.0));
         }
         self.handle.set_non_winit_scale(Some(f64::from(env.scale)));
@@ -424,15 +436,28 @@ impl<S: 'static> TypedPage<S> {
         }
     }
 
-    pub(super) fn set_active_inner(&mut self, active: bool, env: StackEnv, wake: &Waker) {
-        self.shared.set_visible(active);
+    pub(super) fn set_active_inner(
+        &mut self,
+        active: bool,
+        host_visible: bool,
+        host_focused: bool,
+        env: StackEnv,
+        wake: &Waker,
+    ) {
+        let visible = active && host_visible;
+        let focused = active && host_focused;
+        self.shared.set_visible(visible);
         if active {
-            self.ensure_runtime_inner(env, wake);
+            self.ensure_runtime_inner(env.clone(), wake);
             self.sync_env_inner(env);
             if let Some(rt) = &mut self.rt {
+                let page_focused = &mut self.focused;
                 rt.with_driver(&mut |core, app| {
-                    core.set_live_visible(app, true);
-                    core.window_focus(app, true);
+                    core.set_live_visible(app, visible);
+                    if focused != *page_focused {
+                        *page_focused = focused;
+                        core.window_focus(app, focused);
+                    }
                 });
                 #[cfg(target_os = "android")]
                 {
@@ -445,13 +470,38 @@ impl<S: 'static> TypedPage<S> {
             if let Some(rt) = &mut self.rt {
                 #[cfg(target_os = "android")]
                 rt.core_mut().finish_composition();
+                let page_focused = &mut self.focused;
                 rt.with_driver(&mut |core, app| {
-                    core.window_focus(app, false);
+                    if *page_focused {
+                        *page_focused = false;
+                        core.window_focus(app, false);
+                    }
                     core.set_live_visible(app, false);
                 });
             }
             #[cfg(target_os = "android")]
             self.ime_window.clear();
+        }
+    }
+
+    pub(super) fn set_host_visible_inner(&mut self, visible: bool) {
+        self.shared.set_visible(visible);
+        if let Some(rt) = &mut self.rt {
+            rt.with_driver(&mut |core, app| {
+                core.set_live_visible(app, visible);
+            });
+        }
+    }
+
+    pub(super) fn set_host_focused_inner(&mut self, focused: bool) {
+        if self.focused == focused {
+            return;
+        }
+        if let Some(rt) = &mut self.rt {
+            self.focused = focused;
+            rt.with_driver(&mut |core, app| {
+                core.window_focus(app, focused);
+            });
         }
     }
 
@@ -462,8 +512,12 @@ impl<S: 'static> TypedPage<S> {
         self.handle.set_non_winit_scale(None);
         self.shared.set_visible(false);
         if let Some(rt) = &mut self.rt {
+            let page_focused = &mut self.focused;
             rt.with_driver(&mut |core, app| {
-                core.window_focus(app, false);
+                if *page_focused {
+                    *page_focused = false;
+                    core.window_focus(app, false);
+                }
                 core.set_live_visible(app, false);
             });
         }
@@ -479,7 +533,9 @@ impl<S: 'static> TypedPage<S> {
         };
         #[cfg(target_os = "android")]
         let _ = self.clipboard.receive_core(rt.core_mut());
-        let batch = self.shared.drain_window(rt, |_| {});
+        let mut updated = false;
+        let mut batch = self.shared.drain_window(rt, |changed| updated |= changed);
+        batch.woken |= updated;
         rt.sync_shared_revision();
         #[cfg(target_os = "android")]
         self.clipboard.flush_core(rt.core_mut());
