@@ -164,10 +164,10 @@ pub use edit::ParagraphInfo;
 pub use edit::RichStyle;
 pub use edit::TextEdit;
 pub use el::{
-    A11yActionHandler, AcceptsDragHandler, AcceptsPayloadHandler, BoolHandler, DragHandler, DragPayloadHandler, DragPreviewHandler, DropFileHandlesHandler, DropFilesHandler, DropTextHandler, EditLens,
-    FieldMenuBuildHandler, FieldMenuPickHandler, InputCopyHandler, InputPasteHandler, InputPressHandler, KeyHandler, LayoutHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, MagnifyHandler,
-    PasteContentHandler, PasteHandler, PayloadDragEndHandler, PayloadDragStartHandler, PayloadDropHandler, PayloadHoverHandler, PhysicalInputHandler, PillPressHandler, PointerHandler, StepHandler,
-    TxHandler, ValueHandler, WheelHandler,
+    A11yActionHandler, AcceptsDragHandler, AcceptsPayloadHandler, AnyPressHandler, BoolHandler, ButtonHandler, DragEndHandler, DragHandler, DragPayloadHandler, DragPreviewHandler, DropFileHandlesHandler,
+    DropFilesHandler, DropTextHandler, EditLens, FieldMenuBuildHandler, FieldMenuPickHandler, InputCopyHandler, InputPasteHandler, InputPressHandler, KeyHandler, LayoutHandler, LinkHandler, LinkHoverHandler,
+    LinkSecondaryHandler, MagnifyHandler, PasteContentHandler, PasteHandler, PayloadDragEndHandler, PayloadDragStartHandler, PayloadDropHandler, PayloadHoverHandler, PhysicalInputHandler, PillPressHandler,
+    PointerHandler, RotateHandler, ScrollBoolHandler, SelectionChangeHandler, SmartMagnifyHandler, SpellcheckLanguagesHandler, StepHandler, TxHandler, ValueHandler, VisibleRowsHandler, WheelHandler,
 };
 pub use el::Align;
 pub use el::Anchor;
@@ -241,8 +241,7 @@ pub use el::el;
 pub use el::grid;
 pub use el::hairline;
 pub use el::icon;
-pub use el::layout_watch::ScrollPos;
-pub use el::layout_watch::ScrollSource;
+pub use el::layout_watch::{IntersectionEntry, IntersectionSpec, ScrollPos, ScrollSource};
 pub use el::motion::MotionIntent;
 pub use el::positioned_text;
 pub use el::rich;
@@ -254,6 +253,7 @@ pub use el::text_input;
 pub use file_dialog::{
     FileDialogError, FileDialogFilesResult, FileDialogKind, FileDialogOptions, FileDialogResult,
     FileDialogs, FileHandle, FileHandleProvider, FileHandleResult, FileHandlesResult,
+    PhotoFilter, PhotoPickerError, PhotoPickerOptions, PhotoPickerResult, PhotoRepresentation,
     SaveFileChoice, SaveFileDialogResult, ScriptedFileDialog,
 };
 pub use frame::capture::CaptureError;
@@ -659,6 +659,7 @@ pub use text::MiddleTruncate;
 pub use text::PositionedText;
 pub use text::ScriptTag;
 pub use text::SmoothingSupport;
+pub use text::SubpixelOrder;
 pub use text::Span;
 pub use text::SpanBox;
 pub use text::SpanFamily;
@@ -740,6 +741,7 @@ pub use windows::AnyWindowSpec;
 pub use windows::ConfiguredWindowOptions;
 pub use windows::Display;
 pub use windows::MacColorSpace;
+pub use windows::MacTabbingMode;
 pub use windows::MacWindowOptions;
 pub use windows::ResizeAnchor;
 pub use windows::ResizeEdge;

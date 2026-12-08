@@ -21,7 +21,7 @@ use crate::window::state::{Life, ReopenState, Rest};
 use crate::window::{WakeEvent, WakeGate};
 use crate::windows::{WindowOptions, WindowSpec};
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
 use super::PacingConfig;
 use super::app::{TypedWindowApp, WindowApp};
 use super::{Host, SpecGeometry, any_host, gpu_loss, setup_waker, window_script};
@@ -95,9 +95,9 @@ pub(super) struct HostInit {
     pub(super) on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
     pub(super) observability: crate::frame::stage::HostObservability,
     pub(super) on_frame_presented: Option<crate::frame::presented::OnFramePresented>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
     pub(super) ambient_period: Option<std::time::Duration>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
     pub(super) unfocused_period: Option<std::time::Duration>,
     pub(super) geometry: SpecGeometry,
     pub(super) args: Args,
@@ -141,7 +141,7 @@ impl Host {
         incoming: crate::open_url::incoming::Listeners,
     ) -> Self {
         let WindowSpec { mut app, options, key, on_created } = window_spec;
-        let args = app.resolve_args(args);
+        let mut args = app.resolve_args(args);
         if let Some(hook) = app.on_display_close.take() {
             cx.on_display_close.push(hook);
         }
@@ -172,9 +172,9 @@ impl Host {
             Some(native_handle.key()),
         );
         let on_frame_presented = app.on_frame_presented.take();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
         let ambient_period = app.ambient_period;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
         let unfocused_period = app.unfocused_period;
         let macos_window = std::mem::take(&mut app.macos_window);
         let windows_window = std::mem::take(&mut app.windows_window);
@@ -261,6 +261,10 @@ impl Host {
             attach(&mut rt, playground, &spec, args.playground.clone(), args.variant.clone(), true)
                 .unwrap_or_else(|e| crate::tooling::die(&e));
         }
+        if args.playground.is_some() && let Some(stage) = args.stage.take() && let Some(window) = crate::playground::window_size_for_stage(&rt, stage) {
+            args.size = Some(window);
+            rt.set_viewport(window, 1.0);
+        }
         if let Some(seed) = layout_seed.clone() { rt.core_mut().offer_layout_seed(seed); }
         shared.core.connect(prepared.waker.clone());
         let shortcuts = crate::shortcuts::Guard::attach(&shared, prepared.waker.clone(), false, wayland);
@@ -311,9 +315,9 @@ impl Host {
             on_frame_encoded,
             observability,
             on_frame_presented,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
             ambient_period,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
             unfocused_period,
             geometry,
             args,
@@ -381,9 +385,9 @@ impl Host {
             on_frame_encoded,
             observability,
             on_frame_presented,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
             ambient_period,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
             unfocused_period,
             mut geometry,
             mut args,
@@ -548,7 +552,7 @@ impl Host {
             frame_reports,
             observability,
             frame_presented,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
             pacing_config: PacingConfig { ambient_period, unfocused_period, focused: true },
             life: Life::Unopened,
             keeps_loop,

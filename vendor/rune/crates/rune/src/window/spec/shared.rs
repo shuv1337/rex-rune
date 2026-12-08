@@ -27,6 +27,7 @@ pub struct SharedWindowSpec<S: 'static> {
     pub(crate) poll: Option<fn(&mut S, f64, &mut Tx) -> bool>,
     pub(crate) on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
     pub(crate) on_key_capture: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
+    pub(crate) on_key_up_capture: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
     pub(crate) on_focus: Option<fn(&mut S, bool, &mut Tx)>,
     pub(crate) on_mods: Option<fn(&mut S, Mods, &mut Tx)>,
     pub(crate) on_visibility: Option<fn(&mut S, bool, &mut Tx)>,
@@ -102,6 +103,7 @@ impl<S: 'static> SharedWindowSpec<S> {
             poll: None,
             on_key: None,
             on_key_capture: None,
+            on_key_up_capture: None,
             on_focus: None,
             on_mods: None,
             on_visibility: None,
@@ -183,6 +185,13 @@ impl<S: 'static> SharedWindowSpec<S> {
             self.resize_edges = edges;
         }
         self.transient.merge_from(transient);
+        self
+    }
+
+    /// AppKit native window policy, like [`App::macos_window`](crate::App::macos_window).
+    /// Retained across native recreation and ignored on other platforms.
+    pub fn macos_window(mut self, options: MacWindowOptions) -> Self {
+        self.macos_window = options;
         self
     }
 
@@ -298,8 +307,8 @@ impl<S: 'static> SharedWindowSpec<S> {
     /// finite values clamp to `>= 1.0` Hz, and zero, negative, or non-finite values override an
     /// inherited cap back to the uncapped display rate).
     ///
-    /// Enforced on macOS `DisplayLink` windows today; ignored on Windows, Linux, web,
-    /// overlays, and headless runs.
+    /// Enforced on macOS (`DisplayLink`), Windows, and Linux/BSD windows; ignored on web,
+    /// overlays, mobile, and headless runs.
     pub fn ambient_fps(mut self, fps: f32) -> Self {
         self.ambient_period = Some(crate::app::ambient_period_from_fps(fps));
         self
@@ -313,7 +322,7 @@ impl<S: 'static> SharedWindowSpec<S> {
     /// Keeps streaming updates live on secondary displays without pausing them; live input over
     /// the unfocused window lifts the cap immediately. Composes monotonically with `ambient_fps`,
     /// macOS Low Power Mode, and thermal pressure (lowest rate wins). Enforced on macOS
-    /// `DisplayLink` windows today.
+    /// (`DisplayLink`), Windows, and Linux/BSD windows.
     pub fn unfocused_fps(mut self, fps: f32) -> Self {
         self.unfocused_period = Some(crate::app::ambient_period_from_fps(fps));
         self
@@ -367,6 +376,13 @@ impl<S: 'static> SharedWindowSpec<S> {
     /// Intercepts keys before the focused control in this window.
     pub fn on_key_capture(mut self, f: fn(&mut S, &KeyEvent, &mut Tx) -> bool) -> Self {
         self.on_key_capture = Some(f);
+        self
+    }
+
+    /// Observes or intercepts key releases in this window before element dispatch, regardless of
+    /// active modal scope.
+    pub fn on_key_up_capture(mut self, f: fn(&mut S, &KeyEvent, &mut Tx) -> bool) -> Self {
+        self.on_key_up_capture = Some(f);
         self
     }
 

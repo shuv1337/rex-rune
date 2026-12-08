@@ -271,7 +271,7 @@ pub(super) fn inh_keys_for(nodes: &[Node], has_sticky: bool, sticky_frame: &[[f3
     h.write_u64(inh_base);
     bits(&mut h, &band);
     let base = h.finish();
-    let full = shift::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], c.group_rect);
+    let full = shift::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], c.group_rect, p.clip, p.paint_clip);
     (full, base)
 }
 
@@ -802,10 +802,18 @@ impl RuntimeCore {
         if now.glyphs[1] - now.glyphs[0] != was.glyphs[1] - was.glyphs[0] { differ.push("glyph count"); }
         if k.pages[range(now.pages)] != k.prev_pages[range(was.pages)] { differ.push("atlas pages"); }
         if k.images[range(now.images)] != k.prev_images[range(was.images)] { differ.push("held images"); }
-        if !differ.is_empty() {
+        if !differ.is_empty() && !self.held_images_raced(was.images, &differ) {
             let path = self.tree.nodes[r].path.as_str();
             self.paint.keep.record_mismatch(false, path, &differ);
         }
+    }
+
+    /// Whether a debug check mismatch is explained by a held image changing after `keep_or_paint`'s `can_hold`.
+    pub(super) fn held_images_raced(&self, was_images: [u32; 2], differ: &[&str]) -> bool {
+        let imgs = was_images[0] as usize..was_images[1] as usize;
+        !imgs.is_empty() && differ.contains(&"held images")
+            && differ.iter().all(|&d| matches!(d, "held images" | "instances" | "marks"))
+            && !self.paint.keep.prev_images[imgs].iter().all(|h| self.images.can_hold(h))
     }
 }
 
@@ -813,6 +821,8 @@ impl RuntimeCore {
 pub(super) mod cycle;
 #[path = "keep_scan.rs"]
 mod scan;
+#[path = "reclip.rs"]
+mod reclip;
 #[path = "shift.rs"]
 mod shift;
 #[path = "slide.rs"]

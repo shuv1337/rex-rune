@@ -40,7 +40,7 @@ macro_rules! measurement {
             defaults: $core.commit.defaults.clone(),
             titlebar: $core.titlebar_set(),
             commits: $core.commit.commits,
-            clock: $core.clock,
+            clock: $core.clock, live_clock: &$core.frame.live_clock,
             $($rest)*
         }
     };
@@ -61,6 +61,7 @@ pub(crate) mod path;
 pub(super) mod prune;
 #[cfg(test)]
 mod prune_tests;
+pub(super) mod live_size;
 pub(super) mod relayout;
 pub(super) mod remount;
 pub(super) mod text_layout;
@@ -196,7 +197,7 @@ pub(crate) struct CommitState {
     /// (Drawn rect, laid-out rect, display scale bits) last sent to each element's `El::on_drawn_layout`.
     drawn_fired: Fired<([f32; 4], [f32; 4], u32)>,
     /// Whether each element with `El::on_visible` was last on screen.
-    visible_fired: Fired<bool>,
+    visible_fired: Fired<visible::VisibleState>,
     /// Owners of custom focus rings for [`RuntimeCore::forced_default_ring`], rebuilt per commit.
     pub(in crate::runtime) ring_owners: std::cell::RefCell<RingOwners>,
     /// Live (non-exiting, non-unmounted) elements whose `El::on_mount` has already fired.
@@ -482,13 +483,13 @@ impl CommitState {
 
     /// Whether each `on_visible` element was last on screen, and an empty map to fill now.
     #[inline]
-    pub(in crate::runtime) fn take_visible_fired(&mut self) -> (HashMap<NodeId, bool>, HashMap<NodeId, bool>) {
+    pub(in crate::runtime) fn take_visible_fired(&mut self) -> (HashMap<NodeId, visible::VisibleState>, HashMap<NodeId, visible::VisibleState>) {
         self.visible_fired.take()
     }
 
     /// Keeps `seen` as what was last on screen, and `last`, emptied, for the next frame to fill.
     #[inline]
-    pub(in crate::runtime) fn set_visible_fired(&mut self, seen: HashMap<NodeId, bool>, last: HashMap<NodeId, bool>) {
+    pub(in crate::runtime) fn set_visible_fired(&mut self, seen: HashMap<NodeId, visible::VisibleState>, last: HashMap<NodeId, visible::VisibleState>) {
         self.visible_fired.set(seen, last)
     }
 
@@ -657,7 +658,7 @@ pub(super) struct Measurement<'a> {
     pub(super) layout_reads: layout_read::LayoutReads,
     pub(super) released_layouts: &'a mut Vec<Option<(NodeId, crate::text::LayoutId)>>,
     pub(super) panic: &'a mut panic_recovery::PanicRecovery,
-    pub(super) keyboard_cues: bool, pub(super) clock: f64,
+    pub(super) keyboard_cues: bool, pub(super) clock: f64, pub(super) live_clock: &'a Arc<()>,
 }
 
 /// Owned result of completed measurement. Scene mutation consumes this once; retries never

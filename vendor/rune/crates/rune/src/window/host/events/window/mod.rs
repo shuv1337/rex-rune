@@ -71,9 +71,10 @@ impl Host {
             }
         }
         #[cfg(target_os = "macos")]
-        if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Occluded(_))
-            && let Some(w) = &mut self.win && let Some(pacing) = &mut w.native.pacing {
-            pacing.update_display(&w.window);
+        if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Occluded(true))
+            && let Some(w) = &mut self.win
+        {
+            crate::platform::display_link::DisplayLink::update_slot(&mut w.native.pacing, &w.window);
         }
         if matches!(&event, WindowEvent::ScaleFactorChanged { .. }) { self.apply_placement(event_loop); }
         match event {
@@ -109,7 +110,19 @@ impl Host {
             if !occluded && let Some(w) = self.win.as_mut() { w.damage.reset(); }
             // Alpha-zero launcher panels remain renderable on explicit invalidation.
             // Their native occlusion transitions must not settle or redraw a reveal.
-            if !(self.macos_window.launcher && cfg!(target_os = "macos")) { self.set_cover(Cover::System, occluded); }
+            if !(self.macos_window.launcher && cfg!(target_os = "macos")) {
+                self.set_cover(Cover::System, occluded);
+            } else {
+                #[cfg(target_os = "macos")]
+                if !occluded && let Some(w) = self.win.as_mut() && !w.native.mode.cpu_draws() {
+                    crate::platform::display_link::DisplayLink::rebuild_or_create_slot(
+                        &mut w.native.pacing,
+                        &w.window,
+                        &self.frame_wake,
+                        |p| self.pacing_config.apply(p),
+                    );
+                }
+            }
             #[cfg(target_os = "macos")]
             if !occluded && !self.macos_window.launcher {
                 self.on_macos_window_uncovered(event_loop);
@@ -121,6 +134,11 @@ impl Host {
         }
         if matches!(event, WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. }) { self.sync_origin(); }
         if self.drops_promoted_touch(&event) { return; }
+        if matches!(event, WindowEvent::MouseInput { state: ElementState::Pressed, .. })
+            && let Some(l) = &self.win
+        {
+            host_events::reset_dead_keys_on_pointer_press(&l.window, &mut self.ime, self.app.rt().has_focus());
+        }
         match event {
             WindowEvent::Moved(_) => self.on_moved(event_loop),
             WindowEvent::Resized(size) => self.on_resized(event_loop, size),
@@ -155,7 +173,7 @@ impl Host {
         let Some(l) = self.win.as_mut() else { return };
         let app = &mut *self.app;
         if self.args.theme.is_none() {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             {
                 let dark = crate::window::resolve_theme_changed_dark(
                     crate::platform::preferences::reread_dark(),
@@ -168,7 +186,7 @@ impl Host {
                     l.request_redraw();
                 }
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             {
                 let dark = crate::window::resolve_theme_changed_dark(None, theme);
                 app.rt_mut().set_system_dark(dark);
@@ -176,9 +194,9 @@ impl Host {
             }
             #[cfg(target_os = "windows")]
             {
-                // winit's `set_theme` does not update `preferred_theme`, so
-                // `WM_SETTINGCHANGE` resets a runtime `ColorScheme::Light`/`Dark`
-                // override to the OS theme; restore the explicit override if one is set.
+                // Vendored winit updates `preferred_theme` in `set_theme`, so `WM_SETTINGCHANGE`
+                // skips overridden windows; keep the restore in case a queued `ThemeChanged`
+                // raced `set_theme`.
                 if let Some(explicit) = self
                     .color_scheme
                     .effective_for_window(crate::window::app_color_scheme())
@@ -187,6 +205,7 @@ impl Host {
                     l.window.set_theme(Some(explicit));
                 }
                 self.sync_window_backdrop(true);
+                self.sync_subpixel_order();
             }
         }
     }

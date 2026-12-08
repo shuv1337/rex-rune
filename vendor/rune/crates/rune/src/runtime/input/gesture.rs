@@ -578,15 +578,27 @@ impl RuntimeCore {
 
     /// Where a wheel or gesture at window point (x, y) starts walking up the tree: the topmost of
     /// what takes input, the scroll views and the painted surfaces there (`wheel_hits`, in paint
-    /// order; a row inside a list paints after the list, so it wins). Its ancestors are what
+    /// order; a row inside a list paints after the list, so it wins). Layers marked with
+    /// [`crate::El::wheel_passes_below`] are skipped so scrolling and trackpad gestures fall
+    /// through to what lies beneath while clicks and hover stay blocked. Its ancestors are what
     /// Chromium chains a scroll through: a viewport that only lies beneath (the timeline under an
     /// open menu, a popover or a raised panel) is never one of them.
     pub(in crate::runtime) fn chain_start(&self, x: f32, y: f32) -> Option<usize> {
+        self.chain_start_where(x, y, |i| !self.tree.nodes[i].handlers.wheel_passes_below)
+    }
+
+    /// [`Self::chain_start`] without skipping [`crate::El::wheel_passes_below`] layers, used for
+    /// non-wheel button clicks, middle-click autoscroll, and edge drags that stay blocked.
+    pub(in crate::runtime) fn raw_chain_start(&self, x: f32, y: f32) -> Option<usize> {
+        self.chain_start_where(x, y, |_| true)
+    }
+
+    fn chain_start_where(&self, x: f32, y: f32, accept: impl Fn(usize) -> bool) -> Option<usize> {
         if self.modal_blocking_point(x, y).is_some() { return None; }
-        self.hit.find_wheel_hit(|id, r| {
+        self.find_wheel_hit_at(x, y, |id, r| {
             if !self.hit_contains(id, r, x, y) { return None; }
             let i = *self.tree.node_index.get(&id)?;
-            (!self.subtree_exiting(i) && self.allowed(i)).then_some(i)
+            (!self.subtree_exiting(i) && self.allowed(i) && accept(i)).then_some(i)
         })
     }
 
@@ -619,16 +631,19 @@ impl RuntimeCore {
         activation: Option<crate::PressActivation>,
     ) {
         if !self.tree.has_any_press { return; }
-        for i in (0..self.tree.nodes.len()).rev() {
-            if self.tree.nodes[i].handlers.get().is_some_and(|h| h.on_any_press.is_some())
-                && self.allowed(i)
-                && !self.subtree_exiting(i)
-                && !self.subtree_unmounted(i)
-            {
-                let point = self.pointer_event(i, x, y).with_touch(touch);
-                let path = self.tree.nodes[i].path.clone();
-                self.frame.queue.push_press(Action::AnyPress(path, button, point), activation);
-            }
+        let matched: Vec<usize> = match self.tree.fresh_input_indices() {
+            Some(indices) => indices.any_press_nodes.iter().rev().copied().filter(|&i| {
+                self.allowed(i) && !self.subtree_exiting(i) && !self.subtree_unmounted(i)
+            }).collect(),
+            None => (0..self.tree.nodes.len()).rev().filter(|&i| {
+                self.tree.nodes[i].handlers.get().is_some_and(|h| h.on_any_press.is_some())
+                    && self.allowed(i) && !self.subtree_exiting(i) && !self.subtree_unmounted(i)
+            }).collect(),
+        };
+        for i in matched {
+            let point = self.pointer_event(i, x, y).with_touch(touch);
+            let path = self.tree.nodes[i].path.clone();
+            self.frame.queue.push_press(Action::AnyPress(path, button, point), activation);
         }
     }
 
@@ -648,6 +663,7 @@ impl RuntimeCore {
         self.interrupt_scroll_coast(None);
         let starts_gesture = !self.pointer.any_button_down() && !self.pointer.captured();
         self.pointer.note_button_down(button);
+        self.queue_press_finish_ime();
         if self.pointer.autoscroll_press(button) { self.pointer.clear_press_clicks(); self.pointer.pos = Some((x, y)); return; }
         if self.pointer.press.is_held() { self.pointer.clear_press_clicks(); return; }
         let activation = Some(self.classify_mouse_press());
@@ -662,7 +678,7 @@ impl RuntimeCore {
         let _ = primary_paste;
         self.dismiss_help();
         if self.modal_blocking_point(x, y).is_some() { self.pointer.clear_press_clicks(); return; }
-        let hit = self.hit.top_hit(|id, r| self.hit_contains(id, r, x, y)).and_then(|id| self.tree.node_index.get(&id).copied());
+        let hit = self.top_hit_id_at(x, y).and_then(|id| self.tree.node_index.get(&id).copied());
         let middle = button == PointerButton::Middle;
         let target = std::iter::successors(hit, |&i| self.tree.nodes[i].parent)
             .take_while(|&i| !self.subtree_exiting(i) && self.allowed(i))
@@ -675,7 +691,7 @@ impl RuntimeCore {
             });
         let Some((i, link)) = target else {
             self.pointer.clear_press_clicks();
-            let chain = self.gesture_chain(x, y, |g| g.button.is_some());
+            let chain = self.gesture_chain_from(self.raw_chain_start(x, y), |g| g.button.is_some());
             if !chain.is_empty() {
                 self.frame.queue.push_press(Action::Gesture(chain, Gesture::Button { button, x, y, released: None }), activation);
             } else if middle {
@@ -685,11 +701,11 @@ impl RuntimeCore {
         };
         let now = self.now_clock();
         let path = self.tree.nodes[i].path.clone();
-        let clicks = self.pointer.press_click(&path, button, now, (x, y), self.double_click_interval);
+        let clicks = self.pointer.press_click(&path, button, now, (x, y), self.double_click_interval, false);
         let d = self.down_drag(i, x, y, clicks, false);
         let drag_handler = self.drags_with(i, button).then(|| self.tree.nodes[i].handlers.on_drag.clone()).flatten();
         if drag_handler.is_some() { self.frame.queue.push_press(Action::Drag(path.clone(), d, button), activation); }
-        self.pointer.hold_press(capture::Held::new(path, d, button, (x, y), now, false, None).on_link(link).drag_handler(drag_handler).activation(activation));
+        self.pointer.hold_press(capture::Held::new(path, d, button, (x, y), now, false, None).on_link(link).drag_handler(drag_handler).activation(activation).velocity(self.start_drag_velocity(false)));
         if prev_pos.is_some_and(|p| p != (x, y)) {
             self.refresh_hover(x, y);
         }
@@ -750,3 +766,7 @@ mod gesture_tests;
 #[cfg(test)]
 #[path = "modal_wheel_tests.rs"]
 mod modal_wheel_tests;
+
+#[cfg(test)]
+#[path = "wheel_passes_below_tests.rs"]
+mod wheel_passes_below_tests;

@@ -160,9 +160,11 @@ pub(crate) use surface::{
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(any(target_os = "macos", target_os = "ios", target_os = "android"), allow(unused_imports))]
 pub(crate) use surface::{pacing_for_present_mode, poll_pace};
-#[cfg(any(target_vendor = "apple", target_os = "android"))]
+#[cfg(any(test, target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
+pub(crate) use surface::frame_cap;
+#[cfg(target_os = "android")]
 pub(crate) use surface::surface_config;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(any(target_vendor = "apple", target_os = "android"))]
 pub(crate) use surface::surface_config_with;
 pub(crate) use surface::{Missed, Presented, TIMER_FRAME, rebuild_renderer_core};
 #[cfg_attr(not(any(test, target_os = "windows", target_os = "linux", target_arch = "wasm32")), allow(unused_imports))]
@@ -174,6 +176,13 @@ pub(crate) use surface::damage;
 pub(crate) use surface::native::Prime;
 #[cfg(target_os = "macos")]
 pub(crate) use surface::{HiddenDrawable, HiddenDrawableEffect, HiddenDrawableEvent};
+#[cfg(target_vendor = "apple")]
+pub(crate) use surface::{
+    MetalCopySrc, frame_needs_drawable_copy_src, sync_metal_copy_src_before_acquire,
+    upgrade_metal_copy_src,
+};
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use surface::COPY_SRC_IDLE_FRAMES;
 #[cfg(test)]
 pub(crate) use surface::{
     ConfigureErrorKind, classify_scope_error,

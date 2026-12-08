@@ -15,8 +15,7 @@ impl RuntimeCore {
         use input::KeyOutcome::{Handled, Ignored, Local, Scrolled};
         let physical_key = one.physical_key;
         one.by_keys = true;
-        one.focused = self.focused_key().map(String::into_boxed_str);
-        one.text_focused = self.text_focused();
+        self.refresh_tx_focus(one);
         if matches!(ev.key, crate::Key::Modifier { .. }) { return if !repeat && self.route_modifier(app, ev, one) { Handled } else { Ignored }; }
         if matches!(ev.key, crate::Key::Media(_)) && !self.kbd.media_keys { return Ignored; }
         // Any other key while Ctrl and Shift are down makes them a shortcut, not a direction.
@@ -30,7 +29,7 @@ impl RuntimeCore {
         // Return and Escape that reach a field mid-composition belong to the input method: they
         // confirm or cancel it, and submit, blur and press nothing.
         let composing = self.composing(app);
-        if matches!(ev.key, crate::Key::Enter | crate::Key::Escape) && composing { return Handled; }
+        if key_releases::is_ime_key(&ev.key) && composing { return Handled; }
         // The window's keymap, before anything that has focus (`App::on_key_capture`).
         if app.has_on_key_capture() && !composing && !app.playground_typing() && Tx::took(app.on_key_capture(ev, one), one) {
             return Handled;
@@ -689,6 +688,14 @@ impl RuntimeCore {
     pub(crate) fn ime_text(&self) -> Option<crate::edit::ImeText> {
         if self.focused_input_read_only() || self.focused_input_disabled() { return None; }
         self.focused_input().and_then(|i| i.edit.ime_text())
+    }
+
+    /// The focused field's bounded multi-line text window around its selection, keeping
+    /// `prev_start` steady while the selection stays comfortably inside `IME_WINDOW_BYTES`.
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(crate) fn ime_text_window(&self, prev_start: Option<usize>) -> Option<crate::edit::ImeText> {
+        if self.focused_input_read_only() || self.focused_input_disabled() { return None; }
+        self.focused_input().and_then(|i| i.edit.ime_text_window(prev_start, crate::edit::IME_WINDOW_BYTES))
     }
 
     /// The focused field's open composition and its cursor range, for a script's tree.

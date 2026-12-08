@@ -92,6 +92,18 @@ pub(crate) trait EmbedSurface {
     /// Whether the embedding host drains `rt.shell_request` and `rt.host.user_close_request`
     /// itself after the frame (Android page stack) instead of discarding them in `flush_requests`.
     fn preserve_shell_requests(&self) -> bool { false }
+    /// Synchronizes lazy Metal `COPY_SRC` usage before acquiring a drawable.
+    #[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple"))]
+    fn sync_copy_src_before_acquire(&mut self) -> bool { true }
+    /// Whether the just-stepped frame needs a post-step Metal `COPY_SRC` upgrade.
+    #[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple"))]
+    fn needs_copy_src_upgrade(&self) -> bool { false }
+    /// Upgrades a Metal surface to include `COPY_SRC` after dropping the previous drawable.
+    #[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple"))]
+    fn upgrade_copy_src(&mut self) -> bool { true }
+    /// Records the presented frame's Metal `COPY_SRC` usage for idle downgrade cooldown.
+    #[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple"))]
+    fn settle_copy_src(&mut self) {}
 }
 
 struct EmbedFrameHost<'a, E: EmbedSurface> {
@@ -127,6 +139,10 @@ impl<E: EmbedSurface> FrameHost for EmbedFrameHost<'_, E> {
 
     #[inline]
     fn acquire(&mut self) -> Acquire<Self::Drawable> {
+        #[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple"))]
+        if !self.surface.sync_copy_src_before_acquire() {
+            return Acquire::Missed(Missed::Unconfigured);
+        }
         self.surface.acquire()
     }
 
@@ -152,20 +168,25 @@ impl<E: EmbedSurface> FrameHost for EmbedFrameHost<'_, E> {
     #[inline]
     fn post_step_check(&mut self, _info: &mut StepInfo) -> PostStepCheck {
         if self.needs_reblend() {
-            PostStepCheck::Reacquire(ReacquireReason::Reblend)
-        } else {
-            PostStepCheck::Keep
+            return PostStepCheck::Reacquire(ReacquireReason::Reblend);
         }
+        #[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple"))]
+        if self.surface.needs_copy_src_upgrade() {
+            return PostStepCheck::Reacquire(ReacquireReason::SurfaceUsage);
+        }
+        PostStepCheck::Keep
     }
 
     #[inline]
     fn prepare_reacquire(&mut self, reason: ReacquireReason, _info: &mut StepInfo) -> bool {
         match reason {
             ReacquireReason::Reblend => self.surface.reblend(),
-            #[cfg(any(test, target_os = "macos"))]
+            #[cfg(any(test, target_os = "macos", all(target_os = "windows", feature = "windows-system-material")))]
             ReacquireReason::NativeMaterials => true,
             #[cfg(not(target_arch = "wasm32"))]
             ReacquireReason::ContentResize => true,
+            #[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple"))]
+            ReacquireReason::SurfaceUsage => self.surface.upgrade_copy_src(),
         }
     }
 
@@ -210,6 +231,8 @@ impl<E: EmbedSurface> FrameHost for EmbedFrameHost<'_, E> {
     fn settle(&mut self, submitted: Instant, info: &StepInfo) {
         let t0 = self.t0.unwrap_or(submitted);
         self.surface.surface_health_mut().step(EmbedSurfaceEvent::Presented);
+        #[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple"))]
+        self.surface.settle_copy_src();
         let (_, rt) = self.surface.clock_and_rt_mut();
         self.summary = frame_summary_presented(rt, submitted, t0, info.animating);
     }
@@ -257,7 +280,7 @@ pub(crate) fn flush_requests_with(rt: &mut RuntimeCore, app: &mut dyn AppDriver,
         rt.cancel_non_text_popups(app);
     }
     if !rt.host.file_dialogs {
-        rt.refuse_file_dialog("native file dialogs are unsupported in embedded views");
+        rt.refuse_file_dialog_unsupported("native file dialogs are unsupported in embedded views");
     }
     if !rt.host.share_sheets {
         rt.refuse_share("share sheets are unsupported in embedded views");
@@ -382,6 +405,225 @@ pub(crate) fn wake_after_secs(rt: &RuntimeCore) -> Option<f64> {
         let elapsed = rt.wall_start?.elapsed().as_secs_f64();
         Some((d - elapsed).max(0.0))
     })
+}
+
+/// Target metadata used by [`EmbedDamage::prepare`] to plan and arm retained partial redraw.
+#[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple", target_os = "android"))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EmbedDamageTarget {
+    pub(crate) size: (u32, u32),
+    pub(crate) format: wgpu::TextureFormat,
+    pub(crate) usage: wgpu::TextureUsages,
+    pub(crate) swap: u64,
+    pub(crate) has_compositor: bool,
+    pub(crate) has_alpha: bool,
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "android"))]
+impl EmbedDamageTarget {
+    /// Builds target metadata directly from an attached swapchain `surface` and `config`.
+    #[inline]
+    pub(crate) fn for_surface(
+        surface: &wgpu::Surface<'_>,
+        config: &wgpu::SurfaceConfiguration,
+        has_compositor: bool,
+        has_alpha: bool,
+    ) -> Self {
+        Self {
+            size: (config.width, config.height),
+            format: config.format,
+            usage: config.usage,
+            swap: crate::window::surface_generation(surface),
+            has_compositor,
+            has_alpha,
+        }
+    }
+}
+
+/// Per-renderer partial-damage tracker shared by embedded [`super::embed::LayerHost`] surfaces
+/// (iOS, macOS, Android embedders) and stacked Android `AndroidSurface` pages.
+#[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple", target_os = "android"))]
+#[derive(Default)]
+pub(crate) struct EmbedDamage {
+    damage: crate::window::damage::Damage,
+    armed: bool,
+    pending: bool,
+    #[cfg(test)]
+    last_drawn: Option<Result<crate::render::KeptDraw, &'static str>>,
+}
+
+#[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple", target_os = "android"))]
+impl EmbedDamage {
+    /// Drops the tracked baseline so the next frame draws whole. Leaves `pending` set if a prior
+    /// frame panicked before [`Self::finish`] so the next [`Self::prepare`] still drains
+    /// `renderer.damage_drawn()`.
+    #[inline]
+    pub(crate) fn reset(&mut self) {
+        self.damage.reset();
+        self.armed = false;
+    }
+
+    /// Samples dirty image pages before GPU upload clears them, prepares GPU resources, and plans
+    /// and arms culled retained partial redraw for `target`.
+    ///
+    /// Restores via `copy_texture_to_texture` when `damage_restore_via_copy` allows it and via
+    /// the fullscreen exact-texel `Blit` render pass otherwise (preserving `framebufferOnly = YES`
+    /// / AFBC on Metal when no drawable `COPY_SRC` is needed). Falls back to a whole frame on
+    /// frame 1, resize/scale/swap-chain change, glyph atlas reset or refill, dirty image pages,
+    /// active `AlphaSurface`, or custom compositor.
+    pub(crate) fn prepare(
+        &mut self,
+        renderer: &mut crate::render::Renderer,
+        gpu: &crate::render::Gpu,
+        rt: &mut RuntimeCore,
+        target: EmbedDamageTarget,
+    ) {
+        if std::mem::replace(&mut self.pending, false) {
+            renderer.damage_drawn().ok();
+            self.reset();
+        }
+        self.pending = true;
+        let images_changed = rt.images.pages.iter().any(|p| p.dirty.is_some());
+        host_step::prepare_gpu_resources(renderer, gpu, rt, target.size, true);
+        renderer.next_instances(rt.paint_count(), None);
+        renderer.arm_for_compositor(false);
+        let in_place = !target.has_alpha && !images_changed && !target.has_compositor;
+        let clear = rt.clear_color();
+        let atlas = crate::window::damage::GlyphAtlas::of(&rt.text.atlas);
+        let copy_dst = crate::render::damage_restore_via_copy(target.usage, gpu.backend());
+        self.armed = match self.damage.plan(&rt.instances, target.size, clear, target.swap, atlas, in_place) {
+            crate::window::damage::Plan::All(_) => false,
+            crate::window::damage::Plan::Part { draw, .. } => {
+                renderer.arm_damage_culled(
+                    &gpu.device,
+                    &gpu.queue,
+                    &rt.instances,
+                    &draw,
+                    clear,
+                    target.size,
+                    target.format,
+                    copy_dst,
+                );
+                true
+            }
+        };
+    }
+
+    /// Consumes `renderer.damage_drawn()` after every rendered frame (including custom compositor
+    /// frames) so an unarmed or whole-drawn frame leaves the kept texture behind, and any hazard
+    /// abort while armed resets `Damage`.
+    pub(crate) fn finish(&mut self, renderer: &crate::render::Renderer) {
+        self.pending = false;
+        let was_armed = std::mem::replace(&mut self.armed, false);
+        let drawn = renderer.damage_drawn();
+        if was_armed && drawn.is_err() {
+            self.damage.reset();
+        }
+        #[cfg(test)]
+        {
+            self.last_drawn = Some(drawn);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_armed(&self) -> bool {
+        self.armed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_drawn(&self) -> Option<Result<crate::render::KeptDraw, &'static str>> {
+        self.last_drawn
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+pub(super) fn sync_embed_copy_src(
+    gpu: &crate::render::Gpu,
+    attached: Option<(&wgpu::Surface<'_>, &mut wgpu::SurfaceConfiguration, &mut crate::window::MetalCopySrc)>,
+    damage: &mut EmbedDamage,
+    instances: &[crate::render::Instance],
+    has_compositor: bool,
+) -> bool {
+    let Some((surface, config, copy_src)) = attached else { return true };
+    let size = (config.width, config.height);
+    match crate::window::sync_metal_copy_src_before_acquire(
+        surface,
+        gpu,
+        config,
+        copy_src,
+        || crate::window::frame_needs_drawable_copy_src(instances, size, has_compositor, false, false),
+        None,
+    ) {
+        Ok(reconfigured) => {
+            if reconfigured {
+                damage.reset();
+            }
+            true
+        }
+        Err(error) => {
+            eprintln!("rune: embedded layer surface refused COPY_SRC reconfiguration: {error}");
+            false
+        }
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+pub(super) fn embed_needs_copy_src_upgrade(
+    gpu: &crate::render::Gpu,
+    attached: Option<(&wgpu::SurfaceConfiguration, crate::window::MetalCopySrc)>,
+    instances: &[crate::render::Instance],
+    has_compositor: bool,
+) -> bool {
+    let Some((config, copy_src)) = attached else { return false };
+    gpu.backend() == wgpu::Backend::Metal
+        && copy_src.needs_post_step_check()
+        && crate::window::frame_needs_drawable_copy_src(
+            instances,
+            (config.width, config.height),
+            has_compositor,
+            false,
+            false,
+        )
+}
+
+#[cfg(target_vendor = "apple")]
+pub(super) fn upgrade_embed_copy_src(
+    gpu: &crate::render::Gpu,
+    attached: Option<(&wgpu::Surface<'_>, &mut wgpu::SurfaceConfiguration, &mut crate::window::MetalCopySrc)>,
+    damage: &mut EmbedDamage,
+) -> bool {
+    let Some((surface, config, copy_src)) = attached else { return false };
+    match crate::window::upgrade_metal_copy_src(surface, gpu, config, copy_src, None) {
+        Ok(reconfigured) => {
+            if reconfigured {
+                damage.reset();
+            }
+            true
+        }
+        Err(error) => {
+            eprintln!("rune: embedded layer surface refused COPY_SRC upgrade: {error}");
+            false
+        }
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+pub(super) fn settle_embed_copy_src(
+    attached: Option<(&wgpu::SurfaceConfiguration, &mut crate::window::MetalCopySrc)>,
+    instances: &[crate::render::Instance],
+    has_compositor: bool,
+) {
+    let Some((config, copy_src)) = attached else { return };
+    if copy_src.tracks_presented() {
+        let used = crate::window::frame_needs_drawable_copy_src(
+            instances,
+            (config.width, config.height),
+            has_compositor,
+            false,
+            false,
+        );
+        copy_src.note_presented(used);
+    }
 }
 
 #[cfg(test)]

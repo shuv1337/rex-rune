@@ -35,6 +35,8 @@ pub(in crate::runtime) enum Action {
     DrawnLayout(String, [f32; 4], bool),
     /// `El::on_visible`: the element came on screen or left it.
     Visible(String, bool),
+    /// `El::on_intersection`: the element crossed a configured ratio threshold.
+    Intersection(String, crate::IntersectionEntry),
     Press(String, crate::PointerButton, bool, Option<PointerEvent>), // true for a touch tap
     DoublePress(String, bool, Option<PointerEvent>), // true for a touch double tap
     /// `El::on_middle_press`.
@@ -327,7 +329,7 @@ impl RuntimeCore {
             }
             Action::ScreenLayout(path, rect) => {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_screen_layout.clone()) else { return false };
-                f(app.states(), rect);
+                f(app.states(), rect, one);
                 true
             }
             Action::DrawnLayout(path, rect, _) => {
@@ -338,6 +340,11 @@ impl RuntimeCore {
             Action::Visible(path, on) => {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_visible.clone()) else { return false };
                 f(app.states(), on, one);
+                true
+            }
+            Action::Intersection(path, entry) => {
+                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_intersection.as_ref().map(|o| o.handler.clone())) else { return false };
+                f(app.states(), entry, one);
                 true
             }
             Action::Hover(path) => {
@@ -491,7 +498,7 @@ impl RuntimeCore {
                     self.kbd.note_key_consumed(false);
                     return false;
                 }
-                if ! matches!(ev.key, crate::Key::Modifier { .. }) { self.note_key_down(app, repeat); }
+                if !matches!(ev.key, crate::Key::Modifier { .. }) { self.note_key_down(app, None, Some(&ev.key), repeat); }
                 let outcome = if stage { self.route_stage_key(app, &ev, one) } else { self.route_key(app, &ev, repeat, one) };
                 self.kbd.note_key_consumed(outcome.consumed());
                 outcome.commits()

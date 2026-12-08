@@ -29,7 +29,7 @@ use super::keys::MappedKey;
 use super::lifecycle;
 
 
-use super::picker::{self, IosPickRequest};
+use super::picker::{self, IosModalPick};
 use super::text::session::{self as text_session, SessionSnapshot};
 
 #[inline]
@@ -61,6 +61,8 @@ pub(super) trait IosApp {
     fn set_dark(&mut self, dark: bool);
     fn set_accent(&mut self, accent: SystemAccent);
     fn set_reduced_motion(&mut self, reduced: bool);
+    fn set_increased_contrast(&mut self, increased: bool);
+    fn set_reduced_transparency(&mut self, reduced: bool);
     fn set_text_scale(&mut self, scale: f32);
     fn set_safe_area(&mut self, insets: [f32; 4]);
     fn set_keyboard_inset(&mut self, points: f32);
@@ -98,7 +100,7 @@ pub(super) trait IosApp {
     fn runtime_core_mut(&mut self) -> Option<(&mut RuntimeCore, &str)>;
     #[cfg(feature = "accessibility")]
     fn send_escape(&mut self) -> bool;
-    fn take_file_dialog(&mut self) -> Option<IosPickRequest>;
+    fn take_file_dialog(&mut self) -> Option<IosModalPick>;
     fn answer_file_dialog(&mut self, id: u64, outcome: DialogOutcome);
     fn cancel_file_dialogs(&mut self);
     fn take_share(&mut self, waker: Waker) -> Option<crate::share::Shown>;
@@ -117,6 +119,7 @@ pub(super) struct BoxedApp<S: 'static> {
     host: Option<LayerHost<S>>,
     shared: Arc<Shared<S>>,
     color_scheme: ColorScheme,
+    wide_color: bool,
     compositor: Option<Box<dyn Compositor<S>>>,
     on_window: Option<crate::app::OnWindow>,
     on_window_released: Option<crate::app::OnWindow>,
@@ -134,6 +137,8 @@ pub(super) struct BoxedApp<S: 'static> {
     system_dark: bool,
     accent: SystemAccent,
     reduced_motion: bool,
+    increased_contrast: bool,
+    reduced_transparency: bool,
     text_scale: f32,
     safe_area: [f32; 4],
     keyboard_inset: f32,
@@ -147,6 +152,7 @@ impl<S: 'static> BoxedApp<S> {
         let incoming = crate::open_url::incoming::listen(&app);
         let remote_notifications = RemoteNotificationHost::from_app(&mut app);
         let color_scheme = app.color_scheme;
+        let wide_color = app.wide_color;
         let compositor = app.compositor.take();
         let on_window = app.on_window.take();
         let on_window_released = app.on_window_released.take();
@@ -167,6 +173,7 @@ impl<S: 'static> BoxedApp<S> {
             host: None,
             shared,
             color_scheme,
+            wide_color,
             compositor,
             on_window,
             on_window_released,
@@ -184,6 +191,8 @@ impl<S: 'static> BoxedApp<S> {
             system_dark: true,
             accent: SystemAccent::DEFAULT,
             reduced_motion: false,
+            increased_contrast: false,
+            reduced_transparency: false,
             text_scale: lifecycle::DEFAULT_TEXT_SCALE,
             safe_area: [0.0; 4],
             keyboard_inset: 0.0,
@@ -203,6 +212,8 @@ impl<S: 'static> BoxedApp<S> {
             rt.set_system_dark(dark);
             rt.set_system_accent(self.accent);
             rt.set_system_reduced_motion(self.reduced_motion);
+            rt.set_system_increased_contrast(self.increased_contrast);
+            rt.set_system_reduced_transparency(self.reduced_transparency);
             rt.set_system_text_scale(self.text_scale);
             rt.set_safe_area(self.safe_area);
             rt.set_keyboard_inset(self.keyboard_inset);
@@ -269,7 +280,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         let eff_dark = effective_dark(self.color_scheme, dark);
         // SAFETY: caller guarantees `layer` is a valid live `CAMetalLayer` pointer.
         let mut host = unsafe {
-            LayerHost::from_core_animation_layer_configured(
+            LayerHost::from_core_animation_layer_configured_with(
                 layer,
                 &pending.spec,
                 pending.state,
@@ -278,6 +289,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
                 eff_dark,
                 wake,
                 Some(pending.runtime_config),
+                self.wide_color,
             )
         }?
         .with_system_clipboard();
@@ -337,6 +349,20 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         self.reduced_motion = reduced;
         if let Some(host) = &mut self.host {
             host.runtime_mut().set_system_reduced_motion(reduced);
+        }
+    }
+
+    fn set_increased_contrast(&mut self, increased: bool) {
+        self.increased_contrast = increased;
+        if let Some(host) = &mut self.host {
+            host.runtime_mut().set_system_increased_contrast(increased);
+        }
+    }
+
+    fn set_reduced_transparency(&mut self, reduced: bool) {
+        self.reduced_transparency = reduced;
+        if let Some(host) = &mut self.host {
+            host.runtime_mut().set_system_reduced_transparency(reduced);
         }
     }
 
@@ -609,9 +635,9 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         true
     }
 
-    fn take_file_dialog(&mut self) -> Option<IosPickRequest> {
+    fn take_file_dialog(&mut self) -> Option<IosModalPick> {
         let host = self.host.as_mut()?;
-        picker::take_pick(host.runtime_mut().core_mut())
+        picker::take_modal_pick(host.runtime_mut().core_mut())
     }
 
     fn answer_file_dialog(&mut self, id: u64, outcome: DialogOutcome) {

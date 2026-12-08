@@ -3,7 +3,7 @@
 use crate::cold::Empty;
 use crate::el::{
     A11yActionFn, AnyPressFn, AtBottomFn, Cursor, DragEndFn, DragFn, DragOutFn, DropSpec, InputKeyFn, LanguagesFn,
-    LayoutFn, LayoutTxFn, ModalSpec, PasteFn, PointerFn, PointerMotionFn, PressFn, ScrollOffsetFn, SelectionChangeFn,
+    LayoutTxFn, ModalSpec, PasteFn, PointerFn, PointerMotionFn, PressFn, ScrollOffsetFn, SelectionChangeFn,
     SelectionCopy, VirtualDocumentCopy, VisibleRowsFn, WindowFocusFn,
 };
 
@@ -13,6 +13,29 @@ pub(crate) struct CustomA11yAction {
     pub id: String,
     pub label: String,
     pub handler: PressFn,
+}
+
+/// Normalized configuration and callback for [`crate::El::on_intersection`], stored behind
+/// `Option<Box<_>>` inside `Cold<Handlers>` so elements without one pay one pointer.
+#[derive(Clone)]
+pub(crate) struct IntersectionObserver {
+    pub root: Option<std::rc::Rc<str>>,
+    pub root_margin: [f32; 4],
+    pub thresholds: std::rc::Rc<[f32]>,
+    pub handler: crate::el::layout_watch::IntersectionFn,
+}
+
+impl IntersectionObserver {
+    pub(crate) fn same_spec(&self, other: &Self) -> bool {
+        self.root == other.root
+            && self.root_margin.iter().zip(other.root_margin.iter()).all(|(a, b)| a.to_bits() == b.to_bits())
+            && self.thresholds.len() == other.thresholds.len()
+            && self.thresholds.iter().zip(other.thresholds.iter()).all(|(a, b)| a.to_bits() == b.to_bits())
+    }
+
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        self.same_spec(other) && std::rc::Rc::ptr_eq(&self.handler, &other.handler)
+    }
 }
 
 /// How [`crate::El::on_far_from_bottom_if`] and [`crate::El::on_scroll_tail_gap_if`] resolve their
@@ -67,6 +90,8 @@ pub(crate) struct Handlers {
     pub hover_delay: [f32; 2],
     /// `El::hover_tracks_bounds`.
     pub hover_tracks_bounds: bool,
+    /// `El::wheel_passes_below`.
+    pub wheel_passes_below: bool,
     pub on_pointer_move: Option<PointerFn>,
     /// `El::pointer_lock`: declarative relative mouse-look capture.
     pub pointer_lock: Option<PointerMotionFn>,
@@ -99,10 +124,12 @@ pub(crate) struct Handlers {
     pub on_far_from_bottom: Option<(f32, FarFromBottomBasis, AtBottomFn)>,
     pub on_visible_rows: Option<VisibleRowsFn>,
     pub on_layout: Option<LayoutTxFn>,
-    pub on_screen_layout: Option<LayoutFn>,
+    pub on_screen_layout: Option<LayoutTxFn>,
     pub on_drawn_layout: Option<LayoutTxFn>,
     /// `El::on_visible`: the element came on screen (`true`) or left it.
     pub on_visible: Option<WindowFocusFn>,
+    /// `El::on_intersection`: configurable intersection observer (boxed so unused elements pay 8 bytes).
+    pub on_intersection: Option<Box<IntersectionObserver>>,
     /// `El::on_mount`: runs once when this element mounts, in the same frame before drawing.
     pub on_mount: Option<PressFn>,
     /// `El::drawn_rect_into`: where each frame draws the element.
@@ -219,6 +246,7 @@ impl Empty for Handlers {
         on_focus_within_change: None,
         hover_delay: [0.0; 2],
         hover_tracks_bounds: false,
+        wheel_passes_below: false,
         on_pointer_move: None,
         pointer_lock: None,
         gestures: None,
@@ -244,6 +272,7 @@ impl Empty for Handlers {
         on_screen_layout: None,
         on_drawn_layout: None,
         on_visible: None,
+        on_intersection: None,
         on_mount: None,
         drawn_rect: None,
         on_scroll_offset: None,

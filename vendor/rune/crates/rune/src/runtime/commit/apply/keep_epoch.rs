@@ -101,7 +101,7 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
         positioned, links, helps, on_link, on_link_secondary, on_link_hover, link_cursor, advance_in,
         caret, caret_style, selection, selection_style, uncopied, copy_breaks, copy_prefix, rings, span_radius,
         text_indent, hanging_indent, line_layouts, align_y, fade_em, middle_truncate, strikes, double_strikes,
-        double_underlines, overlines, span_boxes, no_wrap_ranges, case_ranges, concealed, replacements, source_uncopied,
+        double_underlines, overlines, span_boxes, no_wrap_ranges, case_ranges, concealed, replacements, source_uncopied, a11y_replacements, source_a11y_replacements,
         span_styles, font_features, mono_tab_columns, line_height_mode, text_columns, inline_boxes, inline_anchors, trailing_last_line, line_widgets,
         highlights, line_fills, blocks, soft_breaks, pills, isolates, pill_colors, rich_style,
         text_stroke, text_shadows, code_block_style, text_gradient, secure_revealed,
@@ -149,6 +149,8 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
         && a.concealed == *concealed
         && a.replacements == *replacements
         && a.source_uncopied == *source_uncopied
+        && a.a11y_replacements == *a11y_replacements
+        && a.source_a11y_replacements == *source_a11y_replacements
         && a.span_styles == *span_styles
         && a.font_features == *font_features
         && a.mono_tab_columns == *mono_tab_columns
@@ -365,11 +367,11 @@ fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crate::cold::Co
         on_a11y_action, custom_a11y_actions, on_paste, on_window_focus, on_spellcheck,
         on_spellcheck_languages, modal, on_escape, key_layer, key_layer_up, menu_bar_key, on_press, on_double_press,
         on_secondary_press, on_middle_press, on_any_press, on_hover, on_hover_change, on_focus_change,
-        on_focus_within_change, hover_delay, hover_tracks_bounds, on_pointer_move, pointer_lock,
+        on_focus_within_change, hover_delay, hover_tracks_bounds, wheel_passes_below, on_pointer_move, pointer_lock,
         gestures, on_drag, drag_out, drag_threshold, touch_at_once, touch_drag_axis, claims_drag_axis,
         edge_drags, press_on_down, control_click_presses, on_drag_start, on_drag_end, drop, app_drag, app_drop, on_at_bottom,
         on_growth_settled, on_far_from_bottom, on_visible_rows, on_layout, on_screen_layout,
-        on_drawn_layout, on_visible, on_mount, drawn_rect, on_scroll_offset, selection_copy,
+        on_drawn_layout, on_visible, on_intersection, on_mount, drawn_rect, on_scroll_offset, selection_copy,
         selection_copy_html, virtual_document_copy, on_selection_change, cursor, no_disabled_cursor, press_scale, press_offset, local_only,
         #[cfg(debug_assertions)]
         sites: _,
@@ -403,6 +405,7 @@ fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crate::cold::Co
         && a.on_focus_within_change.is_some() == on_focus_within_change.is_some()
         && a.hover_delay == *hover_delay
         && a.hover_tracks_bounds == *hover_tracks_bounds
+        && a.wheel_passes_below == *wheel_passes_below
         && a.on_pointer_move.is_some() == on_pointer_move.is_some()
         && a.pointer_lock.is_some() == pointer_lock.is_some()
         && same_gestures(&a.gestures, gestures)
@@ -438,6 +441,11 @@ fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crate::cold::Co
         && a.on_screen_layout.is_some() == on_screen_layout.is_some()
         && a.on_drawn_layout.is_some() == on_drawn_layout.is_some()
         && a.on_visible.is_some() == on_visible.is_some()
+        && match (&a.on_intersection, on_intersection) {
+            (None, None) => true,
+            (Some(ia), Some(ib)) => ia.same_spec(ib),
+            _ => false,
+        }
         && a.on_mount.is_some() == on_mount.is_some()
         && match (&a.drawn_rect, drawn_rect) {
             (None, None) => true,

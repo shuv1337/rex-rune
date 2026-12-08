@@ -3,12 +3,14 @@
 use super::*;
 
 impl Host {
-    #[cfg(target_os = "macos")]
-    fn sync_macos_system_dark(&mut self) {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn sync_os_system_dark(&mut self) {
         if self.args.theme.is_some() {
             return;
         }
-        let dark = crate::platform::macos::appearance::reread_system_dark();
+        let Some(dark) = crate::platform::preferences::reread_dark() else {
+            return;
+        };
         let rt = self.app.rt_mut();
         let changed = rt.env.system_dark != dark;
         rt.set_system_dark(dark);
@@ -20,8 +22,8 @@ impl Host {
     pub(in crate::window) fn set_color_scheme(&mut self, scheme: crate::ColorScheme) {
         self.color_scheme = scheme;
         self.app.rt_mut().host.set_color_scheme(scheme);
-        #[cfg(target_os = "macos")]
-        self.sync_macos_system_dark();
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        self.sync_os_system_dark();
         self.apply_window_color_scheme();
     }
 
@@ -121,8 +123,10 @@ impl Host {
         }
     }
 
-    /// Synchronizes the window's OS system backdrop and updates `Cx::window_backdrop()`.
-    /// When `WindowBackdrop::None` has never been activated on this `HWND`, makes zero DWM calls.
+    /// Synchronizes the window's OS system backdrop and Windows non-client rendering policy, and
+    /// updates `Cx::window_backdrop()`. Decorated, opaque, own-frame (`CustomFrame`), shadowed
+    /// (`undecorated_shadow(true)`), and CPU-painted windows with `WindowBackdrop::None` make zero
+    /// DWM calls.
     pub(in crate::window) fn sync_window_backdrop(&mut self, force_reapply: bool) {
         #[cfg(target_os = "windows")]
         {
@@ -139,6 +143,9 @@ impl Host {
                 crate::render::Gpu::dx12_swapchain_kind()
             };
             let transparent = self.options.transparent;
+            let borderless = self.options.borderless;
+            let has_titlebar = self.titlebar.is_some();
+            let undecorated_shadow = self.windows_window.undecorated_shadow.unwrap_or(false);
             let Some(w) = self.win.as_mut() else {
                 let rt = self.app.rt_mut();
                 rt.clear_window_backdrop();
@@ -171,11 +178,17 @@ impl Host {
                 ),
                 device_type,
             };
+            let frame = crate::platform::win32::backdrop::WindowFrameFlags {
+                borderless,
+                own_frame: has_titlebar || w.native.frame.is_some(),
+                undecorated_shadow,
+                is_overlay: false,
+            };
             let supported = crate::platform::win32::backdrop::windows_supported_mask(inputs);
-            let outcome = w.native.backdrop.sync(
+            let outcome = w.native.backdrop.sync_with_frame(
                 hwnd as isize,
                 inputs,
-                false,
+                frame,
                 force_reapply,
                 Some(effective_dark),
                 &mut crate::platform::win32::backdrop::RealBackdropSeam,
@@ -304,15 +317,66 @@ impl Host {
         }
     }
 
+    /// Synchronises the window's detected horizontal LCD subpixel order when an LCD smoothing mode
+    /// is requested and host preferences are respected. Does nothing for grayscale modes or when an
+    /// explicit `SubpixelOrder` override is active.
+    #[cfg_attr(target_os = "windows", allow(unsafe_code))]
+    pub(in crate::window) fn sync_subpixel_order(&mut self) {
+        if !self.app.rt().text.respect_user_font_smoothing() || !self.app.rt().text.atlas.lcd_wanted {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        let detected = {
+            let hmonitor = self.win.as_ref().and_then(|w| crate::platform::win32::hwnd(&w.window)).map(|hwnd| {
+                // SAFETY: `hwnd` came from a live winit window; `MonitorFromWindow` is a read-only
+                // Win32 query returning the nearest monitor handle (or null).
+                unsafe {
+                    windows_sys::Win32::Graphics::Gdi::MonitorFromWindow(
+                        hwnd,
+                        windows_sys::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
+                    ) as isize
+                }
+            });
+            hmonitor
+                .and_then(crate::text::subpixel::detect_windows_monitor)
+                .unwrap_or_else(crate::text::subpixel::refresh_system_order)
+        };
+        #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+        let detected = {
+            #[cfg(x11)]
+            let x11_order = (!self.wayland)
+                .then(|| self.win.as_ref().and_then(|w| crate::platform::x11::window_ids(&w.window)))
+                .flatten()
+                .and_then(|(_, screen)| crate::platform::x11::query::subpixel_order(screen));
+            #[cfg(not(x11))]
+            let x11_order: Option<crate::text::SubpixelOrder> = None;
+            x11_order.unwrap_or_else(crate::text::subpixel::system_order)
+        };
+        #[cfg(any(target_os = "windows", all(unix, not(target_vendor = "apple"), not(target_os = "android"))))]
+        if self.app.rt_mut().set_detected_subpixel_order(detected)
+            && let Some(w) = &self.win
+        {
+            w.request_redraw();
+        }
+    }
+
+    pub(in crate::window) fn sync_app_color_scheme(&mut self) {
+        #[cfg(target_os = "windows")]
+        self.sync_os_system_dark();
+        self.apply_window_color_scheme();
+    }
+
     pub(in crate::window) fn set_app_color_scheme(&mut self, scheme: crate::ColorScheme) {
         crate::window::set_app_color_scheme_state(scheme);
         #[cfg(target_os = "macos")]
         {
             crate::platform::macos::appearance::set_app_appearance(scheme);
-            self.sync_macos_system_dark();
+            self.sync_os_system_dark();
         }
         #[cfg(not(target_os = "macos"))]
         {
+            #[cfg(target_os = "windows")]
+            self.sync_os_system_dark();
             self.apply_window_color_scheme();
             self.native_handle.send(|_| crate::window::WakeEvent::AppColorScheme);
         }

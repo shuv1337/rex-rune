@@ -755,14 +755,14 @@ impl RuntimeCore {
                 rot_in_layer,
                 rot_eligible,
                 caret,
-                shown: if !turned && !pinh.in_cache() { [content_clip[1].max(vp[1] - m), content_clip[3].min(vp[3] + m)] } else { [content_clip[1], content_clip[3]] },
-                shown_x: if !turned && !pinh.in_cache() { [content_clip[0].max(vp[0] - m), content_clip[2].min(vp[2] + m)] } else { [content_clip[0], content_clip[2]] },
+                shown: if !turned && !in_cache { [content_clip[1].max(vp[1] - m), content_clip[3].min(vp[3] + m)] } else { [content_clip[1], content_clip[3]] },
+                shown_x: if !turned && !in_cache { [content_clip[0].max(vp[0] - m), content_clip[2].min(vp[2] + m)] } else { [content_clip[0], content_clip[2]] },
             },
             sel_ranges,
             mark_ranges,
             glyph_count,
         );
-        if !recorded_plain_rect && matches!(self.tree.nodes[i].looping.as_ref().map(|l| l.kind), Some(rune_motion::LoopKind::OpacityCycle(_))) {
+        if !recorded_plain_rect && self.wants_leaf_opacity_slot(i) {
             self.maybe_record_leaf_cycle(paint_keep::cycle::LeafCycleInfo {
                 node: i,
                 primitive_start,
@@ -775,7 +775,7 @@ impl RuntimeCore {
                 hairline_alpha,
                 loop_value,
                 has_area,
-                fill_base_a: base[3],
+                fill_base: base,
                 border_base_a: raw_border_a,
                 eligible: leaf_cycle_eligible,
             });

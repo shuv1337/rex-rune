@@ -120,8 +120,7 @@ impl RuntimeCore {
         self.surfaces.clear();
         self.paint.clear_materials();
         self.paint.clear_web_images();
-        self.hit.hits.clear();
-        self.hit.wheel_hits.clear();
+        self.hit.clear_frame_hits();
         self.clear_help_hits();
         self.clear_drop_hits();
         self.motion.reset_loops_active();
@@ -185,7 +184,8 @@ impl RuntimeCore {
         self.begin_versioned_shape_frame();
         self.prepare_dissolve();
 
-        let paint_state_hash = self.prepare_cache_layers(&sel_ranges, &mark_ranges);
+        let default_ring = self.default_ring_owner();
+        let paint_state_hash = self.prepare_cache_layers(&sel_ranges, &mark_ranges, default_ring);
 
         self.place_growth_rows();
         if self.tree.has_above { self.tree.prepare_key_index(self.commit.commit_gen(), 0); }
@@ -193,7 +193,6 @@ impl RuntimeCore {
         let flying = !self.motion.flying.is_empty();
         let tree_order = self.paint.needs_tree_order(&self.tree, &self.scene, flying);
         self.paint.fast.begin_build(tree_order);
-        let default_ring = self.default_ring_owner();
         self.keep_begin(tree_order, vp, default_ring, &sel_ranges, &mark_ranges);
         let active_cache: Option<ActiveCache> = None;
         self.paint.pixel_snap.begin_frame(self.t, [vp[2], vp[3]]);
@@ -458,7 +457,10 @@ impl RuntimeCore {
             if matches!(self.paint.node_image, paint_keep::NodeImage::Unkeepable) {
                 self.paint.fast.had_unkeepable_image = true;
             }
-            self.keep_painted(i, !self.paint.node_animated_icon && own_turn.is_none() && !opens_snap_layer && snap_layer == 0 && !in_cache && !skip_paint && cover.is_none() && !is_flight && !raised, Some(paint_keep::ShiftNode { screen_r, r, rect_pt, m, visible, can_snap, gliding, isolate, unmasked: p.mask.is_none(), hover_owner, effective_opacity }));
+            // Do not keep nodes inside an `El::rotate` layer: `Inh::turn` hashes a per-frame
+            // `turn_scratch` index (not its affine matrix), and `keep_copy` does not restore
+            // `unturned_drawn`. Mirrors `!opens_snap_layer && snap_layer == 0`.
+            self.keep_painted(i, !self.paint.node_animated_icon && own_turn.is_none() && turn_index == 0 && !opens_snap_layer && snap_layer == 0 && !in_cache && !skip_paint && cover.is_none() && !is_flight && !raised, Some(paint_keep::ShiftNode { screen_r, r, rect_pt, m, visible, can_snap, gliding, isolate, unmasked: p.mask.is_none(), hover_owner, effective_opacity }));
     }
 
     #[inline(always)]
@@ -481,6 +483,7 @@ impl RuntimeCore {
         }
         self.keep_close(None, &mut layers, &mut active_cache, &mut glyph_count);
         self.keep_end();
+        self.record_scroll_slots([0.0, 0.0, self.viewport.0 * self.env.scale, self.viewport.1 * self.env.scale]);
         self.prune_versioned_shape_slots();
         self.finish_versioned_shape_frame();
         if self.paint.tracks_native_materials()

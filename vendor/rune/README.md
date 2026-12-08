@@ -1,7 +1,7 @@
 # Vendored Rune
 
 `crates/rune` is [anomalyco/rune](https://github.com/anomalyco/rune) at
-`105be317a92eb1f86e0dbf113ab6a39add1231c7` (MIT, see `LICENSE`). Its `Cargo.toml`
+`ff2c874fcf3a600c0c82181a56566f2c0cd92173` (MIT, see `LICENSE`). Its `Cargo.toml`
 expands inherited package fields and dependencies, pins internal dependencies
 to that revision, and drops the standalone crate's workspace lint reference.
 All other Rune crates and eight of upstream's nine registry patches, `winit`
@@ -67,14 +67,23 @@ desktop's session bus out of reach
 button layout, and an earlier test in the set starts the settings portal
 listener, which stores the desktop's own layout. Unsetting the variable is not
 enough, since zbus then finds the bus under `/run/user/<uid>/bus`. At
-`105be317` all 107 selected tests passed that way, including
+`ff2c874f` all 121 selected tests passed that way, including
 `el::tx::cold_tests::default_tx_is_small_and_boxes_nothing` (400-byte ceiling;
-`Tx` is 368 bytes with the patch, 360 without), and the patched crate checks for
+`Tx` is 376 bytes with the patch, 368 without), and the patched crate checks for
 `wasm32-unknown-unknown` with and without default features. Checking it there
 needs that upstream checkout: alone, `vendor/rune/crates/rune/Cargo.toml` has no
 `[patch]` table and cannot resolve `parley_engine`. With the bus in reach on a desktop holding a
 Close-only layout, that one test passed alone but failed in
 the set, even with one test thread, so keep the bus out.
+
+Rex's [#271](https://github.com/shuv1337/rex-rune/issues/271) (rows a scroll
+brings into view stay missing from the accessibility tree) is still open at
+`ff2c874f`. Upstream's walk cache (`src/a11y/tree/cache.rs`,
+[#4455](https://github.com/anomalyco/rune/pull/4455)) and its focus-only path
+serve only turns that are not scrolled-only; `src/a11y/tree/scroll.rs` and the
+scrolled-only branch of `a11y_update` in `src/a11y/tree.rs` are unchanged, so a
+scrolled-only turn still updates scroll viewports and long fields and skips
+ordinary rows.
 
 ## Local patches
 
@@ -97,6 +106,15 @@ the set, even with one test thread, so keep the bus out.
   adds a `key_on_focused` flag to `Tx`, which takes upstream's last spare
   byte: unpatched `Tx` stays 360 bytes, and the patch's `Option<bool>` now
   rounds it up to 368, still 32 bytes under the guard. The patch is unchanged.
+  Upstream [#4492](https://github.com/anomalyco/rune/pull/4492) (`5c00bd24`)
+  adds an `f64` `t` field to `Tx` for `Tx::t`: unpatched `Tx` grows from 360 to
+  368 bytes and patched `Tx` from 368 to 376, 24 bytes under the guard. The
+  patched `latch.rs` initializer is the same line, now beside upstream's new
+  `t: self.t` and `refresh_tx_focus` call. Upstream
+  [#4497](https://github.com/anomalyco/rune/pull/4497) (`f879114b`) gives
+  Windows the decoupling #4118 gave macOS: `Cx::system_dark` there now reads
+  `AppsUseLightTheme` and ignores a `ColorScheme` override, so the snapshot
+  follows that value too.
 - **Presentation override:** upstream [#2681](https://github.com/anomalyco/rune/pull/2681)
   chooses Mailbox when a frame-callback-paced Wayland surface advertises it,
   including paced overlays, and AutoVsync otherwise by default. Rune's
@@ -128,6 +146,16 @@ the set, even with one test thread, so keep the bus out.
   `Fifo` and `AutoVsync`). It reads the mode the override already wrote into
   the surface configuration, so `RUNE_PRESENT_MODE=fifo` takes part and
   `mailbox` or `immediate` do not; the patch is unchanged.
+  Upstream [#4444](https://github.com/anomalyco/rune/pull/4444) (`d1753411`)
+  passes `App::wide_color` through the Windows CPU-to-GPU handover, so the
+  patched call in `handover/thread.rs` now hands `surface_config_scoped` that
+  `wide_color` instead of `false`, and the patched import in `handover.rs`
+  keeps upstream's new `is_wide_color_config`. Upstream's lazy macOS
+  `COPY_SRC` upgrade ([#4459](https://github.com/anomalyco/rune/pull/4459))
+  reconfigures the existing configuration, so an overridden present mode
+  survives it; the new Linux and Windows `App::ambient_fps` frame cap
+  ([#4442](https://github.com/anomalyco/rune/pull/4442)) never touches the
+  present mode.
 - **IME purpose read-back:** `Runtime::ime_purpose` reports the content purpose
   sent with the frame's `ime_area` (`El::ime_purpose`), beside the public
   `ime_area` field, so Rex's headless tests can check that the terminal caret
@@ -142,13 +170,21 @@ the set, even with one test thread, so keep the bus out.
   No retries or changes to the Settings portal or notification workers. Files:
   `src/platform/preferences.rs` and its safety comments in `src/platform/text_scale.rs`
   and `src/platform/caret_blink.rs`.
+  Upstream [#4441](https://github.com/anomalyco/rune/pull/4441) (`65ce6bcc`)
+  adds an off-portal fallback read of GNOME's `button-layout` for Rune's own
+  frame (`src/window/titlebar/linux.rs`), which goes through the same
+  `with_gsettings` and so through the guard; Rex draws its own window buttons
+  and still reads `button-layout` through `rune::desktop_setting`.
   Upstream's `leave_preferences_to_app()` skips these reads
   altogether, but with them the desktop's appearance, contrast, text scale and
   blink rate that Rex follows, so Rex does not call it and the guard stays.
 - **Native titlebar interactions (partly upstream):** top-level mouse moves
   handled by Rune outside macOS still wait for travel of more than 3 pt on
-  either axis. The patched test in `src/window/host/draw_tests.rs` checks
-  that 3 pt emits no drag and 4 pt emits one. Upstream's press state machine
+  either axis. Upstream [#4439](https://github.com/anomalyco/rune/pull/4439)
+  (`65d0a2bb`) adds the press's touch modality to the double-click pairing;
+  touch presses are still never deferred, so the patch is unchanged. The
+  patched test in `src/window/host/draw_tests.rs` checks that 3 pt emits no
+  drag and 4 pt emits one. Upstream's press state machine
   now handles release, focus loss and double-click pairing. AppKit still starts
   moves on mouse-down; touch, Windows non-client hit testing and native edge
   resizing keep upstream policy. The implementation is in `src/runtime/input/titlebar.rs`

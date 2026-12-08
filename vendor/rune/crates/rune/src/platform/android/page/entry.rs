@@ -11,6 +11,8 @@ use crate::el::{Shell, Tx};
 #[cfg(target_os = "android")]
 use crate::frame::clock::FrameClock;
 #[cfg(target_os = "android")]
+use crate::platform::embed_frame::EmbedDamage;
+#[cfg(target_os = "android")]
 use crate::render::Renderer;
 use crate::runtime::{
     Env, HostRuntime, SharedState, SharedWindowDefaults, Waker, shared_runtime_for_spec,
@@ -34,6 +36,8 @@ pub(crate) struct StackEnv {
     pub(crate) keyboard_inset: f32,
     pub(crate) display_features: Option<Rc<[crate::DisplayFeature]>>,
     pub(crate) touch_long_press: Option<f64>,
+    pub(crate) accent: crate::SystemAccent,
+    pub(crate) reduced_transparency: bool,
 }
 
 impl Default for StackEnv {
@@ -46,6 +50,8 @@ impl Default for StackEnv {
             keyboard_inset: 0.0,
             display_features: None,
             touch_long_press: None,
+            accent: crate::SystemAccent::DEFAULT,
+            reduced_transparency: false,
         }
     }
 }
@@ -141,6 +147,8 @@ impl PageEntry {
             #[cfg(target_os = "android")]
             renderer: None,
             #[cfg(target_os = "android")]
+            damage: EmbedDamage::default(),
+            #[cfg(target_os = "android")]
             renderer_generation: 0,
             focused: false,
             _incoming: incoming,
@@ -203,6 +211,8 @@ impl PageEntry {
             #[cfg(target_os = "android")]
             renderer: None,
             #[cfg(target_os = "android")]
+            damage: EmbedDamage::default(),
+            #[cfg(target_os = "android")]
             renderer_generation: 0,
             focused: false,
             _incoming: crate::open_url::incoming::Listeners::default(),
@@ -256,6 +266,8 @@ pub(super) struct TypedPage<S: 'static> {
     pub(super) clock: Option<FrameClock>,
     #[cfg(target_os = "android")]
     pub(super) renderer: Option<Renderer>,
+    #[cfg(target_os = "android")]
+    pub(super) damage: EmbedDamage,
     #[cfg(target_os = "android")]
     pub(super) renderer_generation: u64,
     focused: bool,
@@ -373,6 +385,8 @@ impl<S: 'static> TypedPage<S> {
         if let Some(secs) = env.touch_long_press {
             core.set_touch_long_press(secs);
         }
+        core.set_system_accent(env.accent);
+        core.set_system_reduced_transparency(env.reduced_transparency);
         if self.compositor.is_some() {
             core.track_marks = true;
         }
@@ -387,12 +401,18 @@ impl<S: 'static> TypedPage<S> {
         let dark = effective_dark(self.color_scheme, env.dark);
         if let Some(rt) = &mut self.rt {
             let core = rt.core_mut();
+            #[cfg(target_os = "android")]
+            if core.env.scale.to_bits() != env.scale.to_bits() {
+                self.damage.reset();
+            }
             core.set_viewport(env.viewport, env.scale);
             core.set_system_dark(dark);
             core.set_safe_area(env.safe_area);
             core.set_keyboard_inset(env.keyboard_inset);
             core.set_display_features(env.display_features.as_deref().unwrap_or(&[]).iter().copied());
             core.set_touch_long_press(env.touch_long_press.unwrap_or(0.0));
+            core.set_system_accent(env.accent);
+            core.set_system_reduced_transparency(env.reduced_transparency);
         }
         self.handle.set_non_winit_scale(Some(f64::from(env.scale)));
     }
@@ -436,6 +456,14 @@ impl<S: 'static> TypedPage<S> {
         }
     }
 
+    #[cfg(target_os = "android")]
+    fn release_hidden_damage(&mut self) {
+        self.damage.reset();
+        if let Some(renderer) = &mut self.renderer {
+            renderer.release_damage_retained();
+        }
+    }
+
     pub(super) fn set_active_inner(
         &mut self,
         active: bool,
@@ -446,6 +474,10 @@ impl<S: 'static> TypedPage<S> {
     ) {
         let visible = active && host_visible;
         let focused = active && host_focused;
+        #[cfg(target_os = "android")]
+        if !visible {
+            self.release_hidden_damage();
+        }
         self.shared.set_visible(visible);
         if active {
             self.ensure_runtime_inner(env.clone(), wake);
@@ -485,6 +517,10 @@ impl<S: 'static> TypedPage<S> {
     }
 
     pub(super) fn set_host_visible_inner(&mut self, visible: bool) {
+        #[cfg(target_os = "android")]
+        if !visible {
+            self.release_hidden_damage();
+        }
         self.shared.set_visible(visible);
         if let Some(rt) = &mut self.rt {
             rt.with_driver(&mut |core, app| {
@@ -506,6 +542,8 @@ impl<S: 'static> TypedPage<S> {
     }
 
     pub(super) fn mark_closed_inner(&mut self) {
+        #[cfg(target_os = "android")]
+        self.release_hidden_damage();
         self.notify_released();
         self.ready_notified = false;
         self.handle.set_ready(false);

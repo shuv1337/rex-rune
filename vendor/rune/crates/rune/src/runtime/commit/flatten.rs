@@ -120,6 +120,8 @@ fn live_text_conflict(t: &TextSpec, input: Option<&InputSpec>) -> Option<&'stati
         Some("it has soft line breaks")
     } else if !t.cold.uncopied.is_empty() {
         Some("it has `.uncopied(..)` ranges")
+    } else if !t.cold.a11y_replacements.is_empty() {
+        Some("it has `.a11y_replace(..)` or `.a11y_exclude(..)` ranges")
     } else if t.cold.trailing_last_line.is_some() {
         Some("it has `.trailing_on_last_line(..)`")
     } else if !t.cold.line_widgets.is_empty() {
@@ -555,6 +557,46 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     } else {
         0
     };
+    if parent.is_some()
+        && let Some(c) = el.as_el().cold.get()
+        && !c.live.is_empty()
+    {
+        let mut live_w: Option<Dimension> = None;
+        let mut live_h: Option<Dimension> = None;
+        let prev_old = (t.memo_ctx.committing && !t.memo_ctx.lands)
+            .then(|| t.memo_ctx.old_node_index.get(&id).copied())
+            .flatten()
+            .filter(|&oi| oi < t.memo_ctx.old_present_len && oi < t.memo_ctx.old_nodes.len())
+            .map(|oi| &t.memo_ctx.old_nodes[oi])
+            .filter(|old| !old.is_moved_stub() && old.id == id);
+        for b in &c.live {
+            let is_height = match b.property {
+                crate::live::Property::Width => false,
+                crate::live::Property::Height => true,
+                _ => continue,
+            };
+            // Keep an in-flight smoothed spring's last laid-out Taffy length across unrelated commits
+            // (and debug live_only checks) instead of jumping to its resting target.
+            let dim = if b.enter.is_some()
+                && let Some(old) = prev_old
+                && old.cold.get().is_some_and(|oc| {
+                    oc.live.iter().any(|pb| pb.property == b.property && std::sync::Arc::ptr_eq(&pb.source, &b.source))
+                })
+            {
+                let sz = t.taffy.style(old.taffy).size();
+                Some(if is_height { sz.height } else { sz.width })
+            } else {
+                let raw = match t.memo_ctx.live_clock {
+                    Some((clock, now)) => Some(b.peek_f32_at(clock, now)),
+                    None => b.peek_f32(),
+                };
+                raw.and_then(super::live_size::sanitize_live_size).map(length)
+            };
+            if is_height { live_h = dim; } else { live_w = dim; }
+        }
+        if let Some(w) = live_w { el.style_mut(&mut s).set_width(w); }
+        if let Some(h) = live_h { el.style_mut(&mut s).set_height(h); }
+    }
     let (key, mut handlers, mut text, vis, cold, style, children) = el.finish(s);
     if selection_off { crate::el::apply_selection_off(&mut text, &mut handlers); }
     let extra_children = if let Some(bind) = on_path {

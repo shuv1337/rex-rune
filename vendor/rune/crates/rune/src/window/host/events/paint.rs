@@ -58,6 +58,7 @@ impl Host {
             #[cfg(target_os = "linux")]
             {
                 rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
+                rt.set_system_reduced_transparency(crate::platform::preferences::reduced_transparency());
                 let has_contrast = rt.system_contrast().is_some();
                 rt.set_system_increased_contrast(crate::platform::preferences::increased_contrast_with(has_contrast));
                 rt.double_click_interval = crate::platform::preferences::double_click_interval();
@@ -66,6 +67,9 @@ impl Host {
             if self.args.theme.is_none() && let Some(dark) = self.win.as_ref().and_then(|l| crate::platform::preferences::desktop_dark(&l.window)) {
                 rt.set_system_dark(dark);
             }
+        }
+        if self.app.rt().text.needs_subpixel_detection() {
+            self.sync_subpixel_order();
         }
         #[cfg(target_os = "linux")]
         self.apply_window_color_scheme();

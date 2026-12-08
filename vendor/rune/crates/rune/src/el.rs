@@ -81,17 +81,19 @@ pub(crate) use direction::{DirEffect, DirEvent, Flow, Pin, mirror_anchor, mirror
 pub use drop::{DropDescription, DropDescriptionKind, DropFeedback, DropInfo, FileDragId};
 pub(crate) use drop::{DropHoverFn, DropSpec};
 pub(crate) use focus::{FocusSpec, ModalSpec, PressFocus};
-pub(crate) use handler_set::{CustomA11yAction, FarFromBottomBasis, Handlers};
+pub(crate) use handler_set::{CustomA11yAction, FarFromBottomBasis, Handlers, IntersectionObserver};
 pub use grid::{GridRow, grid};
 pub use handlers::{
-    A11yActionHandler, AcceptsDragHandler, AcceptsPayloadHandler, BoolHandler, Drag, DragHandler,
-    DragPayloadHandler, DragPreviewHandler, DropFileHandlesHandler, DropFilesHandler,
-    DropTextHandler, EditLens, FieldMenuBuildHandler, FieldMenuPickHandler, InputCopyHandler,
-    InputPasteHandler, InputPressHandler, KeyHandler, LayoutHandler, LinkHandler, LinkHoverHandler,
-    LinkSecondaryHandler, MagnifyHandler, PasteContentHandler, PasteHandler, PayloadDragEndHandler,
-    PayloadDragStartHandler, PayloadDropHandler, PayloadHoverHandler, Phase, PhysicalInputHandler,
-    PillPressHandler, PointerEvent, PointerHandler, PointerPress, StepHandler, SwipeEdge,
-    TxHandler, ValueHandler, WheelHandler,
+    A11yActionHandler, AcceptsDragHandler, AcceptsPayloadHandler, AnyPressHandler, BoolHandler,
+    ButtonHandler, Drag, DragEndHandler, DragHandler, DragPayloadHandler, DragPreviewHandler,
+    DropFileHandlesHandler, DropFilesHandler, DropTextHandler, EditLens, FieldMenuBuildHandler,
+    FieldMenuPickHandler, InputCopyHandler, InputPasteHandler, InputPressHandler, KeyHandler,
+    LayoutHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, MagnifyHandler,
+    PasteContentHandler, PasteHandler, PayloadDragEndHandler, PayloadDragStartHandler,
+    PayloadDropHandler, PayloadHoverHandler, Phase, PhysicalInputHandler, PillPressHandler,
+    PointerEvent, PointerHandler, PointerPress, RotateHandler, ScrollBoolHandler,
+    SelectionChangeHandler, SmartMagnifyHandler, SpellcheckLanguagesHandler, StepHandler, SwipeEdge,
+    TxHandler, ValueHandler, VisibleRowsHandler, WheelHandler,
 };
 pub(crate) use handlers::{A11yActionFn, AnyPressFn, DragEndFn, DragFn, DragOutFn, InputKeyFn, PointerFn, PointerMotionFn, PressFn, SetValueFn, StepFn, StepLimitFn, WindowDrag};
 pub use help::{HelpKey, TextHelp};
@@ -120,11 +122,13 @@ pub use shader::MAX_SHADER_UNIFORM_FLOATS;
 pub use shader::ShaderSpec;
 pub use shader::ShaderUniforms;
 pub(crate) use sticky::{Sticky, StickyEdge};
-pub(crate) use text_spec::{Elide, Extract, InlineAnchor, LinkIds, TextCold, TextDir, TextDirEvent, TextFlags, TrailingLastLine, step_text_dir, wipe_links, wipe_string};
+pub(crate) use text_spec::{Elide, Extract, InlineAnchor, LinkIds, TextCold, TextDir, TextDirEvent, TextFlags, TrailingLastLine, sort_dedup_a11y_replacements, step_text_dir, wipe_links, wipe_string};
 pub use text_spec::LineFill;
 pub use text_spec::TextShadow;
 pub use text_spec::TextSpec;
 pub use text_spec::TextStroke;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use tx::PreparedRequest;
 pub(crate) use tx::{Commit, FocusAsk, MenuReturnFocusOp, FullScreenRequest, HoverSnapshot, InputVisualSnapshot, InputVisualSource, KeyedWake, KeyedWakeOp, MotionSource, SelectRequest, SharedWindowRequest, SubtreeCaptureFn, SubtreeCaptureRequest, TraceCalls, innermost_hover_key, normalize_wake_deadline};
 pub use tx::{PressActivation, ScrollGlide, Shell, Tx, WakeKey};
 pub(crate) use visual::{PaintContain, PassiveShapeMode, ShapeBuilder, VisualFlags};
@@ -363,6 +367,7 @@ pub(crate) type TextLineFn = Box<dyn FnOnce(crate::states::States<'_>, Option<cr
 pub(crate) type ElementsReadFn = Box<dyn FnOnce(crate::states::States<'_>, &[crate::ElementInfo], &mut Tx)>;
 pub(crate) type LayoutReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<[f32; 4]>, &mut Tx)>;
 pub(crate) type PresentedReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<([f32; 4], f32)>, &mut Tx)>;
+pub(crate) type AnchorReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<(String, f32)>, &mut Tx)>;
 
 #[derive(Clone)]
 pub(crate) enum PickRead {
@@ -402,6 +407,10 @@ pub(crate) enum PickRead {
         key: String,
         f: Rc<std::cell::Cell<Option<PresentedReadFn>>>,
     },
+    Anchor {
+        key: String,
+        f: Rc<std::cell::Cell<Option<AnchorReadFn>>>,
+    },
 }
 impl std::fmt::Debug for PickRead {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -413,6 +422,7 @@ impl std::fmt::Debug for PickRead {
             Self::Elements { .. } => f.write_str("PickRead::Elements"),
             Self::Layout { .. } => f.write_str("PickRead::Layout"),
             Self::Presented { .. } => f.write_str("PickRead::Presented"),
+            Self::Anchor { .. } => f.write_str("PickRead::Anchor"),
         }
     }
 }
@@ -431,7 +441,6 @@ pub(crate) struct VirtualDocumentCopy {
 /// `El::on_selection_change`.
 pub(crate) type SelectionChangeFn = Rc<dyn Fn(crate::states::States<'_>, &crate::SelectionChange, &mut Tx)>;
 
-pub(crate) type LayoutFn = Rc<dyn Fn(crate::states::States<'_>, [f32; 4])>;
 pub(crate) type LayoutTxFn = Rc<dyn Fn(crate::states::States<'_>, [f32; 4], &mut Tx)>;
 pub(crate) type ScrollOffsetFn = Rc<dyn Fn(crate::ScrollPos)>;
 pub(crate) type WindowFocusFn = Rc<dyn Fn(crate::states::States<'_>, bool, &mut Tx)>;
@@ -682,7 +691,7 @@ impl El {
     pub fn live_rect(mut self, value: impl Into<crate::live::Binding<[f32; 4]>>) -> Self {
         self.bind_live(crate::live::Bound::new(value, crate::live::Property::Rect)); self
     }
-    fn bind_live(&mut self, bound: crate::live::Bound) {
+    pub(crate) fn bind_live(&mut self, bound: crate::live::Bound) {
         if let Some(old) = self.cold_mut().live.iter_mut().find(|b| b.property == bound.property) { *old = bound; }
         else { self.cold_mut().live.push(bound); }
     }

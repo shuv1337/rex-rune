@@ -78,6 +78,8 @@ impl Host {
                 l.request_redraw();
             }
         }
+        #[cfg(target_os = "windows")]
+        self.sync_subpixel_order();
     }
 
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(unused_variables))]
@@ -115,6 +117,8 @@ impl Host {
         let restored = !was_live && app.rt().live_visible();
         if restored {
             l.damage.reset();
+            #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+            l.arm_frame_cap_urgent();
             app.rt_mut().settle_reveal();
         }
         if size.width == 0 || size.height == 0 {
@@ -238,6 +242,8 @@ impl Host {
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
+                    #[cfg(any(target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
+                    l.arm_frame_cap_urgent();
                     l.request_redraw();
                     let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
                 }
@@ -250,5 +256,7 @@ impl Host {
                 self.sync_window_backdrop(false);
             }
         }
+        #[cfg(any(target_os = "windows", all(unix, not(target_vendor = "apple"), not(target_os = "android"))))]
+        self.sync_subpixel_order();
     }
 }

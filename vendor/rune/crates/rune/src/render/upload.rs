@@ -500,20 +500,9 @@ impl Renderer {
             }
         }
         self.sync_resident_caches(&mut atlas.resident_caches);
-        self.backdrop_used = self.effects.iter().any(|(_, i)| i.params[0] != 0.0 || i.kind() == Some(Kind::BackdropBlur));
-        if self.backdrop_used {
-            // Every pooled copy holds the same part of the window, so a backdrop reads the same
-            // texels whichever format its pass draws in.
-            let (origin, size) = self.backdrop_frame(viewport);
-            self.ensure_backdrop(device, self.format, origin, size);
-            for index in 0..self.extra.len() {
-                self.ensure_backdrop(device, self.extra[index].0, origin, size);
-            }
-            if self.layers.targets.iter().any(Option::is_some) {
-                self.ensure_backdrop(device, layers::FORMAT, origin, size);
-            }
-        }
-        self.prepare_backdrop_blur(device, queue, viewport);
+        self.prepare_backdrops(device, viewport);
+        // Requires `prepare_surfaces` to have run before `prepare` so native-surface draw boundaries are current.
+        self.prepare_backdrop_blur(device, queue, instances, viewport);
         if self.first_frame_submitted.load(Ordering::Acquire) {
             self.warm_effects(device);
         }
@@ -574,9 +563,10 @@ impl Renderer {
             for (format, _) in &self.extra { surfaces.add_format(device, *format); }
             self.surfaces = Some(surfaces);
         }
+        let layer_fmt = self.layer_format();
         if let Some(s) = &mut self.surfaces {
             s.set_srgb_blend(self.srgb_blend);
-            if self.layers.additive.is_some() { s.add_plus_lighter(device, layers::FORMAT); }
+            if self.layers.additive.is_some() { s.add_plus_lighter(device, layer_fmt); }
             s.prepare(device,queue,draws,viewport);
         } else if let Some(importer) = &mut self.surface_importer {
             importer.prune_stale();
@@ -640,7 +630,7 @@ impl Renderer {
     fn batch(&mut self, instances: &[Instance]) {
         self.image_batches.clear();
         self.kinds.clear();
-        self.kinds.extend(instances.iter().map(Instance::kind));
+        self.kinds.extend(instances.iter().map(RunKind::of));
         let (mut start, mut bind) = (0, BatchBind::Image(0));
         let mut has_layers = false;
         self.effects.clear();
@@ -729,7 +719,7 @@ impl Renderer {
             rebatch |= held[start..end].iter().zip(&instances[start..end]).any(|(h, i)| {
                 h.params[1] != i.params[1]
                     || (i.kind() == Some(Kind::Image) && h.params[0] != i.params[0])
-                    || (i.kind() == Some(Kind::Glyph) && h.params[2] != i.params[2])
+                    || (i.kind() == Some(Kind::Glyph) && (h.params[2] != i.params[2] || h.is_lcd_glyph() != i.is_lcd_glyph()))
             });
             held[start..end].copy_from_slice(&instances[start..end]);
             let offset = (start * std::mem::size_of::<Instance>()) as u64;
@@ -760,11 +750,10 @@ impl Renderer {
         }
     }
 
-    /// Writes `span`, and says whether any of its instances' `params`, which pick their batch,
-    /// changed.
+    /// Writes `span`, and says whether any instance's `params` or glyph LCD mode changed.
     fn write_span(buffer: &wgpu::Buffer, held: &mut [Instance], staging: &Staging, instances: &[Instance], span: std::ops::Range<usize>) -> bool {
         let params = |i: &Instance| bytemuck::cast::<[f32; 4], u128>(i.params);
-        let rebatch = held[span.clone()].iter().zip(&instances[span.clone()]).any(|(h, i)| params(h) != params(i));
+        let rebatch = held[span.clone()].iter().zip(&instances[span.clone()]).any(|(h, i)| params(h) != params(i) || h.is_lcd_glyph() != i.is_lcd_glyph());
         held[span.clone()].copy_from_slice(&instances[span.clone()]);
         let offset = (span.start * std::mem::size_of::<Instance>()) as u64;
         staging.write_buffer(buffer, offset, bytemuck::cast_slice(&instances[span]));

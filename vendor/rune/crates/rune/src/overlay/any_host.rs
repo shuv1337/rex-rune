@@ -161,7 +161,11 @@ impl AnyHost for OverlayHost {
         }
         #[cfg(target_os = "macos")]
         if matches!(event, WakeEvent::DisplayTick(_)) {
-            if self.core.surface.live().and_then(|l| l.pacing.as_ref()).is_some_and(|p| p.paced()) {
+            let fallback_draw = self.core.surface.live_mut().is_some_and(|live| {
+                let Backing::Window(window) = &live.backing;
+                crate::platform::display_link::DisplayLink::refresh_stale_slot(&mut live.pacing, window)
+            });
+            if fallback_draw || self.core.surface.live().and_then(|l| l.pacing.as_ref()).is_some_and(|p| p.paced()) {
                 self.core.draw(&mut *self.app, Some(event_loop));
             } else if let Some(pacing) = self.core.surface.live_mut().and_then(|l| l.pacing.as_mut()) {
                 pacing.stop_expired();
@@ -204,17 +208,22 @@ impl AnyHost for OverlayHost {
             }
         }
         #[cfg(target_os = "macos")]
-        if matches!(event, WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Occluded(_))
-            && let Some(live) = core.surface.live_mut() && let Some(pacing) = &mut live.pacing {
+        if matches!(event, WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Occluded(true))
+            && let Some(live) = core.surface.live_mut()
+        {
             let Backing::Window(window) = &live.backing;
-            pacing.update_display(window);
+            crate::platform::display_link::DisplayLink::update_slot(&mut live.pacing, window);
         }
         // The panel's own state, which winit's source window forwards; kept while hidden too.
         #[cfg(target_os = "macos")]
         if let WindowEvent::Occluded(occluded) = event {
             let occluded = core.panel.as_ref().map_or(occluded, |p| p.occluded());
             let occluded = core.occlusion_reading(occluded);
+            let was_occluded = core.presence.occluded();
             core.occluded(app, occluded);
+            if !occluded && !was_occluded && core.presence.drawing() {
+                core.rebuild_pacing();
+            }
             return;
         }
         if let WindowEvent::Focused(focused) = &event {
@@ -264,14 +273,14 @@ impl AnyHost for OverlayHost {
         }
         // Hidden too, so the retained surface redraws in the new theme before it's revealed.
         if let WindowEvent::ThemeChanged(theme) = event {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             let dark = crate::window::resolve_theme_changed_dark(
                 crate::platform::preferences::reread_dark(),
                 theme,
             );
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             let dark = theme == winit::window::Theme::Dark;
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             if dark == core.dark {
                 return;
             }
@@ -307,6 +316,13 @@ impl AnyHost for OverlayHost {
             }
         }
         let input_enabled = core.options.input.resolved(core.interactive) != OverlayInput::None;
+        if input_enabled
+            && core.options.keys.takes_keys()
+            && matches!(event, WindowEvent::MouseInput { state: winit::event::ElementState::Pressed, .. })
+            && let Some(window) = core.live_window().cloned()
+        {
+            host_events::reset_dead_keys_on_pointer_press(&window, &mut core.ime, app.rt().has_focus());
+        }
         match event {
             WindowEvent::Moved(_) => {
                 core.position_owner.step(input::PositionEvent::WindowMoved);
@@ -347,7 +363,7 @@ impl AnyHost for OverlayHost {
                 core.accent_changed(app.rt_mut(), crate::system_accent());
                 core.scroll_bars_changed(app.rt_mut(), crate::platform::scroll_bars::current());
                 app.rt_mut().set_system_text_scale(crate::platform::text_scale::cached());
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
                 if let Some(dark) = crate::platform::preferences::dark() && dark != core.dark {
                     core.theme_changed(app.rt_mut(), dark);
                 }
@@ -361,6 +377,7 @@ impl AnyHost for OverlayHost {
                 {
                     let rt = app.rt_mut();
                     rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
+                    rt.set_system_reduced_transparency(crate::platform::preferences::reduced_transparency());
                     let has_contrast = rt.system_contrast().is_some();
                     rt.set_system_increased_contrast(crate::platform::preferences::increased_contrast_with(has_contrast));
                     rt.double_click_interval = crate::platform::preferences::double_click_interval();

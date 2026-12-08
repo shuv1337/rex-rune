@@ -456,6 +456,7 @@ impl Host {
             launch_display: crate::window::surface::LaunchDisplay::Settled,
             launch_drawables,
             hidden_drawable: crate::window::HiddenDrawable::Full,
+            copy_src: crate::window::MetalCopySrc::FramebufferOnly,
             mode: crate::window::macos::SurfaceMode::Gpu,
             _spot: crate::platform::macos::traffic_lights::Spot::new(&window),
             _drop: drop_target,
@@ -533,6 +534,7 @@ impl Host {
         #[cfg(target_os = "linux")]
         self.apply_window_color_scheme();
         self.sync_window_backdrop(false);
+        self.sync_subpixel_order();
         self.sync_keep_awake();
         self.apply_placement(event_loop);
         #[cfg(target_os = "macos")]

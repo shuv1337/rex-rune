@@ -124,7 +124,7 @@ pub(crate) struct CxCore {
     pub(super) pointer_locked: bool,
     pub(super) pointer_mode: crate::PointerMode,
     pub(super) reduced_motion: bool,
-    pub(super) time_scale: f32,
+    pub(crate) time_scale: f32,
     /// [`Cx::zoom`], read once the view returns.
     pub(super) zoom: f32,
     pub(super) window_size: (f32, f32),
@@ -233,6 +233,7 @@ impl CxCore {
     pub(crate) fn set_titlebar(&mut self, titlebar: crate::Titlebar) { self.titlebar.titlebar = Some(titlebar); }
     pub(crate) fn accent(&self) -> Color { self.system_accent.accent(self.env.system_dark) }
     pub(crate) fn focus_color(&self) -> Color { self.system_accent.focus(self.env.system_dark) }
+    pub(crate) fn selection_color(&self) -> Color { self.system_accent.selection(self.env.system_dark) }
     pub(crate) fn safe_area(&self) -> [f32; 4] { self.safe_area }
     pub(crate) fn keyboard_inset(&self) -> f32 { self.keyboard_inset }
     pub(crate) fn display_features(&self) -> &[display_features::DisplayFeature] {

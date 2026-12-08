@@ -392,7 +392,7 @@ impl RuntimeCore {
             self.edit.input_click.presses.clear();
             1
         } else {
-            self.edit.input_click.presses.press(&path, now, (x, y), self.double_click_interval).min(3) as u8
+            self.edit.input_click.presses.press(&path, now, (x, y), self.double_click_interval, touch).min(3) as u8
         };
         self.edit.input_click.capture = Capture::Held { dragging: Some(path.clone()) };
         self.edit.caret_blink.activity();
@@ -408,7 +408,7 @@ impl RuntimeCore {
         let jn = &self.tree.nodes[ji];
         let path = jn.path.clone();
         let d = self.down_drag(ji, x, y, clicks, touch);
-        let mut held = capture::Held::new(path, d, crate::PointerButton::Primary, (x, y), down_at, second, None).on_link(link).activation(activation);
+        let mut held = capture::Held::new(path, d, crate::PointerButton::Primary, (x, y), down_at, second, None).on_link(link).activation(activation).velocity(self.start_drag_velocity(touch));
         held.touch = touch;
         self.pointer.hold_press(held);
     }
@@ -428,7 +428,7 @@ impl RuntimeCore {
             return;
         }
         let Some(path) = self.edit.input_click.dragging_path().map(str::to_owned) else { return };
-        if self.pointer.press_held().is_some_and(|h| !press_run::within_slop(h.at, (x, y))) {
+        if self.pointer.press_held().is_some_and(|h| !press_run::within_drag_slop(h.at, (x, y), h.touch)) {
             self.edit.input_click.presses.clear();
         }
         if self.tree.find_path(&path, |i| !self.subtree_exiting(i) && self.tree.nodes[i].input.is_some()).is_none() {
@@ -544,7 +544,7 @@ impl RuntimeCore {
                 // A press mid-composition writes it into the text first, as a browser's field
                 // does, then puts the caret where it landed: the layout it hits already shows
                 // the composition in place.
-                self.finish_field_composition(app, one);
+                self.finish_ime(app, one, true);
                 let changed_sel = {
                     let e = access(app.states());
                     e.set_single_line(single);

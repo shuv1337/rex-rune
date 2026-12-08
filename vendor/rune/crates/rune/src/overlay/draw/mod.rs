@@ -41,6 +41,9 @@ struct OverlayFrame<'a> {
     /// This frame draws presuming the panel on screen (`OverlayCore::prime`).
     #[cfg(target_os = "macos")]
     presume: bool,
+    /// Whether this frame required drawable `COPY_SRC` (captured before `take_frame_captures`).
+    #[cfg(target_os = "macos")]
+    used_copy_src: bool,
     only_loops: bool,
     looped: Option<Vec<u32>>,
     now: Option<Instant>,
@@ -302,6 +305,8 @@ impl OverlayCore {
             materials_checked: false,
             #[cfg(target_os = "macos")]
             presume: false,
+            #[cfg(target_os = "macos")]
+            used_copy_src: false,
             only_loops: false,
             looped: None,
             now: None,
@@ -422,7 +427,7 @@ impl OverlayCore {
                 self.backoff_step(event);
             }
             app.set_live_visible(true);
-            self.ensure_pacing();
+            self.rebuild_pacing();
         }
     }
 
@@ -458,10 +463,20 @@ impl OverlayCore {
     pub(in crate::overlay) fn ensure_pacing(&mut self) {
         let (Some(live), Some(wake)) = (self.surface.live_mut(), &self.frame_wake) else { return };
         let Backing::Window(window) = &live.backing;
-        match &mut live.pacing {
-            Some(pacing) => pacing.update_display(window),
-            None => live.pacing = crate::platform::display_link::DisplayLink::new(window, wake.clone()),
+        if live.pacing.is_some() {
+            crate::platform::display_link::DisplayLink::update_slot(&mut live.pacing, window);
+        } else {
+            live.pacing = crate::platform::display_link::DisplayLink::new(window, wake.clone());
         }
+    }
+
+    /// Unconditionally rebuilds an existing display link after uncover / display wake (even when
+    /// `CGDirectDisplayID` and `NSView*` are unchanged), or creates one if missing.
+    #[cfg(target_os = "macos")]
+    pub(in crate::overlay) fn rebuild_pacing(&mut self) {
+        let (Some(live), Some(wake)) = (self.surface.live_mut(), &self.frame_wake) else { return };
+        let Backing::Window(window) = &live.backing;
+        crate::platform::display_link::DisplayLink::rebuild_or_create_slot(&mut live.pacing, window, wake, |p| p);
     }
 
 }

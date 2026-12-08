@@ -58,7 +58,10 @@ impl RuntimeCore {
 
     /// The last frame no longer shows the window: state, its size or queued input changed since.
     pub(crate) fn stale(&self) -> bool {
-        self.needs_commit() || self.commit.relayout || !self.frame.queue.is_empty()
+        self.needs_commit()
+            || self.commit.relayout
+            || !self.frame.queue.is_empty()
+            || self.paint.fast.image_resume_pending
     }
 
     /// Whether layout callbacks, a drawn-rect live write, or a pending commit/relayout are
@@ -74,6 +77,7 @@ impl RuntimeCore {
                     | Action::ScreenLayout(..)
                     | Action::DrawnLayout(..)
                     | Action::Visible(..)
+                    | Action::Intersection(..)
                     | Action::VisibleRows(..)
                     | Action::AtBottom(..)
                     | Action::GrowthSettled(..)
@@ -161,7 +165,7 @@ impl RuntimeCore {
                     q.action,
                     Action::HoverChange(..) | Action::LinkHover(..) | Action::HoverFocus(..)
                         | Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(..)
-                        | Action::Visible(..) | Action::VisibleRows(..)
+                        | Action::Visible(..) | Action::Intersection(..) | Action::VisibleRows(..)
                         | Action::AtBottom(..) | Action::FarFromBottom(..)
                         | Action::SelectionChange(..)
                 ) || (!q.input && matches!(q.action, Action::Hover(..)))
@@ -182,9 +186,11 @@ impl RuntimeCore {
             let step = target - self.clock;
             let old = step.min(catch_up);
             let animating = self.frame_step(app, step, old, step - old);
+            self.host.announcement.seal_frame();
             return self.finish_scene_setup(app, animating);
         }
         let animating = self.frame_step(app, elapsed, catch_up, dt);
+        self.host.announcement.seal_frame();
         self.finish_scene_setup(app, animating)
     }
 
@@ -457,6 +463,13 @@ impl RuntimeCore {
             // Its layout lands too, as an instant change's does: a container that grows to fit what a
             // server brought doesn't ease to its height (motion already running keeps on).
             if tx.unprompted { tx.commit = tx.commit.without_input(); }
+            #[cfg(debug_assertions)]
+            if self.checking_live_only() && self.sync_live_sizes_for_check(app) {
+                let snap = self.view_print();
+                if let Some((_, before)) = self.frame.live_check.as_mut() {
+                    *before = snap;
+                }
+            }
             self.commit_for(app, &tx, why | flag(self.commit.dirty, CommitWhy::DIRTY) | flag(self.commit.relayout, CommitWhy::RELAYOUT) | flag(settling, CommitWhy::SETTLE)
                 | flag(shifted, CommitWhy::VIRTUAL) | flag(ran_layout, CommitWhy::LAYOUT) | flag(read_moved, CommitWhy::READ));
             #[cfg(debug_assertions)]
@@ -546,6 +559,10 @@ impl RuntimeCore {
         if !self.tree.has_pixel_aspect && !self.text.async_fallbacks_ready() { live_woke |= self.take_live_wake(); }
         let live_pending = live_woke || self.live_pending();
         let live_animating = self.latch_live(live_pending);
+        let live_size = self.apply_live_sizes(app);
+        if live_size.needs_virtual_commit {
+            self.commit_virtual_scroll(app, &Tx::default());
+        }
         if let Some(trace) = tx.take_cold(|cold| &mut cold.trace) {
             for event in trace.events { self.trace_event(event); }
             for (name, kind, value) in trace.channels { self.trace_channel(name, kind, value); }
@@ -555,8 +572,8 @@ impl RuntimeCore {
         let instant_scroll = tx.commit.snaps() || self.settled;
         self.paint.fast.frame_quiet = !ran && !handler_ran && !pointer_hover && !drag_cancelled
             && !ran_layout && !read_moved && !spell_marked && !live_woke && !live_pending
-            && !live_animating && !self.settled && self.commit.commits == commits0;
-        let mut animating = self.step_motion(app, dt, instant_scroll) || live_animating;
+            && !live_animating && !live_size.relaid_out && !self.settled && self.commit.commits == commits0;
+        let mut animating = self.step_motion(app, dt, instant_scroll) || live_animating || live_size.layout_reads_moved;
         self.paint.fast.frame_quiet = false;
         if self.deliver_popup_menu_fallback_after_paint(app, &mut tx, Some(&mut end_of_frame)) {
             animating |= self.step_motion(app, 0.0, true);

@@ -66,6 +66,8 @@ impl Host {
                 pacing.set_focused(focused);
             }
         }
+        #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        self.set_desktop_frame_cap_focused(focused);
         self.observability.report_focus(focused);
         // Deliver independently of drawable availability, including hide/occlusion.
         self.app.window_focus(focused);
@@ -105,9 +107,11 @@ impl Host {
         }
         let rt = app.rt_mut();
         host_events::refresh_focus_preferences(rt, self.args.scroll_bars);
-        #[cfg(target_os = "macos")]
-        if focused && self.args.theme.is_none() {
-            rt.set_system_dark(crate::platform::macos::appearance::reread_system_dark());
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if focused && self.args.theme.is_none()
+            && let Some(dark) = crate::platform::preferences::reread_dark()
+        {
+            rt.set_system_dark(dark);
         }
         self.secure_input.set(focused && self.life.uncovered() && rt.has_secure_focus());
         sync_chrome_core(rt, l, chrome, titlebar);

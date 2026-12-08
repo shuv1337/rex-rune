@@ -94,15 +94,16 @@ impl FrameHost for WindowFrame<'_> {
         } else if self.resizing {
             if let Some(pacing) = &mut l.native.pacing { pacing.consume_urgent(); }
             (None, false)
-        } else if let Some(pacing) = &mut l.native.pacing {
-            if l.native.prime.presumes() && !pacing.paced() {
-                pacing.consume_urgent();
+        } else if l.native.pacing.is_some() {
+            if l.native.prime.presumes() && l.native.pacing.as_ref().is_some_and(|p| !p.paced()) {
+                if let Some(pacing) = &mut l.native.pacing { pacing.consume_urgent(); }
                 (None, false)
             } else {
                 let opp = {
                     let _dl = StageGuard::enter(FrameStage::DisplayLink);
-                    if let Some(log) = l.native.present_log.as_ref() { log.poll_pacing(|seq, at| pacing.note_presented(seq, at)); }
-                    pacing.next_frame()
+                    crate::platform::display_link::DisplayLink::next_frame_slot(&mut l.native.pacing, &l.window, |p| {
+                        if let Some(log) = l.native.present_log.as_ref() { log.poll_pacing(|seq, at| p.note_presented(seq, at)); }
+                    })
                 };
                 let Some(target) = opp.target() else { return Gate::Skip };
                 (target, opp.urgent_admitted())
@@ -203,9 +204,9 @@ impl FrameHost for WindowFrame<'_> {
             Gate::QuietTimer
         } else {
             #[cfg(target_os = "macos")]
-            if self.state.deferred && let Some(pacing) = &mut l.native.pacing {
+            if self.state.deferred && l.native.pacing.is_some() {
                 let _dl = StageGuard::enter(FrameStage::DisplayLink);
-                let _ = pacing.next_frame();
+                crate::platform::display_link::DisplayLink::start_deferred_slot(&mut l.native.pacing, &l.window);
             }
             Gate::Draw
         }
@@ -324,9 +325,9 @@ impl FrameHost for WindowFrame<'_> {
         self.state.now = None;
         // It draws: the link starts, and still says draw at once.
         #[cfg(target_os = "macos")]
-        if self.state.deferred && let Some(l) = self.host.win.as_mut() && let Some(pacing) = &mut l.native.pacing {
+        if self.state.deferred && let Some(l) = self.host.win.as_mut() && l.native.pacing.is_some() {
             let _dl = StageGuard::enter(FrameStage::DisplayLink);
-            let _ = pacing.next_frame();
+            crate::platform::display_link::DisplayLink::start_deferred_slot(&mut l.native.pacing, &l.window);
         }
         crate::marks::mark_once(&FIRST_BUILD, "frame.first.build");
     }
@@ -359,12 +360,10 @@ impl FrameHost for WindowFrame<'_> {
             AcquirePrep::Ready => {}
         }
         #[cfg(target_os = "macos")]
-        {
-            l.restore_hidden_drawable();
-            if !self.state.hidden && self.host.app.rt().has_pending_after_presented() {
-                l.ensure_after_presented_hook();
-            }
-        }
+        if !self.prepare_macos_acquire() { return Acquire::Missed(Missed::Unconfigured); }
+        let (Some(l), Some((gpu, _))) = (self.host.win.as_mut(), self.host.gpu.as_ref()) else {
+            return Acquire::Missed(Missed::Unconfigured);
+        };
         let Some(surface) = l.surface.as_ref() else { return Acquire::Missed(Missed::Unconfigured) };
         let frame = {
             let _acquire = StageGuard::enter(FrameStage::Acquire);
@@ -512,6 +511,10 @@ impl FrameHost for WindowFrame<'_> {
         if self.needs_reblend() {
             return PostStepCheck::Reacquire(ReacquireReason::Reblend);
         }
+        #[cfg(target_os = "macos")]
+        if self.needs_copy_src_upgrade() {
+            return PostStepCheck::Reacquire(ReacquireReason::SurfaceUsage);
+        }
         PostStepCheck::Keep
     }
 
@@ -548,6 +551,10 @@ impl FrameHost for WindowFrame<'_> {
             }
             #[cfg(not(target_arch = "wasm32"))]
             ReacquireReason::ContentResize => true,
+            #[cfg(target_os = "macos")]
+            ReacquireReason::SurfaceUsage => self.upgrade_copy_src(),
+            #[cfg(all(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple"), not(target_os = "macos")))]
+            ReacquireReason::SurfaceUsage => true,
         }
     }
 
@@ -597,6 +604,8 @@ impl FrameHost for WindowFrame<'_> {
         sync_platform_core(l, self.host.app.rt_mut(), &mut self.host.secure_input, &mut self.host.ime, self.host.ime_waits, &self.host.clipboard, menu_scheme);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         self.host.sync_wayland_drop();
+        #[cfg(target_os = "macos")]
+        self.record_copy_src_usage();
     }
 
     fn prepare_render(&mut self, drawable: wgpu::SurfaceTexture, info: &mut StepInfo) -> RenderPrep<PreparedWindowFrame> {
@@ -653,8 +662,10 @@ impl FrameHost for WindowFrame<'_> {
         }
         crate::haptics::flush_live(self.host.app.rt_mut(), !self.state.hidden);
         self.host.meter.presented();
+        if !self.state.hidden { self.host.note_desktop_frame_presented(now, submitted); }
         #[cfg(target_os = "macos")]
         if let Some(l) = self.host.win.as_mut() {
+            l.native.copy_src.note_presented(self.state.used_copy_src);
             l.redraw_step(RedrawEvent::DrewOutsidePaint);
             if let Some(pacing) = &mut l.native.pacing { pacing.presented(submitted); }
             l.note_frame_submitted(self.state.drawable, self.state.target, submitted.saturating_duration_since(self.state.report_started.unwrap_or(now)), self.state.hidden, self.state.live_resize, self.state.transactional);
@@ -739,29 +750,13 @@ impl FrameHost for WindowFrame<'_> {
         // A drawn frame asks for nothing: it only puts the rest off.
         if !self.state.hidden { let _ = rest::step(&mut self.host.rest, RestEvent::Drew { now, low: rest::low_memory() }); }
         #[cfg(target_os = "macos")]
-        if !self.state.hidden && let Some(latency) = l.native.launch_drawables.settle(self.host.idle, now) {
-            l.config.desired_maximum_frame_latency = latency;
-            let configured = match (l.surface.as_ref(), self.host.gpu.as_ref()) {
-                (Some(surface), Some((gpu, _))) => Some(configure(surface, gpu, &l.config)),
-                _ => None,
-            };
-            match configured {
-                Some(Ok(())) => {
-                    l.note_surface_configured();
-                    self.host.meter.configured();
-                }
-                Some(Err(error)) => {
-                    eprintln!("rune: a window's surface refused its frame latency: {error}");
-                    l.surface_ok = false;
-                }
-                None => {}
-            }
-        }
+        self.settle_launch_drawables(now);
+        let Some(l) = self.host.win.as_mut() else { return };
         if !self.state.hidden && (!self.host.idle || (self.host.trace.is_some() && self.host.args.frames.is_some())) {
             // Without a running display link, macOS hands out drawables faster than the
             // display shows them, so a timer paces the next frame instead of the loop.
             #[cfg(target_os = "macos")]
-            if !l.native.pacing.as_mut().is_some_and(|p| p.start()) { l.backoff_step(BackoffEvent::At(now + TIMER_FRAME)); }
+            if !crate::platform::display_link::DisplayLink::start_slot(&mut l.native.pacing, &l.window) { l.backoff_step(BackoffEvent::At(now + TIMER_FRAME)); }
             #[cfg(not(target_os = "macos"))]
             l.request_redraw();
             self.host.meter.set_pacing(l.pacing_state(true));

@@ -325,6 +325,7 @@ fn same_handlers(
         on_focus_within_change,
         hover_delay,
         hover_tracks_bounds,
+        wheel_passes_below,
         on_pointer_move,
         pointer_lock,
         gestures,
@@ -350,6 +351,7 @@ fn same_handlers(
         on_screen_layout,
         on_drawn_layout,
         on_visible,
+        on_intersection,
         on_mount,
         drawn_rect,
         on_scroll_offset,
@@ -401,6 +403,7 @@ fn same_handlers(
         && opt_rc_eq(&a.on_focus_within_change, on_focus_within_change)
         && a.hover_delay == *hover_delay
         && a.hover_tracks_bounds == *hover_tracks_bounds
+        && a.wheel_passes_below == *wheel_passes_below
         && opt_rc_eq(&a.on_pointer_move, on_pointer_move)
         && opt_rc_eq(&a.pointer_lock, pointer_lock)
         && same_gestures(&a.gestures, gestures)
@@ -434,6 +437,11 @@ fn same_handlers(
         && opt_rc_eq(&a.on_screen_layout, on_screen_layout)
         && opt_rc_eq(&a.on_drawn_layout, on_drawn_layout)
         && opt_rc_eq(&a.on_visible, on_visible)
+        && match (&a.on_intersection, on_intersection) {
+            (None, None) => true,
+            (Some(ia), Some(ib)) => ia.same(ib),
+            _ => false,
+        }
         && opt_rc_eq(&a.on_mount, on_mount)
         && match (&a.drawn_rect, drawn_rect) {
             (None, None) => true,
