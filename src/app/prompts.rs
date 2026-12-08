@@ -1211,7 +1211,6 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> El {
         .child(source_el);
 
     let mut body = col()
-        .key("prompt-modal")
         .w(width)
         .max_h(max_h)
         .padding(22.)
@@ -1539,5 +1538,8 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> El {
             .child(submit_btn),
     );
 
-    dialogs::modal_frame_persistent(s, body)
+    // `modal_frame_persistent` gives the element it is handed the `dialog` key, so the
+    // prompt's own stable ancestor key lives on a wrapper inside it.
+    let modal = el().key("prompt-modal").child(body);
+    dialogs::modal_frame_persistent(s, el().child(modal))
 }
