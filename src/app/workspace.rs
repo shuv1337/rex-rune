@@ -17,7 +17,7 @@ use rex_rune::{
     layout::{Divider, shell_layout},
     platform::local::{default_socket_endpoint, env_endpoint},
     settings::{
-        Host, NoticePosition, Settings, TerminalThemeChoice, endpoint_label,
+        Host, HostFilter, NoticePosition, Settings, TerminalThemeChoice, endpoint_label,
         interface::CloseConfirm, local_host_label, terminal::OptionSides, validate_host,
     },
     terminal_theme::{TerminalTheme, ThemeDirs, ThemeInfo},
@@ -26,7 +26,7 @@ use rexrs::api::terminal::SetTheme;
 use rune::{AppHandle, TextEdit, Tx};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     path::PathBuf,
 };
 
@@ -635,6 +635,9 @@ impl Workspace {
         let host = self.settings.hosts.remove(index);
         self.settings.sessions.remove(&host.endpoint);
         self.settings.recent_paths.remove(&host.endpoint);
+        self.settings
+            .sidebar_host_filter
+            .prune(&self.settings.hosts);
         // Menus and drags name hosts by position, which just shifted.
         drop(self.take_panel());
         self.drag = None;
@@ -692,6 +695,11 @@ impl Workspace {
             self.settings.sessions.remove(&old);
             // An endpoint edit means another machine, not a history migration.
             self.settings.recent_paths.remove(&old);
+            // A selection of the old endpoint names no saved host now; it falls back to All
+            // rather than silently hiding everything but the active host.
+            self.settings
+                .sidebar_host_filter
+                .prune(&self.settings.hosts);
             self.unlink_orphaned_shared_hosts();
             let state = self.spawn_host(index, false);
             let old = std::mem::replace(&mut self.hosts[index], state);
@@ -1428,7 +1436,10 @@ impl Workspace {
     pub fn sync_prefetch(&mut self) {
         let listing = self.sidebar_tabs();
         for index in 0..self.hosts.len() {
-            let wanted: HashSet<String> = if listing && !self.settings.hosts[index].collapsed {
+            let wanted: HashSet<String> = if listing
+                && !self.settings.hosts[index].collapsed
+                && self.host_visible_in_sidebar(index)
+            {
                 let sessions = &self.hosts[index].model.sessions;
                 sessions.iter().map(|s| s.session_id.clone()).collect()
             } else {
@@ -1700,6 +1711,84 @@ impl Workspace {
         self.settings.vertical_tabs && self.sidebar.is_open()
     }
 
+    /// Whether the sidebar lists saved host `index` under the current host filter. The active
+    /// host is always listed, so the sidebar never hides where the person is; a hidden host
+    /// keeps reconnecting in the background and comes back as soon as it is online.
+    pub fn host_visible_in_sidebar(&self, index: usize) -> bool {
+        if index == self.active {
+            return true;
+        }
+        match &self.settings.sidebar_host_filter {
+            HostFilter::All => true,
+            HostFilter::Online => self.hosts[index].model.connected,
+            HostFilter::Selected(_) => self
+                .settings
+                .sidebar_host_filter
+                .includes(&self.settings.hosts[index].endpoint),
+        }
+    }
+
+    /// Open the sidebar's host filter list against its button.
+    pub fn open_host_filter(&mut self, tx: &mut Tx) {
+        self.open_panel(PanelKind::HostFilter, "Filter hosts", &[]);
+        let entries = self.entries();
+        let current = entries.iter().position(|entry| entry.current);
+        if let Some(panel) = self.panel.as_mut().filter(|p| p.is_list()) {
+            panel.anchor_to = Some("sidebar-host-filter".to_owned());
+            if let Some(current) = current {
+                panel.selected = current;
+                panel.row = entries[current]
+                    .id
+                    .as_deref()
+                    .map(|id| (current, id.to_owned()));
+            }
+        }
+        tx.instant();
+    }
+
+    /// Apply a host filter, save it, and leave the list. The sidebar updates on this frame.
+    pub fn set_host_filter(&mut self, filter: HostFilter, tx: &mut Tx) {
+        if self.settings.sidebar_host_filter != filter {
+            self.settings.sidebar_host_filter = filter;
+            self.save();
+        }
+        if self.panel.is_some() {
+            self.close_panel(tx);
+        } else {
+            tx.instant();
+        }
+    }
+
+    /// Check or uncheck one saved host in an open filter list, keeping the list open. From
+    /// All or Online, the first check starts a selection of that host alone.
+    pub fn toggle_host_filter(&mut self, host: usize) {
+        if host >= self.settings.hosts.len() {
+            return;
+        }
+        let endpoint = self.settings.hosts[host].endpoint.clone();
+        let mut set = match &self.settings.sidebar_host_filter {
+            HostFilter::Selected(set) => set.clone(),
+            HostFilter::All | HostFilter::Online => BTreeSet::new(),
+        };
+        if set
+            .iter()
+            .any(|saved| rex_rune::hosts::same_endpoint(saved, &endpoint))
+        {
+            set.retain(|saved| !rex_rune::hosts::same_endpoint(saved, &endpoint));
+        } else {
+            set.insert(endpoint);
+        }
+        let filter = if set.is_empty() {
+            HostFilter::All
+        } else {
+            HostFilter::Selected(set)
+        };
+        if self.settings.sidebar_host_filter != filter {
+            self.settings.sidebar_host_filter = filter;
+            self.save();
+        }
+    }
+
     pub fn set_vertical_tabs(&mut self, vertical: bool) {
         self.cancel_rearrange();
         self.settings.vertical_tabs = vertical;
@@ -1735,6 +1824,7 @@ impl Workspace {
                     | Intent::Choose(_)
                     | Intent::Shortcuts(_)
                     | Intent::Font(_)
+                    | Intent::HostFilterToggle(_)
             )
             && self.panel.is_some()
         {
@@ -1787,6 +1877,18 @@ impl Workspace {
                 self.open_panel(PanelKind::Hosts(query), &title, &[])
             }
             Intent::RetryHost(host) => self.send(host, HostCommand::Reconnect),
+            Intent::HostFilterAll => self.set_host_filter(HostFilter::All, tx),
+            Intent::HostFilterOnline => self.set_host_filter(HostFilter::Online, tx),
+            Intent::HostFilterSolo(host) => {
+                if let Some(host) = self.settings.hosts.get(host) {
+                    let filter = HostFilter::Selected(BTreeSet::from([host.endpoint.clone()]));
+                    self.set_host_filter(filter, tx);
+                }
+            }
+            Intent::HostFilterToggle(host) => {
+                self.toggle_host_filter(host);
+                tx.instant();
+            }
             Intent::ChooseTheme => {
                 self.themes = self.theme_dirs.list();
                 self.open_panel(

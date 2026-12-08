@@ -28,6 +28,14 @@ pub enum Intent {
     SwitchHost(usize),
     MovePaneTo(String),
     RetryHost(usize),
+    /// Show every saved host in the sidebar, and close the filter list.
+    HostFilterAll,
+    /// Show only connected hosts in the sidebar, and close the filter list.
+    HostFilterOnline,
+    /// Show only this saved host in the sidebar (besides the active one), and close the list.
+    HostFilterSolo(usize),
+    /// Check or uncheck this saved host without closing the filter list.
+    HostFilterToggle(usize),
     /// Review an opt-in, one-time personal server start.
     StartSsh(usize),
     InstallSsh(usize),
@@ -428,6 +436,8 @@ pub enum PanelKind {
     Ports(super::ports::Target),
     ProgramResume(super::program_resume::Target),
     Hosts(String),
+    /// The sidebar's host filter: All Hosts, Online Hosts, then a checkbox for each host.
+    HostFilter,
     SwitchHost,
     MovePane,
     Pane,
@@ -573,6 +583,7 @@ impl Panel {
                 | PanelKind::Ports(_)
                 | PanelKind::ProgramResume(_)
                 | PanelKind::Hosts(_)
+                | PanelKind::HostFilter
                 | PanelKind::Pane
                 | PanelKind::Layer
                 | PanelKind::Session
@@ -747,6 +758,57 @@ impl Workspace {
         entries
     }
 
+    /// The sidebar's host filter list: whether every host, only online hosts, or chosen hosts
+    /// are listed, then one checkbox row per saved host. A host row's body selects that host
+    /// alone; its checkbox toggles the host without closing the list.
+    fn host_filter_entries(&self) -> Vec<Entry> {
+        use rex_rune::settings::HostFilter;
+        let filter = &self.settings.sidebar_host_filter;
+        let online = self
+            .hosts
+            .iter()
+            .filter(|host| host.model.connected)
+            .count();
+        let mut all = Entry::new("All Hosts", "", "", Intent::HostFilterAll);
+        all.current = matches!(filter, HostFilter::All);
+        all.id = Some("host-filter:all".into());
+        let mut online_row = Entry::new(
+            "Online Hosts",
+            format!("{online} online"),
+            "",
+            Intent::HostFilterOnline,
+        );
+        online_row.current = matches!(filter, HostFilter::Online);
+        online_row.tone = Some(super::theme::muted());
+        online_row.id = Some("host-filter:online".into());
+        let mut entries = vec![all, online_row];
+        for (index, host) in self.settings.hosts.iter().enumerate() {
+            let connected = self.hosts[index].model.connected;
+            let checked =
+                matches!(filter, HostFilter::Selected(_)) && filter.includes(&host.endpoint);
+            let mut entry = Entry::new(
+                host.label.clone(),
+                if connected {
+                    String::new()
+                } else {
+                    "Offline".into()
+                },
+                "",
+                Intent::HostFilterSolo(index),
+            )
+            .in_section(1);
+            entry.current = checked;
+            // The saved host's identity, so a wake that removes or reorders hosts never
+            // toggles a different one.
+            entry.id = Some(format!("host-filter:{}", self.hosts[index].id.0).into());
+            if !connected {
+                entry.tone = Some(super::theme::muted());
+            }
+            entries.push(entry);
+        }
+        entries
+    }
+
     /// A sidebar host header's menu, in groups: New session; Retry while offline and Start
     /// personal server… when it applies; Default shell… and Edit host…; Remove host…, last and
     /// destructive (not for the only host).
@@ -894,6 +956,9 @@ impl Workspace {
         }
         if let PanelKind::ProgramResume(target) = &panel.kind {
             return self.program_resume_entries(target, &lower);
+        }
+        if matches!(panel.kind, PanelKind::HostFilter) {
+            return self.host_filter_entries();
         }
         if let PanelKind::Fonts(pick) = panel.kind {
             return self.font_entries(pick);

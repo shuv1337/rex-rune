@@ -496,11 +496,9 @@ impl Workspace {
 
     /// Another host's sessions are listed in the sidebar and could be folded away.
     fn other_hosts_expanded(&self) -> bool {
-        self.settings
-            .hosts
-            .iter()
-            .enumerate()
-            .any(|(index, host)| index != self.active && !host.collapsed)
+        self.settings.hosts.iter().enumerate().any(|(index, host)| {
+            index != self.active && !host.collapsed && self.host_visible_in_sidebar(index)
+        })
     }
 
     /// Fold every host in the sidebar but the one on screen. Each opens again from its
@@ -510,8 +508,11 @@ impl Workspace {
             return;
         }
         let active = self.active;
+        let visible: Vec<bool> = (0..self.settings.hosts.len())
+            .map(|index| self.host_visible_in_sidebar(index))
+            .collect();
         for (index, host) in self.settings.hosts.iter_mut().enumerate() {
-            host.collapsed |= index != active;
+            host.collapsed |= index != active && visible[index];
         }
         self.save();
     }

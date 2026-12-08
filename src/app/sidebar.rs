@@ -4,7 +4,7 @@ use super::{
     activity::{
         progress_bar, tab_activity, tab_name, tab_programs, tab_progress, tab_word_with_working,
     },
-    keycaps::keycaps,
+    keycaps,
     panel::Intent,
     panes::divider_handle,
     tab_icons,
@@ -13,7 +13,7 @@ use super::{
     widgets::{SESSION_TILE, chrome_button, glyph, program_tile},
     workspace::Workspace,
 };
-use rex_rune::connection::HostCommand;
+use rex_rune::{connection::HostCommand, settings::HostFilter};
 use rune::{
     Cursor, Cx, Edge, El, PointerButton, ScrollSpec, SpringPair, Transition, Tx, col, el, row, text,
 };
@@ -445,10 +445,117 @@ fn new_session(s: &Workspace, index: usize) -> El {
         )
 }
 
+/// The Find a session chip. Its shortcut shows only while it fits, so the words stay whole
+/// in a narrow sidebar: the keycaps are the first thing to go.
+fn session_search(s: &Workspace, width: f32) -> El {
+    const LABEL: &str = "Find a session";
+    let chords = s.shortcut_chords("session.switch", &serde_json::Value::Null);
+    // The chip's padding and gaps, the glyph, and the words.
+    let prose = 20. + 14. + 8. + rune::text::measure(LABEL, &[], ui(12.5), None).0;
+    let fit = !chords.is_empty() && prose + 8. + keycaps::width(&chords) <= width;
+    let mut find = chip(
+        row()
+            .key("session-search")
+            .role("button")
+            .label(LABEL)
+            .h(32.)
+            .px(10.)
+            .gap(8.)
+            .center_y()
+            .hover(tint(0.08))
+            .cursor(Cursor::Pointer)
+            .preserve_focus_on_press(true)
+            .on_press_tx(|s: &mut Workspace, tx: &mut Tx| {
+                s.picker(true);
+                tx.blur();
+            })
+            .child(glyph(&SEARCH, 14., rgb(muted_on_rail())))
+            .child(
+                text(LABEL)
+                    .font(ui(12.5))
+                    .color(rgb(muted_on_rail()))
+                    .truncate()
+                    .grow(1.)
+                    .shrink()
+                    .min_w(0.),
+            ),
+    );
+    if fit {
+        find = find.child(keycaps::keycaps(&chords, false).key("session-search-keys"));
+    }
+    find
+}
+
+/// What the filter button says it filters by, in its label and tooltip.
+fn host_filter_label(s: &Workspace) -> String {
+    match &s.settings.sidebar_host_filter {
+        HostFilter::All => "Filter hosts · All Hosts".to_owned(),
+        HostFilter::Online => "Filter hosts · Online Hosts".to_owned(),
+        HostFilter::Selected(set) if set.len() == 1 => "Filter hosts · 1 selected".to_owned(),
+        HostFilter::Selected(set) => format!("Filter hosts · {} selected", set.len()),
+    }
+}
+
+/// The sidebar header's filter button. Quiet on the rail while the filter is All and in
+/// `ACCENT` while it narrows the list.
+fn host_filter_button(s: &Workspace) -> El {
+    let active = !matches!(s.settings.sidebar_host_filter, HostFilter::All);
+    let label = host_filter_label(s);
+    let mut button = chip(
+        row()
+            .key("sidebar-host-filter")
+            .role("button")
+            .label(label.clone())
+            .help(label)
+            .size(32., 32.)
+            .center()
+            .radius(8.)
+            .cursor(Cursor::Pointer)
+            .preserve_focus_on_press(true)
+            .tab_index(-1)
+            .on_press_tx(|s: &mut Workspace, tx: &mut Tx| s.open_host_filter(tx))
+            .child(glyph(
+                &FILTER,
+                16.,
+                rgb(if active {
+                    filter_ink()
+                } else {
+                    muted_on_rail()
+                }),
+            )),
+    );
+    if active {
+        button = button
+            .fill(tint(0.10))
+            .border(1., rgb(filter_ink()).alpha(0.55));
+    } else {
+        button = button.hover(tint(0.08));
+    }
+    button
+}
+
+/// The quiet line that says how many hosts the filter hides. No dot, no warning: the hosts
+/// are saved and reconnect in the background.
+fn hidden_hosts_note(s: &Workspace, hidden: usize) -> El {
+    let noun = if hidden == 1 { "host" } else { "hosts" };
+    let word = match s.settings.sidebar_host_filter {
+        HostFilter::Online => format!("{hidden} offline {noun} hidden"),
+        _ => format!("{hidden} {noun} hidden"),
+    };
+    note(&word, muted_on_rail())
+        .key("sidebar-hidden-hosts")
+        .label(word)
+}
+
 pub fn sidebar(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
     let mut list = col().key("sidebar-content").px(8.);
+    let mut hidden = 0;
     let mut height = 0.;
     for (index, host) in s.hosts.iter().enumerate() {
+        if !s.host_visible_in_sidebar(index) {
+            hidden += 1;
+            continue;
+        }
         let config = &s.settings.hosts[index];
         let mut group = col()
             .key(format!("group:{index}"))
@@ -514,6 +621,11 @@ pub fn sidebar(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
         list = list.child(group.pb(GROUP_GAP));
         height += GROUP_GAP;
     }
+    if hidden > 0 {
+        // Zero room when nothing is hidden: the line is only there when it says something.
+        list = list.child(hidden_hosts_note(s, hidden).pb(GROUP_GAP));
+        height += NOTE_ROW + GROUP_GAP;
+    }
     let viewport = cx.layout_size("sidebar-list").map_or(0., |[_, h]| h);
     let overflow = viewport > 0. && height > viewport + 1.;
     let width = s.sidebar.width();
@@ -544,41 +656,24 @@ pub fn sidebar(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
     if overflow {
         area = area.child(fx.thumb_el());
     }
-    let find = chip(
+    // One host keeps the quiet single-host default: no filter button, no filter. With more
+    // than one, the search chip and the filter button share the header.
+    let find = if s.hosts.len() > 1 {
+        let room = (width - MARGIN - 16.).max(0.);
         row()
-            .key("session-search")
-            .role("button")
-            .label("Find a session")
-            .h(32.)
             .mx(8.)
-            .px(10.)
-            .gap(8.)
+            .gap(6.)
             .center_y()
-            .hover(tint(0.08))
-            .cursor(Cursor::Pointer)
-            .preserve_focus_on_press(true)
-            .on_press_tx(|s: &mut Workspace, tx: &mut Tx| {
-                s.picker(true);
-                tx.blur();
-            })
-            .child(glyph(&SEARCH, 14., rgb(muted_on_rail())))
             .child(
-                text("Find a session")
-                    .font(ui(12.5))
-                    .color(rgb(muted_on_rail()))
-                    .truncate()
+                session_search(s, (room - 6. - 32.).max(0.))
                     .grow(1.)
-                    .shrink(),
+                    .shrink()
+                    .min_w(0.),
             )
-            // The switcher's shortcut as it is bound now; nothing when it is unbound.
-            .child(
-                keycaps(
-                    &s.shortcut_chords("session.switch", &serde_json::Value::Null),
-                    false,
-                )
-                .key("session-search-keys"),
-            ),
-    );
+            .child(host_filter_button(s))
+    } else {
+        session_search(s, (width - MARGIN - 16.).max(0.)).mx(8.)
+    };
     let p = palette();
     let classic_rail = p.sidebar == p.ground;
     let mut panel = col()

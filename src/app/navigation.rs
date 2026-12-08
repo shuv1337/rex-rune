@@ -416,7 +416,7 @@ impl Workspace {
             .hosts
             .iter()
             .enumerate()
-            .filter(|(_, h)| h.model.connected)
+            .filter(|(index, h)| h.model.connected && self.host_visible_in_sidebar(*index))
         {
             // A layout read in the background for activity is not a session the person
             // opened: it stays one stop unless its tabs are listed in the sidebar, so

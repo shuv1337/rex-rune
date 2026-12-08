@@ -302,6 +302,24 @@ pub fn list_key(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
         {
             s.close_panel(tx)
         }
+        // A host filter row toggles on Space, like a checkbox, and keeps the list open.
+        _ if space(ev, tx) => {
+            let filter = s
+                .panel
+                .as_ref()
+                .is_some_and(|p| matches!(p.kind, PanelKind::HostFilter));
+            if !filter {
+                return false;
+            }
+            let action = s
+                .panel
+                .as_ref()
+                .and_then(|p| s.entries().get(p.selected).map(|e| e.action.clone()));
+            if let Some(Intent::HostFilterSolo(host)) = action {
+                s.perform(Intent::HostFilterToggle(host), tx);
+                tx.instant();
+            }
+        }
         _ => return false,
     }
     true

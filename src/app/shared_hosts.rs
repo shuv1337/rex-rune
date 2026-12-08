@@ -659,6 +659,9 @@ impl Workspace {
         let host = self.settings.hosts.remove(index);
         self.settings.sessions.remove(&host.endpoint);
         self.settings.recent_paths.remove(&host.endpoint);
+        self.settings
+            .sidebar_host_filter
+            .prune(&self.settings.hosts);
         // Removing a host shifts every higher `host: usize` index; clear every non-Settings panel
         // (matching `remove_host`) so no dialog, menu, download, or form targets a shifted index.
         if self
@@ -775,9 +778,11 @@ impl Workspace {
                 );
                 self.shared_hosts.unconnectable = plan.unconnectable;
                 let mut dirty = false;
+                let mut endpoint_changed = false;
 
                 for upd in plan.updates {
                     if upd.endpoint_changed {
+                        endpoint_changed = true;
                         self.stop_install_for_host(upd.index);
                         let host = &mut self.settings.hosts[upd.index];
                         host.label = upd.label;
@@ -797,6 +802,12 @@ impl Workspace {
                         self.settings.hosts[upd.index].label = upd.label;
                     }
                     dirty = true;
+                }
+                if endpoint_changed {
+                    // A selected endpoint that just changed addresses no longer names a host.
+                    self.settings
+                        .sidebar_host_filter
+                        .prune(&self.settings.hosts);
                 }
 
                 for link in plan.links {

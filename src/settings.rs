@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fs::OpenOptions,
     io::Write,
     path::{Path, PathBuf},
@@ -195,6 +195,99 @@ impl From<TerminalThemeChoice> for String {
     }
 }
 
+/// Which saved hosts the sidebar lists. The active host is always listed, whatever this says,
+/// so the sidebar never hides where the person is. A `Selected` set holds canonicalized,
+/// sorted saved endpoints, never an empty one: an empty selection is `All`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum HostFilter {
+    #[default]
+    All,
+    /// Only the hosts that are connected right now. A reconnect brings one back.
+    Online,
+    /// Only these saved endpoints, matched with [`crate::hosts::same_endpoint`].
+    Selected(BTreeSet<String>),
+}
+
+impl HostFilter {
+    /// `All`, the value written as nothing.
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::All)
+    }
+
+    /// Whether this filter names `endpoint`: everywhere for `All`, and in the selected set.
+    /// `Online` cannot answer without the host's connection, so it names none.
+    pub fn includes(&self, endpoint: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Online => false,
+            Self::Selected(set) => set
+                .iter()
+                .any(|saved| crate::hosts::same_endpoint(saved, endpoint)),
+        }
+    }
+
+    /// Drop endpoints no saved host has any more, and store the hosts' own spelling. A
+    /// selection that no longer names a host, or a workspace with one host, is `All`.
+    pub fn prune(&mut self, hosts: &[Host]) {
+        let Self::Selected(set) = self.clone() else {
+            return;
+        };
+        if set.is_empty() || hosts.len() <= 1 {
+            *self = Self::All;
+            return;
+        }
+        let kept: BTreeSet<String> = hosts
+            .iter()
+            .filter(|host| {
+                set.iter()
+                    .any(|saved| crate::hosts::same_endpoint(saved, &host.endpoint))
+            })
+            .map(|host| host.endpoint.clone())
+            .collect();
+        *self = if kept.is_empty() {
+            Self::All
+        } else {
+            Self::Selected(kept)
+        };
+    }
+}
+
+impl Serialize for HostFilter {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::All => serializer.serialize_str("all"),
+            Self::Online => serializer.serialize_str("online"),
+            Self::Selected(set) => set.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for HostFilter {
+    /// Anything this version does not understand reads as `All`, so a file from a newer
+    /// version still loads.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        Ok(match value {
+            Value::String(value) if value == "online" => Self::Online,
+            Value::Array(items) => {
+                let set: BTreeSet<String> = items
+                    .into_iter()
+                    .filter_map(|item| {
+                        let endpoint = item.as_str()?.trim();
+                        (!endpoint.is_empty()).then(|| endpoint.to_owned())
+                    })
+                    .collect();
+                if set.is_empty() {
+                    Self::All
+                } else {
+                    Self::Selected(set)
+                }
+            }
+            _ => Self::All,
+        })
+    }
+}
+
 /// Local ordering of the Activity popup; not a server or notification preference.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -273,6 +366,9 @@ pub struct Settings {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub appearance_slots_seeded: bool,
     pub terminal_theme: TerminalThemeChoice,
+    /// Which saved hosts the sidebar lists; the active host is always listed.
+    #[serde(default, skip_serializing_if = "HostFilter::is_default")]
+    pub sidebar_host_filter: HostFilter,
     /// The user picked a terminal theme themselves at least once, so choosing a chrome
     /// palette leaves it alone. Until then a palette brings its paired theme (Follow chrome).
     pub terminal_theme_chosen: bool,
@@ -354,6 +450,8 @@ struct Unmigrated {
     object: Map<String, Value>,
     /// Its `font_size` was converted to points.
     converted: bool,
+    /// Its selected sidebar hosts named endpoints this file no longer has.
+    filter_pruned: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -398,6 +496,7 @@ impl Default for Settings {
             light_chrome_theme: ChromeTheme::light_default(),
             appearance_slots_seeded: false,
             terminal_theme: TerminalThemeChoice::default(),
+            sidebar_host_filter: HostFilter::default(),
             terminal_theme_chosen: false,
             terminal_theme_declared: false,
             generated_titles: false,
@@ -435,7 +534,12 @@ impl Settings {
     fn load_for(path: &Path, pixels_differ: bool) -> Result<Self> {
         let (mut settings, unmigrated) = Self::load_unbased(path, pixels_differ)?;
         let mut base = settings.to_object()?;
-        let Some(Unmigrated { object, converted }) = unmigrated else {
+        let Some(Unmigrated {
+            object,
+            converted,
+            filter_pruned,
+        }) = unmigrated
+        else {
             settings.saved_base = SettingsBaseline(Some(base));
             return Ok(settings);
         };
@@ -450,6 +554,12 @@ impl Settings {
         }
         if converted {
             as_on_disk("font_size");
+        }
+        // A selection that named a host this file no longer has was dropped in memory. The
+        // file's own value stays the baseline, so the next save writes the pruned one and
+        // no stale endpoint survives on disk.
+        if filter_pruned {
+            as_on_disk("sidebar_host_filter");
         }
         settings.saved_base = SettingsBaseline(Some(base));
         // A converted size is written now, so it holds if nothing else is saved; when this
@@ -479,6 +589,7 @@ impl Settings {
             unmigrated = Some(Unmigrated {
                 object: before,
                 converted,
+                filter_pruned: false,
             });
         }
         let mut settings: Self = serde_json::from_value(value.clone())
@@ -501,6 +612,12 @@ impl Settings {
             !settings.hosts.is_empty(),
             "workspace needs at least one host"
         );
+        let filter = settings.sidebar_host_filter.clone();
+        settings.sidebar_host_filter.prune(&settings.hosts);
+        let filter_pruned = settings.sidebar_host_filter != filter;
+        if let Some(unmigrated) = &mut unmigrated {
+            unmigrated.filter_pruned = filter_pruned;
+        }
         (settings.font_family, settings.font_fallbacks) =
             normalize_font_preferences(&settings.font_family, &settings.font_fallbacks)?;
         settings.font_size = settings.font_size.clamp(8., 48.);
@@ -2226,5 +2343,230 @@ mod tests {
             .filter(|name| name.ends_with(".tmp"))
             .collect();
         assert!(left.is_empty(), "temporary files left: {left:?}");
+    }
+
+    #[test]
+    fn the_sidebar_host_filter_defaults_to_all_and_round_trips() {
+        let old: Settings = serde_json::from_str(r#"{"font_size":12}"#).unwrap();
+        assert_eq!(old.sidebar_host_filter, HostFilter::All);
+        assert!(
+            serde_json::to_value(&old)
+                .unwrap()
+                .get("sidebar_host_filter")
+                .is_none(),
+            "All is written as nothing"
+        );
+        for filter in [
+            HostFilter::All,
+            HostFilter::Online,
+            HostFilter::Selected(BTreeSet::from([E1.to_owned()])),
+            HostFilter::Selected(BTreeSet::from([E2.to_owned(), E1.to_owned()])),
+        ] {
+            let settings = Settings {
+                sidebar_host_filter: filter.clone(),
+                ..Settings::default()
+            };
+            let saved = serde_json::to_value(&settings).unwrap();
+            let back: Settings = serde_json::from_value(saved.clone()).unwrap();
+            assert_eq!(back.sidebar_host_filter, filter);
+            match &filter {
+                HostFilter::All => assert!(saved.get("sidebar_host_filter").is_none()),
+                HostFilter::Online => assert_eq!(saved["sidebar_host_filter"], "online"),
+                HostFilter::Selected(set) => {
+                    assert_eq!(
+                        saved["sidebar_host_filter"],
+                        serde_json::to_value(set).unwrap(),
+                        "a selected set is a JSON array in a stable order"
+                    );
+                    let items = saved["sidebar_host_filter"].as_array().unwrap();
+                    assert_eq!(items.len(), set.len());
+                    assert_eq!(items[0], E1, "sorted by endpoint");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_host_filter_this_version_does_not_know_reads_as_all() {
+        for value in [
+            json!("all"),
+            json!("online"),
+            json!("future-mode"),
+            json!(""),
+            json!(null),
+            json!(7),
+            json!(true),
+            json!({"selected": [E1]}),
+            json!([]),
+            json!(["", "  "]),
+            json!([1, true, null]),
+        ] {
+            let settings: Settings =
+                serde_json::from_value(json!({"sidebar_host_filter": value.clone()})).unwrap();
+            let expected = if value == json!("online") {
+                HostFilter::Online
+            } else {
+                HostFilter::All
+            };
+            assert_eq!(settings.sidebar_host_filter, expected, "{value}");
+        }
+        let trimmed: Settings = serde_json::from_value(json!({
+            "sidebar_host_filter": [format!("  {E1}  "), "", E2, 4]
+        }))
+        .unwrap();
+        assert_eq!(
+            trimmed.sidebar_host_filter,
+            HostFilter::Selected(BTreeSet::from([E1.to_owned(), E2.to_owned()])),
+            "non-strings and blanks are dropped, values are trimmed"
+        );
+    }
+
+    #[test]
+    fn a_stale_selected_host_is_pruned_on_load_and_cleaned_on_the_next_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let mut raw = serde_json::to_value(Settings {
+            hosts: vec![host(E1, false), host(E2, false)],
+            ..Settings::default()
+        })
+        .unwrap();
+        raw["sidebar_host_filter"] = json!([E1, "unix:///run/rex-gone.sock"]);
+        std::fs::write(&path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+
+        let mut settings = Settings::load(&path).unwrap();
+        assert_eq!(
+            settings.sidebar_host_filter,
+            HostFilter::Selected(BTreeSet::from([E1.to_owned()])),
+            "the missing endpoint is dropped in memory"
+        );
+        assert_eq!(
+            on_disk(&path)["sidebar_host_filter"],
+            json!([E1, "unix:///run/rex-gone.sock"]),
+            "loading alone does not rewrite the file"
+        );
+        settings.save_merged(&path).unwrap();
+        assert_eq!(
+            on_disk(&path)["sidebar_host_filter"],
+            json!([E1]),
+            "the next merged save writes the pruned selection"
+        );
+    }
+
+    #[test]
+    fn a_selection_that_names_nothing_falls_back_to_all_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let mut raw = serde_json::to_value(two_hosts()).unwrap();
+        raw["sidebar_host_filter"] = json!(["unix:///run/rex-gone.sock"]);
+        std::fs::write(&path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+        let mut settings = Settings::load(&path).unwrap();
+        assert_eq!(settings.sidebar_host_filter, HostFilter::All);
+        settings.save_merged(&path).unwrap();
+        assert!(on_disk(&path).get("sidebar_host_filter").is_none());
+    }
+
+    #[test]
+    fn one_host_workspace_never_keeps_a_selection() {
+        let settings = Settings {
+            hosts: vec![host(E1, false)],
+            sidebar_host_filter: HostFilter::Selected(BTreeSet::from([E1.to_owned()])),
+            ..Settings::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        settings.save(&path).unwrap();
+        assert_eq!(
+            Settings::load(&path).unwrap().sidebar_host_filter,
+            HostFilter::All
+        );
+        let mut pruned = settings.clone();
+        pruned.sidebar_host_filter.prune(&pruned.hosts);
+        assert_eq!(pruned.sidebar_host_filter, HostFilter::All);
+    }
+
+    #[test]
+    fn merged_saves_keep_a_concurrent_filter_and_delete_a_reset_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        two_hosts().save(&path).unwrap();
+        let mut a = Settings::load(&path).unwrap();
+        let mut b = Settings::load(&path).unwrap();
+
+        // An unrelated edit in one window leaves the other window's filter on disk.
+        b.sidebar_host_filter = HostFilter::Selected(BTreeSet::from([E2.to_owned()]));
+        b.save_merged(&path).unwrap();
+        a.sidebar_open = true;
+        a.save_merged(&path).unwrap();
+        assert_eq!(
+            on_disk(&path)["sidebar_host_filter"],
+            json!([E2]),
+            "the other window's filter survives"
+        );
+
+        // This window now reads that filter and resets it to All: the key leaves the file.
+        let mut a = Settings::load(&path).unwrap();
+        assert_eq!(
+            a.sidebar_host_filter,
+            HostFilter::Selected(BTreeSet::from([E2.to_owned()]))
+        );
+        a.sidebar_host_filter = HostFilter::All;
+        a.save_merged(&path).unwrap();
+        assert!(
+            on_disk(&path).get("sidebar_host_filter").is_none(),
+            "a reset to All deletes the key"
+        );
+
+        // And Online writes its own word.
+        let mut a = Settings::load(&path).unwrap();
+        a.sidebar_host_filter = HostFilter::Online;
+        a.save_merged(&path).unwrap();
+        assert_eq!(on_disk(&path)["sidebar_host_filter"], "online");
+
+        // Two windows changing it at once: the later write wins, as one value.
+        let mut a = Settings::load(&path).unwrap();
+        let mut b = Settings::load(&path).unwrap();
+        a.sidebar_host_filter = HostFilter::Selected(BTreeSet::from([E1.to_owned()]));
+        a.save_merged(&path).unwrap();
+        b.sidebar_host_filter =
+            HostFilter::Selected(BTreeSet::from([E1.to_owned(), E2.to_owned()]));
+        b.save_merged(&path).unwrap();
+        assert_eq!(
+            on_disk(&path)["sidebar_host_filter"],
+            json!([E1, E2]),
+            "the whole filter is one value, never a merged set"
+        );
+    }
+
+    #[test]
+    fn the_host_filter_matches_endpoints_the_way_hosts_do() {
+        for (filter, endpoint, expected) in [
+            (HostFilter::All, E1, true),
+            (HostFilter::Online, E1, false),
+            (
+                HostFilter::Selected(BTreeSet::from([E1.to_owned()])),
+                E1,
+                true,
+            ),
+            (
+                HostFilter::Selected(BTreeSet::from([E1.to_owned()])),
+                E2,
+                false,
+            ),
+        ] {
+            assert_eq!(filter.includes(endpoint), expected, "{filter:?} {endpoint}");
+        }
+        // `prune` stores the saved host's own spelling, not the selection's.
+        let mut filter = HostFilter::Selected(BTreeSet::new());
+        filter.prune(&[host(E1, false)]);
+        assert_eq!(filter, HostFilter::All);
+        let mut filter = HostFilter::Selected(BTreeSet::from([
+            "unix:///run/rex-one.sock".to_owned(),
+            E2.to_owned(),
+        ]));
+        filter.prune(&[host(E1, false), host(E2, false)]);
+        assert_eq!(
+            filter,
+            HostFilter::Selected(BTreeSet::from([E1.to_owned(), E2.to_owned()]))
+        );
     }
 }

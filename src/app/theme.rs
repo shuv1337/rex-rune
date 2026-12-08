@@ -81,6 +81,9 @@ pub struct Palette {
     /// `MUTED` for a word on a keyboard-selected popover row: nudged toward `INK` where it
     /// misses 4.5:1 on the `SELECTION` fill.
     pub muted_on_selected: u32,
+    /// `ACCENT` for the sidebar's active host filter: nudged toward `INK` where it misses
+    /// 3:1 as an icon on the filter button's accent tint.
+    pub filter_ink: u32,
 }
 impl std::ops::Deref for Palette {
     type Target = PaletteSpec;
@@ -149,12 +152,15 @@ impl Palette {
         let muted_on_pill = readable_on_all(spec.muted, &pill_surfaces, spec.ink, overlay, 4.5);
         let muted_on_popover = readable(spec.muted, spec.popover, spec.ink, 4.5);
         let muted_on_selected = readable(spec.muted, selected, spec.ink, 4.5);
+        // The filter button's active tint sits on the rail; an icon needs 3:1 there.
+        let filter_ink = readable(spec.accent, over(overlay, rail, 0.11), spec.ink, 3.);
         Self {
             selection_strength,
             muted_on_rail,
             muted_on_pill,
             muted_on_popover,
             muted_on_selected,
+            filter_ink,
             match_ink: readable(spec.accent, spec.popover, spec.ink, 4.55),
             match_ink_selected: readable(spec.accent, selected, spec.ink, 4.55),
             match_danger: readable(spec.danger, spec.popover, spec.ink, 4.55),
@@ -214,6 +220,9 @@ pub fn muted_on_popover() -> u32 {
 }
 pub fn muted_on_selected() -> u32 {
     palette().muted_on_selected
+}
+pub fn filter_ink() -> u32 {
+    palette().filter_ink
 }
 
 fn readable_on_all(ink: u32, surfaces: &[u32], toward: u32, extreme: u32, floor: f32) -> u32 {
@@ -532,6 +541,14 @@ icon!(
     r#"circle cx="9" cy="9" r="5""#,
     r#"path d="m13 13 3.5 3.5""#
 );
+// A funnel: the sidebar's host filter, narrowing the list.
+icon!(
+    FILTER,
+    "rex-filter",
+    r#"path d="M4 6h12""#,
+    r#"path d="M6.5 10h7""#,
+    r#"path d="M8.5 14h3""#
+);
 // Insert path's field: a path on the terminal's machine, not a search.
 icon!(
     FOLDER,
@@ -742,6 +759,11 @@ mod tests {
             assert!(
                 contrast(p.muted, selected) < 4.5 || p.muted_on_rail == p.muted,
                 "{name}: MUTED itself where it reads"
+            );
+            // The active host filter is an icon, not a word: 3:1 on its accent tint.
+            assert!(
+                contrast(p.filter_ink, over(overlay, rail, 0.10)) >= 3.,
+                "{name}: host filter icon"
             );
             // A word on a toolbar pill reads on every docked and floating pill surface:
             // resting, hovered and active inside `chip()`'s track.
