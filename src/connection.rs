@@ -4391,9 +4391,11 @@ async fn run_data(
             let mut ack_slot: Option<Arc<AtomicU64>> = None;
             let mut output_ack = 0;
             let mut dirty = true;
-            let mut tick = tokio::time::interval(Duration::from_millis(16));
+            let mut last_frame_at = Instant::now();
+            let mut tick = tokio::time::interval(Duration::from_millis(8));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
+                let mut due = false;
                 tokio::select! {
                     bytes = wire::next_binary(&mut socket) => {
                         let bytes = bytes?;
@@ -4403,8 +4405,44 @@ async fn run_data(
                             let slot = ack_slot.get_or_insert_with(|| shared.model.lock().expect("terminal model").input_acks.slot());
                             output_ack = slot.load(Ordering::Acquire);
                         }
+                        let was_held = stream.sync_output()?;
                         if let Err(error) = stream.feed(&bytes) { welcome = None; return Err(error); }
                         dirty = true;
+                        // Draw what is already here, within one frame's budget: a burst of
+                        // stream messages costs one render, not one per message. Stop as soon
+                        // as a synchronized update ends so its finished frame is published
+                        // before the next `?2026h`.
+                        let mut drained = 1usize;
+                        let mut drained_bytes = bytes.len();
+                        const DRAIN_MESSAGES: usize = 32;
+                        const DRAIN_BYTES: usize = 256 * 1024;
+                        while drained < DRAIN_MESSAGES && drained_bytes < DRAIN_BYTES {
+                            use futures_util::FutureExt;
+                            let Some(next) = wire::next_binary(&mut socket).now_or_never() else {
+                                break;
+                            };
+                            let next = next?;
+                            if !next.is_empty() && rtt.enabled()
+                                && let Some(slot) = ack_slot.as_ref()
+                            {
+                                output_ack = slot.load(Ordering::Acquire);
+                            }
+                            drained += 1;
+                            drained_bytes += next.len();
+                            if let Err(error) = stream.feed(&next) { welcome = None; return Err(error); }
+                            if was_held && !stream.sync_output()? { break; }
+                        }
+                        let sync_just_ended = was_held && !stream.sync_output()?;
+                        if visible
+                            && sync_end_due(
+                                sync_just_ended,
+                                commands.is_empty(),
+                                dirty,
+                                last_frame_at.elapsed(),
+                            )
+                        {
+                            due = true;
+                        }
                     }
                     command = commands.recv_async() => match command {
                         Ok(DataCommand::Selection(input)) => if input.generation == shared.model.lock().expect("terminal model").restore_generation && let Some(terminal) = &stream.terminal {
@@ -4530,19 +4568,33 @@ async fn run_data(
                         Ok(DataCommand::Stop) | Err(_) => return Ok(true),
                     },
                     _ = tick.tick(), if visible && commands.is_empty() && (dirty || stream.terminal.as_ref().is_some_and(|t| selection.autoscrolling(t))) => {
-                        // Mid synchronized update: keep showing the last frame, check again next tick.
-                        if stream.render_held(Instant::now())? { continue; }
-                        if let Some(terminal) = &mut stream.terminal {
-                            selection.tick(terminal)?;
-                            let mut search_pending = match search.update(terminal) {
-                                Ok(pending) => pending,
-                                Err(error) => {
-                                    search = Default::default();
-                                    pending_copy_search = None;
-                                    shared.update(|m| m.notice = Some(format!("Search failed: {error:#}")));
-                                    false
-                                }
-                            };
+                        due = true;
+                    }
+                }
+                if !due
+                    && dirty
+                    && visible
+                    && commands.is_empty()
+                    && stream.terminal.as_ref().is_some_and(|t| selection.autoscrolling(t))
+                {
+                    due = true;
+                }
+                if !due {
+                    continue;
+                }
+                // Mid synchronized update: keep showing the last frame, check again next tick.
+                if stream.render_held(Instant::now())? { continue; }
+                if let Some(terminal) = &mut stream.terminal {
+                    selection.tick(terminal)?;
+                    let mut search_pending = match search.update(terminal) {
+                        Ok(pending) => pending,
+                        Err(error) => {
+                            search = Default::default();
+                            pending_copy_search = None;
+                            shared.update(|m| m.notice = Some(format!("Search failed: {error:#}")));
+                            false
+                        }
+                    };
                             if search_pending && pending_copy_search.is_some() {
                                 for _ in 0..64 {
                                     match search.update(terminal) {
@@ -4619,10 +4671,9 @@ async fn run_data(
                             });
                             if transitioned { shared.host_wake.notify(); }
                             dirty = search_pending;
-                        } else {
-                            dirty = false;
-                        }
-                    }
+                            last_frame_at = Instant::now();
+                } else {
+                    dirty = false;
                 }
             }
         }.await;
@@ -4642,6 +4693,17 @@ async fn run_data(
             }
         }
     }
+}
+
+/// The shortest gap between two frames when a finished synchronized update is drawn at
+/// once, so a program that spams updates is still bounded to 250 frames a second.
+pub const SYNC_END_PUBLISH_MIN: Duration = Duration::from_millis(4);
+
+/// Whether a synchronized update that just ended may be published now rather than at the
+/// next tick. A hold that has not ended keeps the last frame, a burst still arriving is
+/// drawn by the tick, and the floor bounds a program that spams finished updates.
+fn sync_end_due(sync_just_ended: bool, idle: bool, dirty: bool, since_last: Duration) -> bool {
+    sync_just_ended && idle && dirty && since_last >= SYNC_END_PUBLISH_MIN
 }
 
 /// Queued copy-mode jump/steps waiting for an in-flight search scan to settle.

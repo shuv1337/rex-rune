@@ -4465,3 +4465,21 @@ async fn list_syncs_cached_view_label_when_buffered_label_drop_is_suppressed_by_
         .unwrap()
         .unwrap();
 }
+
+#[test]
+fn a_finished_synchronized_update_publishes_at_once_within_a_floor() {
+    let floor = super::SYNC_END_PUBLISH_MIN;
+    assert_eq!(floor, Duration::from_millis(4));
+    // A finished update with nothing queued and a stale last frame draws now.
+    assert!(sync_end_due(true, true, true, floor));
+    assert!(sync_end_due(true, true, true, Duration::from_millis(16)));
+    assert!(
+        !sync_end_due(true, true, true, floor - Duration::from_millis(1)),
+        "a program spamming finished updates is bounded by the floor"
+    );
+    // An update that has not ended keeps the last frame, whatever the clock says.
+    assert!(!sync_end_due(false, true, true, Duration::from_secs(1)));
+    // Locally queued input and a clean terminal both wait for the tick.
+    assert!(!sync_end_due(true, false, true, Duration::from_secs(1)));
+    assert!(!sync_end_due(true, true, false, Duration::from_secs(1)));
+}

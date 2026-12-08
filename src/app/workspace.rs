@@ -28,6 +28,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
+    sync::Arc,
 };
 
 /// A host's identity for this run. Indices shift when a host is removed; ids never repeat,
@@ -100,6 +101,8 @@ pub struct Workspace {
     pub bindings: super::bindings::State,
     pub local_keymap: rex_rune::keymap::Resolved,
     pub keymap_generation: u64,
+    /// Shortcut hints derived from one effective keymap, rebuilt when its identity changes.
+    shortcut_cache: std::cell::RefCell<Option<super::keycaps::Cache>>,
     pub navigation: super::navigation::History,
     pub focus_history: super::focus_history::State,
     pub last_keypress: Option<std::time::Instant>,
@@ -381,6 +384,7 @@ impl Workspace {
             bindings: Default::default(),
             local_keymap,
             keymap_generation: 0,
+            shortcut_cache: Default::default(),
             navigation: Default::default(),
             focus_history: Default::default(),
             last_keypress: None,
@@ -1121,17 +1125,53 @@ impl Workspace {
             .filter(|k| self.model().connected && k.generation == self.keymap_generation)
     }
 
+    /// The effective bindings in try order. Production paths ask for the hint of one
+    /// action instead; tests compare the cache against this whole list.
+    #[cfg(test)]
     pub fn effective_bindings(&self) -> Vec<&rex_rune::keymap::ResolvedBinding> {
-        super::actions::effective(
-            self.effective_keymap(),
-            self.keymap_snapshot()
-                .map(|k| k.reply.actions.as_slice())
-                .unwrap_or(&[]),
-        )
+        let map = self.effective_keymap();
+        let cache = self.shortcut_hints();
+        cache
+            .effective()
+            .iter()
+            .map(|&index| &map.bindings[index])
+            .collect()
     }
 
-    pub fn shortcut_detail(&self, action: &str, args: &Value) -> String {
-        super::keycaps::spell(&self.shortcut_chords(action, args))
+    /// The shortcut hint cache for the effective keymap as it is now, rebuilt when the
+    /// host, connection, keymap identity or server revision behind it changes.
+    pub(super) fn shortcut_hints(&self) -> std::cell::Ref<'_, super::keycaps::Cache> {
+        let model = self.model();
+        let snapshot = model
+            .keymap
+            .clone()
+            .filter(|snapshot| model.connected && snapshot.generation == self.keymap_generation);
+        let key = super::keycaps::Key {
+            host: self.hosts[self.active].id,
+            connected: model.connected,
+            generation: self.keymap_generation,
+            revision: model.keymap_revision,
+            resolved: self.effective_keymap().id(),
+            // Holding the snapshot below keeps this pointer unique for as long as the
+            // cache lives, so a replaced snapshot can never land on the same address.
+            snapshot: snapshot
+                .as_ref()
+                .map_or(0, |snapshot| Arc::as_ptr(snapshot) as usize),
+        };
+        let current = {
+            let cached = self.shortcut_cache.borrow();
+            cached.as_ref().is_some_and(|cache| cache.key() == &key)
+        };
+        if !current {
+            let server = snapshot
+                .as_ref()
+                .map_or_else(Vec::new, |snapshot| snapshot.reply.actions.clone());
+            let cache = super::keycaps::Cache::new(key, self.effective_keymap(), &server, snapshot);
+            *self.shortcut_cache.borrow_mut() = Some(cache);
+        }
+        std::cell::Ref::map(self.shortcut_cache.borrow(), |cached| {
+            cached.as_ref().expect("shortcut cache built")
+        })
     }
 
     fn announce_keymap_problems(&mut self, index: usize) {

@@ -34,6 +34,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
+mod image_cache_tests;
 pub mod preview;
 #[cfg(test)]
 mod selection_tests;
@@ -71,7 +73,9 @@ pub struct Term {
     pub mouse: Option<MouseGesture>,
     /// The last cell a motion report named, so moves within a cell send nothing.
     pub mouse_cell: Option<(u16, u16)>,
-    images: HashMap<usize, (Arc<ImagePixels>, rune::Image)>,
+    images: HashMap<(i32, u32), CachedImage>,
+    /// Marks the images one `cache_images` pass kept, so the rest are evicted in one sweep.
+    image_stamp: u64,
     /// The link under the pointer while Ctrl is held, with the cell the pointer is on.
     pub link: Option<(usize, Link)>,
     /// The link a Ctrl+press went down on; releasing over the same link opens it.
@@ -291,6 +295,7 @@ impl Term {
             mouse: None,
             mouse_cell: None,
             images: HashMap::new(),
+            image_stamp: 0,
             link: None,
             pressed_link: None,
             search: None,
@@ -468,25 +473,71 @@ impl Term {
             self.images.clear();
             return;
         };
+        if frame.images.is_empty() {
+            self.images.clear();
+            return;
+        }
+        self.image_stamp = self.image_stamp.wrapping_add(1);
+        let stamp = self.image_stamp;
         // Keeping the pixel Arc beside the texture prevents pointer reuse from making
         // a fresh snapshot look like the previous image with the same protocol id.
         for image in &frame.images {
             let pixels = &image.pixels;
-            self.images
-                .entry(Arc::as_ptr(pixels) as usize)
-                .or_insert_with(|| {
-                    (
-                        Arc::clone(pixels),
-                        cache.rgba(pixels.width, pixels.height, Arc::clone(&pixels.rgba)),
-                    )
-                });
+            if let Some(cached) = self.images.get_mut(&(pixels.screen, pixels.id)) {
+                if !Arc::ptr_eq(&cached.pixels, pixels) {
+                    // A new frame of the same image reuses its handle, atlas slot and
+                    // node identity; Rune uploads from the shared buffer.
+                    cached.texture.set_shared(
+                        pixels.width,
+                        pixels.height,
+                        Arc::clone(&pixels.rgba),
+                    );
+                    cached.pixels = Arc::clone(pixels);
+                }
+                cached.stamp = stamp;
+            }
         }
-        self.images.retain(|key, _| {
-            frame
-                .images
-                .iter()
-                .any(|image| Arc::as_ptr(&image.pixels) as usize == *key)
-        });
+        // Evicted images hand their slots to new images of the same size, so a
+        // scrolling tile stream does not fragment the atlas.
+        let mut recycled: HashMap<(u32, u32), Vec<rune::Pixels>> = HashMap::new();
+        let stale: Vec<(i32, u32)> = self
+            .images
+            .iter()
+            .filter(|(_, cached)| cached.stamp != stamp)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in stale {
+            if let Some(cached) = self.images.remove(&key) {
+                recycled
+                    .entry((cached.pixels.width, cached.pixels.height))
+                    .or_default()
+                    .push(cached.texture);
+            }
+        }
+        for image in &frame.images {
+            let pixels = &image.pixels;
+            if self.images.contains_key(&(pixels.screen, pixels.id)) {
+                continue;
+            }
+            let texture = match recycled
+                .get_mut(&(pixels.width, pixels.height))
+                .and_then(Vec::pop)
+            {
+                Some(texture) => {
+                    texture.set_shared(pixels.width, pixels.height, Arc::clone(&pixels.rgba));
+                    texture
+                }
+                None => image_texture(cache, pixels),
+            };
+            self.images.insert(
+                (pixels.screen, pixels.id),
+                CachedImage {
+                    pixels: Arc::clone(pixels),
+                    texture,
+                    stamp,
+                },
+            );
+        }
     }
 
     fn display_frame(&self) -> Option<&Arc<Frame>> {
@@ -1059,21 +1110,6 @@ pub enum CursorLook {
     Hollow,
 }
 
-fn hash_cell(cell: &Cell, h: &mut DefaultHasher) {
-    cell.text.hash(h);
-    (cell.fg, cell.bg, cell.underline_color, cell.spacer_tail).hash(h);
-    let s = &cell.style;
-    (
-        s.bold,
-        s.italic,
-        s.faint,
-        s.strikethrough,
-        s.underline,
-        s.overline,
-    )
-        .hash(h);
-}
-
 #[derive(Clone, Copy, PartialEq)]
 struct RunStyle {
     fg: u32,
@@ -1610,9 +1646,38 @@ fn decoration_shape(style: &RunStyle, width: f32, height: f32, px: f32) -> Shape
     shape
 }
 
+/// One Kitty image's shared pixels and the GPU handle they made. The handle is
+/// updated in place, so its atlas slot and Rune node identity survive new frames.
+struct CachedImage {
+    pixels: Arc<ImagePixels>,
+    texture: rune::Pixels,
+    stamp: u64,
+}
+
+/// Kitty tiles are small enough for Rune's zero-copy shared path, which uploads
+/// straight-alpha pixels without hashing or a mip chain. A larger image takes the
+/// cache's off-thread premultiplied mips instead.
+const SHARED_IMAGE_MAX: u32 = 2048;
+
+/// Whether this image takes Rune's zero-copy shared path rather than the cache's mips.
+fn shares_pixels(pixels: &ImagePixels) -> bool {
+    pixels.width.max(pixels.height) <= SHARED_IMAGE_MAX
+}
+
+fn image_texture(cache: &rune::ImageCache, pixels: &ImagePixels) -> rune::Pixels {
+    if shares_pixels(pixels) {
+        rune::Pixels::from_shared(pixels.width, pixels.height, Arc::clone(&pixels.rgba))
+    } else {
+        cache
+            .rgba(pixels.width, pixels.height, Arc::clone(&pixels.rgba))
+            .pixels()
+            .clone()
+    }
+}
+
 fn image_el(
     image: &TermImage,
-    texture: &rune::Image,
+    texture: &rune::Pixels,
     frame: &Frame,
     m: &Metrics,
     start: usize,
@@ -1640,7 +1705,7 @@ fn image_el(
                 image.pixels.width as f32 * sx,
                 image.pixels.height as f32 * sy,
             )
-            .pixels(texture.pixels()),
+            .pixels(texture),
     )
 }
 
@@ -1784,9 +1849,7 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook) -> El {
                     .unwrap_or_default(),
             };
             let mut h = DefaultHasher::new();
-            for cell in cells {
-                hash_cell(cell, &mut h);
-            }
+            frame.row_hashes[y].hash(&mut h);
             (
                 &marks,
                 frame.bg,
@@ -1812,17 +1875,28 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook) -> El {
         }
         grid
     };
+    // Stable node keys: the same image keeps its Rune node across scrolls, so a moving
+    // tile reuses one node instead of invalidating every tile's identity.
+    let mut occurrences: HashMap<u32, usize> = HashMap::new();
+    let placements: Vec<(String, &TermImage)> = frame
+        .images
+        .iter()
+        .map(|image| {
+            let count = occurrences.entry(image.pixels.id).or_insert(0);
+            let node = format!("{key}/img:{}:{}", image.pixels.id, count);
+            *count += 1;
+            (node, image)
+        })
+        .collect();
     let images = |mut grid: El, layer: i32| {
-        for (index, image) in frame
-            .images
+        for (node, image) in placements
             .iter()
-            .enumerate()
             .filter(|(_, image)| image.placement.layer == layer)
         {
-            if let Some((_, texture)) = term.images.get(&(Arc::as_ptr(&image.pixels) as usize)) {
-                grid = grid.child(
-                    image_el(image, texture, frame, m, start).key(format!("{key}/image:{index}")),
-                );
+            let pixels = &image.pixels;
+            if let Some(cached) = term.images.get(&(pixels.screen, pixels.id)) {
+                grid =
+                    grid.child(image_el(image, &cached.texture, frame, m, start).key(node.clone()));
             }
         }
         grid
@@ -1836,10 +1910,17 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook) -> El {
     if frame.images.is_empty() {
         grid = rows(grid, RowPass::All);
     } else {
+        // Only a layer-between-images split needs two row passes; otherwise one pass
+        // draws every row behind no image.
+        let split = frame.images.iter().any(|image| image.placement.layer == 1);
         grid = images(grid, 0);
-        grid = rows(grid, RowPass::Background);
-        grid = images(grid, 1);
-        grid = rows(grid, RowPass::Text);
+        if split {
+            grid = rows(grid, RowPass::Background);
+            grid = images(grid, 1);
+            grid = rows(grid, RowPass::Text);
+        } else {
+            grid = rows(grid, RowPass::All);
+        }
         grid = images(grid, 2);
     }
     if let Some((_, link)) = &term.link {
@@ -2360,7 +2441,7 @@ mod tests {
         let frame = renderer.frame(&terminal).unwrap();
         let mut rt = Runtime::with_text(
             RowState {
-                cells: frame.cells[0].clone(),
+                cells: frame.cells[0].to_vec(),
             },
             view,
             (500., 50.),
@@ -2493,7 +2574,7 @@ mod tests {
                 .as_bytes(),
             );
             let frame = renderer.frame(&terminal).unwrap();
-            rt.update(|s, _| s.cells = frame.cells[0].clone());
+            rt.update(|s, _| s.cells = frame.cells[0].to_vec());
             rt.frame(1. / 60.);
             for e in rt.elements().into_iter().filter(|e| e.text.is_some()) {
                 assert!(
@@ -2667,7 +2748,7 @@ mod tests {
             .unwrap();
         let mut rt = Runtime::with_text(
             RowState {
-                cells: frame.cells[0].clone(),
+                cells: frame.cells[0].to_vec(),
             },
             scaled_view,
             (600., 100.),

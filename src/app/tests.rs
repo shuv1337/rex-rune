@@ -20,6 +20,8 @@ mod compatibility_tests;
 mod copy_mode_tests;
 #[path = "directory_tests.rs"]
 mod directory_tests;
+#[path = "hot_path_bench_tests.rs"]
+mod hot_path_bench_tests;
 #[path = "ports_tests.rs"]
 mod ports_tests;
 #[path = "program_resume_tests.rs"]
@@ -84,6 +86,8 @@ mod settings_nav_tests;
 mod settings_tests;
 #[path = "shared_hosts_tests.rs"]
 mod shared_hosts_tests;
+#[path = "shortcut_cache_tests.rs"]
+mod shortcut_cache_tests;
 #[path = "shortcuts_page_tests.rs"]
 mod shortcuts_page_tests;
 #[path = "sound_tests.rs"]
@@ -100,6 +104,8 @@ mod tab_icon_tests;
 mod tab_number_tests;
 #[path = "tab_tests.rs"]
 mod tab_tests;
+#[path = "term_image_tests.rs"]
+mod term_image_tests;
 #[path = "terminal_settings_tests.rs"]
 mod terminal_settings_tests;
 #[path = "title_row_tests.rs"]
@@ -110,6 +116,8 @@ mod titles_tests;
 mod toolbar_reveal_tests;
 #[path = "updates_tests.rs"]
 mod updates_tests;
+#[path = "wheel_commit_tests.rs"]
+mod wheel_commit_tests;
 #[path = "window_controls_tests.rs"]
 mod window_controls_tests;
 #[path = "wiring_tests.rs"]
