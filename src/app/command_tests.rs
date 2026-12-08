@@ -102,6 +102,7 @@ const IDS: &[&str] = &[
     "host.pair_device",
     "host.reconnect",
     "client.undo_close",
+    "host.filter",
     "host.collapse_others",
     "host.stop_server",
     "host.remove",

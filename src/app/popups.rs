@@ -405,6 +405,7 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
         PanelKind::Discover => "discover",
         PanelKind::Session => "session-menu",
         PanelKind::Host(_) => "host-menu",
+        PanelKind::HostFilter => "host-filter",
         PanelKind::Window => "tab-menu",
         PanelKind::ShortcutMenu => "shortcut-menu",
         _ => "pane-menu",
@@ -542,12 +543,19 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
                         Intent::Chrome(chrome) => {
                             Some(swatch(&s.chrome.library.resolve(chrome).1.palette))
                         }
-                        Intent::HostFilterSolo(host) if host_filter => Some(host_filter_checkbox(
-                            *host,
-                            entry.current,
-                            &entry.label,
-                            selected_row,
-                        )),
+                        Intent::HostFilterSolo(host) if host_filter => {
+                            let selected_count = match &s.settings.sidebar_host_filter {
+                                rex_rune::settings::HostFilter::Selected(set) => Some(set.len()),
+                                _ => None,
+                            };
+                            Some(host_filter_checkbox(
+                                *host,
+                                entry.current,
+                                selected_count,
+                                &entry.label,
+                                selected_row,
+                            ))
+                        }
                         _ => None,
                     },
                     subtitle,
@@ -933,11 +941,18 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
 
 /// A saved host's checkbox in the sidebar's filter list: pressed on its own, it toggles the
 /// host and leaves the list open; the row around it selects the host alone.
-fn host_filter_checkbox(host: usize, checked: bool, label: &str, selected: bool) -> El {
-    let help = if checked {
-        format!("Hide {label} from the sidebar")
-    } else {
-        format!("Show {label} in the sidebar")
+fn host_filter_checkbox(
+    host: usize,
+    checked: bool,
+    selected_count: Option<usize>,
+    label: &str,
+    selected: bool,
+) -> El {
+    let help = match (checked, selected_count) {
+        (true, Some(1)) => format!("Clear {label} filter to show all hosts"),
+        (true, _) => format!("Remove {label} from host filter"),
+        (false, Some(_)) => format!("Add {label} to host filter"),
+        (false, None) => format!("Filter sidebar to {label}"),
     };
     let mut check = el()
         .key(format!("host-filter-check:{host}"))

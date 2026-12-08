@@ -405,11 +405,12 @@ fn window_row(
 }
 
 fn note(text_: &str, color: u32) -> El {
-    row()
-        .h(NOTE_ROW)
-        .px(12.)
-        .center_y()
-        .child(text(text_.to_owned()).font(ui(12.5)).color(rgb(color)))
+    row().h(NOTE_ROW).px(12.).center_y().child(
+        text(text_.to_owned())
+            .font(ui(12.5))
+            .color(rgb(color))
+            .truncate(),
+    )
 }
 
 fn new_session(s: &Workspace, index: usize) -> El {
@@ -491,7 +492,6 @@ fn host_filter_label(s: &Workspace) -> String {
     match &s.settings.sidebar_host_filter {
         HostFilter::All => "Filter hosts · All Hosts".to_owned(),
         HostFilter::Online => "Filter hosts · Online Hosts".to_owned(),
-        HostFilter::Selected(set) if set.len() == 1 => "Filter hosts · 1 selected".to_owned(),
         HostFilter::Selected(set) => format!("Filter hosts · {} selected", set.len()),
     }
 }
@@ -527,6 +527,7 @@ fn host_filter_button(s: &Workspace) -> El {
     if active {
         button = button
             .fill(tint(0.10))
+            .hover(tint(0.11))
             .border(1., rgb(filter_ink()).alpha(0.55));
     } else {
         button = button.hover(tint(0.08));
@@ -623,7 +624,7 @@ pub fn sidebar(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
     }
     if hidden > 0 {
         // Zero room when nothing is hidden: the line is only there when it says something.
-        list = list.child(hidden_hosts_note(s, hidden).pb(GROUP_GAP));
+        list = list.child(hidden_hosts_note(s, hidden).mb(GROUP_GAP));
         height += NOTE_ROW + GROUP_GAP;
     }
     let viewport = cx.layout_size("sidebar-list").map_or(0., |[_, h]| h);

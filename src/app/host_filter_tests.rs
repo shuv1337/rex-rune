@@ -251,22 +251,109 @@ fn a_reconnect_brings_a_hidden_host_back_and_clears_the_hidden_line() {
 }
 
 #[test]
-fn removing_or_readdressing_the_only_selected_host_falls_back_to_all() {
+fn removing_a_selected_host_prunes_while_editing_its_address_follows_it() {
     let mut ws = sidebar_workspace(3);
     ws.settings.sidebar_host_filter = selected(&[&endpoint(&ws, 2)]);
     ws.remove_host(2, &mut rune::Tx::default());
     assert_eq!(ws.settings.sidebar_host_filter, HostFilter::All);
     assert!(ws.host_visible_in_sidebar(0));
 
+    // Editing one host in a two-host selection migrates its endpoint instead of hiding it.
     let mut ws = sidebar_workspace(3);
-    ws.settings.sidebar_host_filter = selected(&[&endpoint(&ws, 1)]);
-    ws.edit_host(
-        1,
-        "renamed".into(),
-        "unix:///nonexistent/rex-filter-edited.sock".into(),
-        None,
+    let ep1 = endpoint(&ws, 1);
+    let ep2 = endpoint(&ws, 2);
+    ws.settings.sidebar_host_filter = selected(&[&ep1, &ep2]);
+    let edited = "unix:///nonexistent/rex-filter-edited.sock";
+    ws.edit_host(1, "renamed".into(), edited.into(), None);
+    assert_eq!(ws.settings.sidebar_host_filter, selected(&[edited, &ep2]));
+    assert!(ws.host_visible_in_sidebar(1));
+    assert!(ws.host_visible_in_sidebar(2));
+}
+
+#[test]
+fn shared_host_endpoint_edits_migrate_the_filter_through_both_write_and_sync_paths() {
+    use crate::app::shared_hosts::PendingSharedWrite;
+    use rex_rune::connection::hosts::{SharedHostState, WriteKind, WriteOutcome, WriteResult};
+    use rex_rune::hosts::{SharedHost, SharedHostList};
+    use rex_rune::settings::SharedLink;
+
+    // 1. Confirmed local shared-host edit (PendingSharedWrite::Edit -> WriteOutcome::Put).
+    let mut ws = sidebar_workspace(3);
+    let source_ep = endpoint(&ws, 0);
+    let old_ep = endpoint(&ws, 1);
+    let ep2 = endpoint(&ws, 2);
+    ws.settings.hosts[1].shared = Some(SharedLink {
+        id: "host:one".into(),
+        from: source_ep.clone(),
+    });
+    ws.settings.sidebar_host_filter = selected(&[&old_ep, &ep2]);
+    let new_ep = "ssh://moved-host";
+    ws.shared_hosts.pending_writes.insert(
+        42,
+        PendingSharedWrite::Edit {
+            shared_id: "host:one".into(),
+            source_endpoint: source_ep.clone(),
+            shell: None,
+            apply_shell: false,
+            shell_changed: false,
+            previous_endpoint: old_ep.clone(),
+            next_endpoint: new_ep.into(),
+            ssh_review_endpoint: None,
+        },
     );
-    assert_eq!(ws.settings.sidebar_host_filter, HostFilter::All);
+    let put_host = SharedHost::from_value(&serde_json::json!({
+        "id": "host:one",
+        "label": "one-moved",
+        "endpoints": [new_ep],
+    }))
+    .unwrap();
+    ws.apply_shared_writes(
+        vec![WriteResult {
+            id: 42,
+            epoch: 0,
+            kind: WriteKind::Put,
+            outcome: WriteOutcome::Put {
+                host: put_host,
+                hash: "h1".into(),
+            },
+        }],
+        &mut rune::Tx::default(),
+    );
+    assert_eq!(ws.settings.sidebar_host_filter, selected(&[new_ep, &ep2]));
+    assert!(ws.host_visible_in_sidebar(1));
+
+    // 2. Remote shared-host address change arriving via sync_shared_hosts.
+    let mut ws = sidebar_workspace(3);
+    let source_ep = rex_rune::platform::local::default_endpoint();
+    ws.settings.hosts[0].endpoint = source_ep.clone();
+    let old_ep = endpoint(&ws, 1);
+    let ep2 = endpoint(&ws, 2);
+    ws.settings.hosts[1].shared = Some(SharedLink {
+        id: "host:remote".into(),
+        from: source_ep.clone(),
+    });
+    ws.settings.sync_shared_hosts = true;
+    ws.settings.sidebar_host_filter = selected(&[&old_ep, &ep2]);
+    let remote_new = "ssh://readdressed-by-peer";
+    let synced_host = SharedHost::from_value(&serde_json::json!({
+        "id": "host:remote",
+        "label": "peer-edited",
+        "endpoints": [remote_new],
+    }))
+    .unwrap();
+    ws.hosts[0].model.connected = true;
+    ws.hosts[0].model.shared_revision = 1;
+    ws.hosts[0].model.shared = SharedHostState::Loaded(SharedHostList {
+        hosts: vec![synced_host],
+        hash: "h2".into(),
+        diagnostics: Vec::new(),
+    });
+    ws.sync_shared_hosts(0, &mut rune::Tx::default());
+    assert_eq!(
+        ws.settings.sidebar_host_filter,
+        selected(&[remote_new, &ep2])
+    );
+    assert!(ws.host_visible_in_sidebar(1));
 }
 
 #[test]
@@ -429,4 +516,128 @@ fn a_selection_is_a_stable_sorted_array() {
         serde_json::to_value(&one).unwrap(),
         serde_json::json!(["unix:///run/a.sock", "unix:///run/b.sock"])
     );
+}
+
+#[test]
+fn keyboard_enter_solos_a_host_and_space_ignores_modifiers_and_repeats() {
+    let ws = sidebar_workspace(3);
+    let ep0 = endpoint(&ws, 0);
+    let ep1 = endpoint(&ws, 1);
+    let mut rt = runtime(ws);
+
+    // Open via Commands ("Filter sidebar hosts…") for keyboard-only users.
+    rt.update(|s, tx| s.perform(Intent::OpenHostFilter, tx));
+    settle(&mut rt);
+    assert!(matches!(
+        rt.state.panel.as_ref().map(|p| &p.kind),
+        Some(PanelKind::HostFilter)
+    ));
+    // Under All, checkboxes describe filtering rather than claiming an already-visible host is hidden.
+    assert_eq!(
+        label(&rt, "host-filter-check:0"),
+        format!("Filter sidebar to {}", rt.state.settings.hosts[0].label)
+    );
+
+    // Move down past Online Hosts onto host 0.
+    press(&mut rt, Key::Down);
+    press(&mut rt, Key::Down);
+    settle(&mut rt);
+
+    // Ctrl+Space must not toggle the checkbox.
+    rt.key(KeyEvent {
+        key: Key::Text(" ".into()),
+        mods: Mods {
+            ctrl: true,
+            ..Mods::default()
+        },
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.settings.sidebar_host_filter, HostFilter::All);
+
+    // Plain Space toggles host 0 and stays open; Enter on host 1 solos host 1 and closes.
+    press(&mut rt, Key::Text(" ".into()));
+    settle(&mut rt);
+    assert_eq!(rt.state.settings.sidebar_host_filter, selected(&[&ep0]));
+    assert!(rt.state.panel.is_some());
+    assert_eq!(
+        label(&rt, "host-filter-check:0"),
+        format!(
+            "Clear {} filter to show all hosts",
+            rt.state.settings.hosts[0].label
+        )
+    );
+    assert_eq!(
+        label(&rt, "host-filter-check:1"),
+        format!("Add {} to host filter", rt.state.settings.hosts[1].label)
+    );
+
+    press(&mut rt, Key::Down);
+    press(&mut rt, Key::Enter);
+    settle(&mut rt);
+    assert!(rt.state.panel.is_none());
+    assert_eq!(rt.state.settings.sidebar_host_filter, selected(&[&ep1]));
+}
+
+#[test]
+fn prefetch_navigation_drag_collapse_and_unfiltered_popups_follow_the_filter() {
+    let mut ws = sidebar_workspace(3);
+    connect(&mut ws, 0, &["s0"]);
+    connect(&mut ws, 1, &["s1"]);
+    connect(&mut ws, 2, &["s2"]);
+    ws.hosts[0].model.selected = Some("s0".into());
+    ws.settings.vertical_tabs = true;
+
+    // Filter to host 0 alone: hosts 1 and 2 are hidden.
+    ws.set_host_filter(selected(&[&endpoint(&ws, 0)]), &mut rune::Tx::default());
+    assert_eq!(ws.hosts[0].prefetch.len(), 1);
+    assert!(
+        ws.hosts[1].prefetch.is_empty() && ws.hosts[2].prefetch.is_empty(),
+        "hidden hosts do not prefetch sidebar tabs"
+    );
+
+    // Both session cycling and tab cycling stay within visible hosts.
+    assert_eq!(ws.session_stop_count(), 1);
+    ws.cycle_session(1, &mut rune::Tx::default());
+    assert_eq!(ws.active, 0);
+    ws.cycle_tab(1, &mut rune::Tx::default());
+    assert_eq!(ws.active, 0);
+
+    // Collapse other hosts is unavailable while no other visible host is expanded,
+    // and once another host is visible, collapsing folds every non-active host.
+    assert!(
+        !ws.commands()
+            .into_iter()
+            .find(|c| c.id == "host.collapse_others")
+            .unwrap()
+            .entry
+            .enabled
+    );
+    assert!(
+        ws.commands()
+            .into_iter()
+            .find(|c| c.id == "host.filter")
+            .unwrap()
+            .entry
+            .enabled
+    );
+    ws.set_host_filter(
+        selected(&[&endpoint(&ws, 0), &endpoint(&ws, 1)]),
+        &mut rune::Tx::default(),
+    );
+    assert_eq!(ws.hosts[1].prefetch.len(), 1);
+    assert!(ws.hosts[2].prefetch.is_empty());
+    assert_eq!(ws.session_stop_count(), 2);
+    ws.collapse_other_hosts();
+    assert!(!ws.settings.hosts[0].collapsed);
+    assert!(ws.settings.hosts[1].collapsed);
+    assert!(
+        ws.settings.hosts[2].collapsed,
+        "hidden hosts fold too so unhiding them does not surprise"
+    );
+
+    // Switch host and Choose host remain unfiltered so any saved host is reachable.
+    ws.open_panel(PanelKind::Hosts(String::new()), "Switch host", &[]);
+    assert_eq!(ws.entries().len(), 3);
+    ws.open_panel(PanelKind::Hosts("new".into()), "Create on", &[]);
+    assert_eq!(ws.entries().len(), 3);
 }

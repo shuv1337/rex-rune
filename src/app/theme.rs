@@ -82,7 +82,7 @@ pub struct Palette {
     /// misses 4.5:1 on the `SELECTION` fill.
     pub muted_on_selected: u32,
     /// `ACCENT` for the sidebar's active host filter: nudged toward `INK` where it misses
-    /// 3:1 as an icon on the filter button's accent tint.
+    /// 3:1 as an icon on the filter button's resting or hovered neutral tint.
     pub filter_ink: u32,
 }
 impl std::ops::Deref for Palette {
@@ -152,8 +152,10 @@ impl Palette {
         let muted_on_pill = readable_on_all(spec.muted, &pill_surfaces, spec.ink, overlay, 4.5);
         let muted_on_popover = readable(spec.muted, spec.popover, spec.ink, 4.5);
         let muted_on_selected = readable(spec.muted, selected, spec.ink, 4.5);
-        // The filter button's active tint sits on the rail; an icon needs 3:1 there.
-        let filter_ink = readable(spec.accent, over(overlay, rail, 0.11), spec.ink, 3.);
+        // The filter button's active neutral tint sits on the rail (resting 10%, hover 11%);
+        // an icon needs 3:1 on both.
+        let filter_surfaces = [over(overlay, rail, 0.10), over(overlay, rail, 0.11)];
+        let filter_ink = readable_on_all(spec.accent, &filter_surfaces, spec.ink, overlay, 3.);
         Self {
             selection_strength,
             muted_on_rail,
@@ -760,11 +762,14 @@ mod tests {
                 contrast(p.muted, selected) < 4.5 || p.muted_on_rail == p.muted,
                 "{name}: MUTED itself where it reads"
             );
-            // The active host filter is an icon, not a word: 3:1 on its accent tint.
-            assert!(
-                contrast(p.filter_ink, over(overlay, rail, 0.10)) >= 3.,
-                "{name}: host filter icon"
-            );
+            // The active host filter is an icon, not a word: 3:1 on both its resting
+            // (10%) and hovered (11%) neutral tints.
+            for alpha in [0.10, 0.11] {
+                assert!(
+                    contrast(p.filter_ink, over(overlay, rail, alpha)) >= 3.,
+                    "{name}: host filter icon at {alpha}"
+                );
+            }
             // A word on a toolbar pill reads on every docked and floating pill surface:
             // resting, hovered and active inside `chip()`'s track.
             let docked_track = p

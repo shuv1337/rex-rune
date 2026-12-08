@@ -541,8 +541,15 @@ impl Workspace {
                             }
                             host.remote_control = false;
                             let old = std::mem::replace(&mut host.endpoint, target_endpoint);
+                            let new_endpoint = self.settings.hosts[row_idx].endpoint.clone();
                             self.settings.sessions.remove(&old);
                             self.settings.recent_paths.remove(&old);
+                            self.settings
+                                .sidebar_host_filter
+                                .replace_endpoint(&old, &new_endpoint);
+                            self.settings
+                                .sidebar_host_filter
+                                .prune(&self.settings.hosts);
                             let state = self.spawn_host(row_idx, false);
                             let old_state = std::mem::replace(&mut self.hosts[row_idx], state);
                             self.forget_host(old_state);
@@ -788,8 +795,12 @@ impl Workspace {
                         host.label = upd.label;
                         host.remote_control = false;
                         let old = std::mem::replace(&mut host.endpoint, upd.endpoint);
+                        let new_endpoint = self.settings.hosts[upd.index].endpoint.clone();
                         self.settings.sessions.remove(&old);
                         self.settings.recent_paths.remove(&old);
+                        self.settings
+                            .sidebar_host_filter
+                            .replace_endpoint(&old, &new_endpoint);
                         let state = self.spawn_host(upd.index, false);
                         let old_state = std::mem::replace(&mut self.hosts[upd.index], state);
                         self.forget_host(old_state);
@@ -797,6 +808,9 @@ impl Workspace {
                             self.drag = None;
                             self.layer_drag = None;
                         }
+                        self.settings
+                            .sidebar_host_filter
+                            .prune(&self.settings.hosts);
                         self.update_visibility();
                     } else {
                         self.settings.hosts[upd.index].label = upd.label;
@@ -804,7 +818,6 @@ impl Workspace {
                     dirty = true;
                 }
                 if endpoint_changed {
-                    // A selected endpoint that just changed addresses no longer names a host.
                     self.settings
                         .sidebar_host_filter
                         .prune(&self.settings.hosts);

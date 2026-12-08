@@ -28,6 +28,8 @@ pub enum Intent {
     SwitchHost(usize),
     MovePaneTo(String),
     RetryHost(usize),
+    /// Open the sidebar host filter list.
+    OpenHostFilter,
     /// Show every saved host in the sidebar, and close the filter list.
     HostFilterAll,
     /// Show only connected hosts in the sidebar, and close the filter list.

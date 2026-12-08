@@ -508,11 +508,8 @@ impl Workspace {
             return;
         }
         let active = self.active;
-        let visible: Vec<bool> = (0..self.settings.hosts.len())
-            .map(|index| self.host_visible_in_sidebar(index))
-            .collect();
         for (index, host) in self.settings.hosts.iter_mut().enumerate() {
-            host.collapsed |= index != active && visible[index];
+            host.collapsed |= index != active;
         }
         self.save();
     }
@@ -1067,6 +1064,14 @@ impl Workspace {
             );
         }
         rows.extend([
+            Command::new(
+                "host.filter",
+                G,
+                "Filter sidebar hosts…",
+                Intent::OpenHostFilter,
+            )
+            .enabled(self.hosts.len() > 1)
+            .keywords("online hosts hide show sidebar"),
             Command::action(
                 "host.collapse_others",
                 G,

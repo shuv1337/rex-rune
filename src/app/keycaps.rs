@@ -96,7 +96,8 @@ pub fn width(chords: &[Vec<String>]) -> f32 {
     let mut total = 0.;
     for (i, chord) in chords.iter().enumerate() {
         if i > 0 {
-            total += rune::text::measure("then", &[], ui(10.5), None).0 + 4.;
+            // `then` has mx(2) (+4) plus the row's gap(2) on both sides (+4).
+            total += rune::text::measure("then", &[], ui(10.5), None).0 + 8.;
         }
         for (j, cap) in chord.iter().enumerate() {
             if j > 0 {

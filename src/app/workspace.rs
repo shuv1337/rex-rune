@@ -692,11 +692,15 @@ impl Workspace {
         if host.endpoint != endpoint {
             host.remote_control = false;
             let old = std::mem::replace(&mut host.endpoint, endpoint);
+            let new_endpoint = self.settings.hosts[index].endpoint.clone();
             self.settings.sessions.remove(&old);
             // An endpoint edit means another machine, not a history migration.
             self.settings.recent_paths.remove(&old);
-            // A selection of the old endpoint names no saved host now; it falls back to All
-            // rather than silently hiding everything but the active host.
+            // Follow this host row's new endpoint in the sidebar filter so editing a
+            // selected host does not make it vanish from the sidebar.
+            self.settings
+                .sidebar_host_filter
+                .replace_endpoint(&old, &new_endpoint);
             self.settings
                 .sidebar_host_filter
                 .prune(&self.settings.hosts);
@@ -1737,6 +1741,7 @@ impl Workspace {
             panel.anchor_to = Some("sidebar-host-filter".to_owned());
             if let Some(current) = current {
                 panel.selected = current;
+                panel.reveal = current != 0;
                 panel.row = entries[current]
                     .id
                     .as_deref()
@@ -1750,6 +1755,7 @@ impl Workspace {
     pub fn set_host_filter(&mut self, filter: HostFilter, tx: &mut Tx) {
         if self.settings.sidebar_host_filter != filter {
             self.settings.sidebar_host_filter = filter;
+            self.sync_prefetch();
             self.save();
         }
         if self.panel.is_some() {
@@ -1785,6 +1791,7 @@ impl Workspace {
         };
         if self.settings.sidebar_host_filter != filter {
             self.settings.sidebar_host_filter = filter;
+            self.sync_prefetch();
             self.save();
         }
     }
@@ -1877,6 +1884,7 @@ impl Workspace {
                 self.open_panel(PanelKind::Hosts(query), &title, &[])
             }
             Intent::RetryHost(host) => self.send(host, HostCommand::Reconnect),
+            Intent::OpenHostFilter => self.open_host_filter(tx),
             Intent::HostFilterAll => self.set_host_filter(HostFilter::All, tx),
             Intent::HostFilterOnline => self.set_host_filter(HostFilter::Online, tx),
             Intent::HostFilterSolo(host) => {

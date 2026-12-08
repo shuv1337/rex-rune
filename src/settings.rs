@@ -226,13 +226,38 @@ impl HostFilter {
         }
     }
 
+    /// Follow a saved host whose endpoint was edited: if `old` was selected, replace it
+    /// with `new` so the host stays visible in the sidebar instead of disappearing.
+    pub fn replace_endpoint(&mut self, old: &str, new: &str) {
+        let Self::Selected(set) = self else {
+            return;
+        };
+        if set
+            .iter()
+            .any(|saved| crate::hosts::same_endpoint(saved, old))
+        {
+            set.retain(|saved| !crate::hosts::same_endpoint(saved, old));
+            let new = new.trim();
+            if !new.is_empty() {
+                set.insert(new.to_owned());
+            }
+        }
+        if set.is_empty() {
+            *self = Self::All;
+        }
+    }
+
     /// Drop endpoints no saved host has any more, and store the hosts' own spelling. A
     /// selection that no longer names a host, or a workspace with one host, is `All`.
     pub fn prune(&mut self, hosts: &[Host]) {
+        if hosts.len() <= 1 {
+            *self = Self::All;
+            return;
+        }
         let Self::Selected(set) = self.clone() else {
             return;
         };
-        if set.is_empty() || hosts.len() <= 1 {
+        if set.is_empty() {
             *self = Self::All;
             return;
         }
@@ -2555,18 +2580,54 @@ mod tests {
         ] {
             assert_eq!(filter.includes(endpoint), expected, "{filter:?} {endpoint}");
         }
-        // `prune` stores the saved host's own spelling, not the selection's.
+        // `prune` stores the saved host's own spelling, not the selection's, and resets
+        // any non-All filter (including Online) when only one host remains.
         let mut filter = HostFilter::Selected(BTreeSet::new());
         filter.prune(&[host(E1, false)]);
         assert_eq!(filter, HostFilter::All);
+        let mut online = HostFilter::Online;
+        online.prune(&[host(E1, false)]);
+        assert_eq!(online, HostFilter::All);
+
+        let canonical_host = "https://example.com";
         let mut filter = HostFilter::Selected(BTreeSet::from([
-            "unix:///run/rex-one.sock".to_owned(),
+            "https://EXAMPLE.com:443/".to_owned(),
             E2.to_owned(),
         ]));
-        filter.prune(&[host(E1, false), host(E2, false)]);
+        filter.prune(&[host(canonical_host, false), host(E2, false)]);
         assert_eq!(
             filter,
-            HostFilter::Selected(BTreeSet::from([E1.to_owned(), E2.to_owned()]))
+            HostFilter::Selected(BTreeSet::from([canonical_host.to_owned(), E2.to_owned()]))
+        );
+
+        // `replace_endpoint` migrates a selected host across an address edit without
+        // hiding it or disturbing other selected hosts.
+        let edited = "unix:///run/rex-two-new.sock";
+        filter.replace_endpoint(E2, edited);
+        assert_eq!(
+            filter,
+            HostFilter::Selected(BTreeSet::from([
+                canonical_host.to_owned(),
+                edited.to_owned()
+            ]))
+        );
+        // Editing a host that is not selected leaves the selection untouched.
+        filter.replace_endpoint(E1, "unix:///run/rex-other.sock");
+        assert_eq!(
+            filter,
+            HostFilter::Selected(BTreeSet::from([
+                canonical_host.to_owned(),
+                edited.to_owned()
+            ]))
+        );
+        // Matching uses canonical endpoint equality.
+        filter.replace_endpoint("https://EXAMPLE.com:443/", "https://renamed.example");
+        assert_eq!(
+            filter,
+            HostFilter::Selected(BTreeSet::from([
+                "https://renamed.example".to_owned(),
+                edited.to_owned()
+            ]))
         );
     }
 }
