@@ -232,3 +232,95 @@ fn large_images_take_the_cache_mip_chain_instead_of_the_shared_path() {
     let cached = image_texture(&cache, &large);
     assert_eq!(cached.size(), (0, 0));
 }
+
+#[test]
+fn large_image_in_place_update_never_poisons_image_cache() {
+    let mut pane = Pane::new(&kitty(1, 2049, 1, [255, 0, 0, 255]));
+    let red_rgba = Arc::clone(&pane.images()[0].pixels.rgba);
+    let red_entry = pane.cache.rgba(2049, 1, Arc::clone(&red_rgba));
+    let (red_id, _, _, _) = handle(red_entry.pixels());
+    assert_eq!(pane.handle(1).0, red_id);
+    assert!(!pane.term.images[&(pane.screen(), 1)].shared);
+
+    // Replacing the same protocol id with new large pixels must obtain a fresh
+    // cache handle instead of calling set_shared on Rune's ImageCache entry.
+    pane.show(&kitty(1, 2049, 1, [0, 0, 255, 255]));
+    let blue_rgba = Arc::clone(&pane.images()[0].pixels.rgba);
+    let blue_entry = pane.cache.rgba(2049, 1, Arc::clone(&blue_rgba));
+    let (blue_id, _, _, _) = handle(blue_entry.pixels());
+    assert_ne!(
+        blue_id, red_id,
+        "distinct large images have distinct cache handles"
+    );
+    assert_eq!(pane.handle(1).0, blue_id);
+    assert!(!pane.term.images[&(pane.screen(), 1)].shared);
+    assert_eq!(
+        handle(pane.cache.rgba(2049, 1, red_rgba).pixels()).0,
+        red_id,
+        "the original ImageCache entry stays intact"
+    );
+}
+
+#[test]
+fn transitions_across_the_shared_image_ceiling_never_reuse_handles() {
+    let mut pane = Pane::new(&kitty(1, 4, 4, [255, 0, 0, 255]));
+    let (small_id, _, _, _) = pane.handle(1);
+    assert!(pane.term.images[&(pane.screen(), 1)].shared);
+
+    // Growing past 2048 px switches from a private shared handle to Rune's ImageCache.
+    pane.show(&kitty(1, 2049, 1, [0, 255, 0, 255]));
+    let large_rgba = Arc::clone(&pane.images()[0].pixels.rgba);
+    // Keep a live ImageCache handle (as another pane sharing this image would) so
+    // the cache entry stays resident across the transition back to <= 2048 px.
+    let large_entry = pane.cache.rgba(2049, 1, Arc::clone(&large_rgba));
+    let large_cache_id = handle(large_entry.pixels()).0;
+    let (large_id, _, _, _) = pane.handle(1);
+    assert_ne!(large_id, small_id);
+    assert_eq!(large_id, large_cache_id);
+    assert!(!pane.term.images[&(pane.screen(), 1)].shared);
+
+    // Shrinking back under 2048 px switches back to a fresh private shared handle
+    // without overwriting the ImageCache handle to 4x4.
+    pane.show(&kitty(1, 4, 4, [0, 0, 255, 255]));
+    let (back_small_id, width, height, _) = pane.handle(1);
+    assert_ne!(back_small_id, large_id);
+    assert_eq!((width, height), (4, 4));
+    assert!(pane.term.images[&(pane.screen(), 1)].shared);
+    let still_large = pane.cache.rgba(2049, 1, large_rgba);
+    assert_eq!(handle(still_large.pixels()).0, large_cache_id);
+    assert_ne!(
+        still_large.pixels().size(),
+        (4, 4),
+        "the cached large handle was never overwritten with the small tile's size"
+    );
+}
+
+#[test]
+fn evicted_large_image_is_never_recycled() {
+    let mut pane = Pane::new(&kitty(1, 2049, 1, [255, 0, 0, 255]));
+    let red_rgba = Arc::clone(&pane.images()[0].pixels.rgba);
+    // Keep the ImageCache entry alive as another consumer would while this pane evicts it.
+    let red_entry = pane.cache.rgba(2049, 1, Arc::clone(&red_rgba));
+    let (first_id, _, _, _) = pane.handle(1);
+    assert_eq!(handle(red_entry.pixels()).0, first_id);
+    assert!(!pane.term.images[&(pane.screen(), 1)].shared);
+
+    // Evict image 1 and introduce image 2 with the exact same >2048 px dimensions.
+    pane.show(
+        &[
+            b"\x1b_Ga=d,d=i,i=1,q=2\x1b\\".to_vec(),
+            kitty(2, 2049, 1, [0, 255, 0, 255]),
+        ]
+        .concat(),
+    );
+    let (second_id, _, _, _) = pane.handle(2);
+    assert_ne!(
+        second_id, first_id,
+        "an evicted ImageCache handle must never be recycled via set_shared"
+    );
+    assert!(!pane.term.images[&(pane.screen(), 2)].shared);
+    assert_eq!(
+        handle(pane.cache.rgba(2049, 1, red_rgba).pixels()).0,
+        first_id
+    );
+}

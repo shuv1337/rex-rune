@@ -712,8 +712,12 @@ impl Renderer {
                     .map(|s| (usize::from(s.start_x), usize::from(s.end_x))),
             );
             let id = row.id()?;
-            live.insert(id);
+            let cacheable = !id.is_none();
+            if cacheable {
+                live.insert(id);
+            }
             if reuse
+                && cacheable
                 && !row.dirty()?
                 && let Some(cached) = self.cached.get(&id)
             {
@@ -773,14 +777,16 @@ impl Renderer {
             }
             let cells: Arc<[Cell]> = line.into();
             let hash = row_hash(&cells);
-            self.cached.insert(
-                id,
-                CachedRow {
-                    cells: Arc::clone(&cells),
-                    hash,
-                    wrapped,
-                },
-            );
+            if cacheable {
+                self.cached.insert(
+                    id,
+                    CachedRow {
+                        cells: Arc::clone(&cells),
+                        hash,
+                        wrapped,
+                    },
+                );
+            }
             frame.cells.push(cells);
             frame.row_hashes.push(hash);
             y += 1;

@@ -4405,9 +4405,10 @@ async fn run_data(
                             let slot = ack_slot.get_or_insert_with(|| shared.model.lock().expect("terminal model").input_acks.slot());
                             output_ack = slot.load(Ordering::Acquire);
                         }
-                        let was_held = stream.sync_output()?;
+                        let mut held = stream.sync_output()?;
                         if let Err(error) = stream.feed(&bytes) { welcome = None; return Err(error); }
                         dirty = true;
+                        let mut sync_just_ended = advance_sync_hold(&mut held, stream.sync_output()?);
                         // Draw what is already here, within one frame's budget: a burst of
                         // stream messages costs one render, not one per message. Stop as soon
                         // as a synchronized update ends so its finished frame is published
@@ -4416,23 +4417,29 @@ async fn run_data(
                         let mut drained_bytes = bytes.len();
                         const DRAIN_MESSAGES: usize = 32;
                         const DRAIN_BYTES: usize = 256 * 1024;
-                        while drained < DRAIN_MESSAGES && drained_bytes < DRAIN_BYTES {
+                        while !sync_just_ended
+                            && drained < DRAIN_MESSAGES
+                            && drained_bytes < DRAIN_BYTES
+                        {
                             use futures_util::FutureExt;
                             let Some(next) = wire::next_binary(&mut socket).now_or_never() else {
                                 break;
                             };
                             let next = next?;
-                            if !next.is_empty() && rtt.enabled()
-                                && let Some(slot) = ack_slot.as_ref()
-                            {
+                            if !next.is_empty() && rtt.enabled() {
+                                let slot = ack_slot.get_or_insert_with(|| {
+                                    shared.model.lock().expect("terminal model").input_acks.slot()
+                                });
                                 output_ack = slot.load(Ordering::Acquire);
                             }
                             drained += 1;
                             drained_bytes += next.len();
                             if let Err(error) = stream.feed(&next) { welcome = None; return Err(error); }
-                            if was_held && !stream.sync_output()? { break; }
+                            if advance_sync_hold(&mut held, stream.sync_output()?) {
+                                sync_just_ended = true;
+                                break;
+                            }
                         }
-                        let sync_just_ended = was_held && !stream.sync_output()?;
                         if visible
                             && sync_end_due(
                                 sync_just_ended,
@@ -4571,14 +4578,6 @@ async fn run_data(
                         due = true;
                     }
                 }
-                if !due
-                    && dirty
-                    && visible
-                    && commands.is_empty()
-                    && stream.terminal.as_ref().is_some_and(|t| selection.autoscrolling(t))
-                {
-                    due = true;
-                }
                 if !due {
                     continue;
                 }
@@ -4698,6 +4697,14 @@ async fn run_data(
 /// The shortest gap between two frames when a finished synchronized update is drawn at
 /// once, so a program that spams updates is still bounded to 250 frames a second.
 pub const SYNC_END_PUBLISH_MIN: Duration = Duration::from_millis(4);
+
+/// Tracks a synchronized-update (`?2026h`/`?2026l`) transition across a burst of
+/// stream chunks. Returns `true` when an active hold just ended.
+fn advance_sync_hold(held: &mut bool, now_held: bool) -> bool {
+    let ended = *held && !now_held;
+    *held = now_held;
+    ended
+}
 
 /// Whether a synchronized update that just ended may be published now rather than at the
 /// next tick. A hold that has not ended keeps the last frame, a burst still arriving is

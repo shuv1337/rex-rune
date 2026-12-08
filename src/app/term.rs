@@ -485,20 +485,30 @@ impl Term {
             let pixels = &image.pixels;
             if let Some(cached) = self.images.get_mut(&(pixels.screen, pixels.id)) {
                 if !Arc::ptr_eq(&cached.pixels, pixels) {
-                    // A new frame of the same image reuses its handle, atlas slot and
-                    // node identity; Rune uploads from the shared buffer.
-                    cached.texture.set_shared(
-                        pixels.width,
-                        pixels.height,
-                        Arc::clone(&pixels.rgba),
-                    );
+                    let shared = shares_pixels(pixels);
+                    if cached.shared && shared {
+                        // A new frame of the same shared tile reuses its handle, atlas slot
+                        // and node identity; Rune uploads from the shared buffer.
+                        cached.texture.set_shared(
+                            pixels.width,
+                            pixels.height,
+                            Arc::clone(&pixels.rgba),
+                        );
+                    } else {
+                        // Large images borrow a content-addressed handle from Rune's
+                        // ImageCache: never overwrite it with set_shared or reuse it
+                        // across the shared/cached boundary.
+                        cached.texture = image_texture(cache, pixels);
+                        cached.shared = shared;
+                    }
                     cached.pixels = Arc::clone(pixels);
                 }
                 cached.stamp = stamp;
             }
         }
-        // Evicted images hand their slots to new images of the same size, so a
-        // scrolling tile stream does not fragment the atlas.
+        // Evicted shared tiles hand their slots to new shared tiles of the same size,
+        // so a scrolling tile stream does not fragment the atlas. Cached handles stay
+        // out of the pool because Rune's ImageCache owns and hashes them.
         let mut recycled: HashMap<(u32, u32), Vec<rune::Pixels>> = HashMap::new();
         let stale: Vec<(i32, u32)> = self
             .images
@@ -507,7 +517,9 @@ impl Term {
             .map(|(key, _)| *key)
             .collect();
         for key in stale {
-            if let Some(cached) = self.images.remove(&key) {
+            if let Some(cached) = self.images.remove(&key)
+                && cached.shared
+            {
                 recycled
                     .entry((cached.pixels.width, cached.pixels.height))
                     .or_default()
@@ -519,21 +531,27 @@ impl Term {
             if self.images.contains_key(&(pixels.screen, pixels.id)) {
                 continue;
             }
-            let texture = match recycled
-                .get_mut(&(pixels.width, pixels.height))
-                .and_then(Vec::pop)
-            {
-                Some(texture) => {
-                    texture.set_shared(pixels.width, pixels.height, Arc::clone(&pixels.rgba));
-                    texture
+            let shared = shares_pixels(pixels);
+            let texture = if shared {
+                match recycled
+                    .get_mut(&(pixels.width, pixels.height))
+                    .and_then(Vec::pop)
+                {
+                    Some(texture) => {
+                        texture.set_shared(pixels.width, pixels.height, Arc::clone(&pixels.rgba));
+                        texture
+                    }
+                    None => image_texture(cache, pixels),
                 }
-                None => image_texture(cache, pixels),
+            } else {
+                image_texture(cache, pixels)
             };
             self.images.insert(
                 (pixels.screen, pixels.id),
                 CachedImage {
                     pixels: Arc::clone(pixels),
                     texture,
+                    shared,
                     stamp,
                 },
             );
@@ -1646,11 +1664,15 @@ fn decoration_shape(style: &RunStyle, width: f32, height: f32, px: f32) -> Shape
     shape
 }
 
-/// One Kitty image's shared pixels and the GPU handle they made. The handle is
-/// updated in place, so its atlas slot and Rune node identity survive new frames.
+/// One Kitty image's pixels and the GPU handle they made. When `shared` is true
+/// (at most `SHARED_IMAGE_MAX` pixels a side), the handle is owned by this pane
+/// and updated in place so its atlas slot and Rune node identity survive new
+/// frames. Larger images borrow a content-addressed handle from Rune's
+/// `ImageCache`, which must never be mutated with `set_shared` or recycled.
 struct CachedImage {
     pixels: Arc<ImagePixels>,
     texture: rune::Pixels,
+    shared: bool,
     stamp: u64,
 }
 

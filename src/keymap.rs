@@ -653,11 +653,20 @@ fn next_resolved_id() -> u64 {
 /// Two maps that compare equal are still told apart by [`Resolved::id`], which is
 /// fresh for every construction. A consumer that caches anything derived from
 /// `bindings` keys on that id, so a replacement map always invalidates it.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Resolved {
     pub bindings: Vec<ResolvedBinding>,
     pub diagnostics: Vec<Diagnostic>,
     id: u64,
+}
+impl Clone for Resolved {
+    fn clone(&self) -> Self {
+        Self {
+            bindings: self.bindings.clone(),
+            diagnostics: self.diagnostics.clone(),
+            id: next_resolved_id(),
+        }
+    }
 }
 impl Default for Resolved {
     fn default() -> Self {

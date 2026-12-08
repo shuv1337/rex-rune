@@ -18,7 +18,11 @@ fn uncached_chords(ws: &Workspace, action: &str, args: &Value) -> Vec<Vec<String
                         && a.get("scope").and_then(Value::as_str) == Some("any"))
             })
     };
-    let effective = ws.effective_bindings();
+    let map = ws.effective_keymap();
+    let server = ws
+        .keymap_snapshot()
+        .map_or(&[][..], |snapshot| snapshot.reply.actions.as_slice());
+    let effective = actions::effective(map, server);
     effective
         .iter()
         .find(|b| {
@@ -309,4 +313,23 @@ fn a_binding_to_a_key_that_cannot_be_read_has_no_hint() {
     ws.local_keymap = map;
     // The unreadable binding disables itself, so the readable one answers.
     assert_eq!(hints(&ws, action, &Value::Null), [["Ctrl", "Shift", "7"]]);
+}
+
+#[test]
+fn cloning_a_resolved_keymap_allocates_a_distinct_identity() {
+    let mut ws = local();
+    let original = ws.local_keymap.clone();
+    assert_ne!(
+        original.id(),
+        ws.local_keymap.id(),
+        "a cloned keymap must not alias the original's cache identity"
+    );
+    let mut mutated = ws.local_keymap.clone();
+    mutated.bindings.clear();
+    let _ = ws.shortcut_chords(actions::SEARCH, &Value::Null);
+    ws.local_keymap = mutated;
+    assert!(
+        ws.shortcut_chords(actions::SEARCH, &Value::Null).is_empty(),
+        "assigning a cloned and edited map invalidates the shortcut cache"
+    );
 }

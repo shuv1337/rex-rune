@@ -4483,3 +4483,26 @@ fn a_finished_synchronized_update_publishes_at_once_within_a_floor() {
     assert!(!sync_end_due(true, false, true, Duration::from_secs(1)));
     assert!(!sync_end_due(true, true, false, Duration::from_secs(1)));
 }
+
+#[test]
+fn sync_hold_tracker_stops_drain_when_first_or_burst_chunk_ends_update() {
+    // Already held before the first chunk: `?2026l` in chunk 1 ends the hold at once,
+    // so the worker stops before draining a queued `?2026h` for the next frame.
+    let mut held = true;
+    assert!(super::advance_sync_hold(&mut held, false));
+    assert!(!held);
+
+    // Unheld before the burst: chunk 1 starts `?2026h`, chunk 2 ends `?2026l`.
+    // The tracker observes the transition mid-burst instead of missing it.
+    let mut held = false;
+    assert!(!super::advance_sync_hold(&mut held, true));
+    assert!(held);
+    assert!(!super::advance_sync_hold(&mut held, true));
+    assert!(held);
+    assert!(super::advance_sync_hold(&mut held, false));
+    assert!(!held);
+
+    // Steady unheld chunks never report a finished synchronized update.
+    assert!(!super::advance_sync_hold(&mut held, false));
+    assert!(!held);
+}

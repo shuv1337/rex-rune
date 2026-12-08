@@ -22,6 +22,18 @@ fn place(id: u32, row: u16, placement: u32) -> Vec<u8> {
 
 /// A drawn workspace whose only pane has `output` in its terminal, images included.
 fn drawing(output: &[u8]) -> Runtime<Workspace> {
+    drawing_terminal(4, output).0
+}
+
+fn drawing_terminal(
+    rows: u16,
+    output: &[u8],
+) -> (
+    Runtime<Workspace>,
+    ghostty_vt::Terminal,
+    rex_rune::terminal::Renderer,
+    Connection,
+) {
     let (mut ws, _rx) = tabbed_workspace("single");
     ws.images = Some(rune::ImageCache::new(Arc::new(|| {})));
     let (sender, _sent) = flume::unbounded();
@@ -32,27 +44,23 @@ fn drawing(output: &[u8]) -> Runtime<Workspace> {
     };
     let mut terminal = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions {
         cols: 40,
-        rows: 4,
+        rows,
         ..Default::default()
     })
     .unwrap();
     // A placement's on-screen size comes from the cell's pixel size.
-    terminal.resize(40, 4, 8, 16).unwrap();
+    terminal.resize(40, rows, 8, 16).unwrap();
     rex_rune::terminal::graphics::install_decoder().unwrap();
     rex_rune::terminal::graphics::configure(&mut terminal).unwrap();
     terminal.vt_write(output);
+    let mut renderer = rex_rune::terminal::Renderer::new().unwrap();
     {
         let mut model = connection.model.lock().unwrap();
         model.connected = true;
         model.control_connected = true;
-        model.frame = Some(Arc::new(
-            rex_rune::terminal::Renderer::new()
-                .unwrap()
-                .frame(&terminal)
-                .unwrap(),
-        ));
+        model.frame = Some(Arc::new(renderer.frame(&terminal).unwrap()));
     }
-    let mut term = crate::app::term::Term::new(connection);
+    let mut term = crate::app::term::Term::new(connection.clone());
     term.refresh();
     term.cache_images(ws.images.as_ref());
     ws.terminals.insert(ws.term_key("block:a"), term);
@@ -60,7 +68,7 @@ fn drawing(output: &[u8]) -> Runtime<Workspace> {
     for _ in 0..6 {
         rt.frame(1. / 60.);
     }
-    rt
+    (rt, terminal, renderer, connection)
 }
 
 fn layers(rt: &Runtime<Workspace>) -> Vec<i32> {
@@ -127,10 +135,28 @@ fn an_image_above_the_cells_keeps_one_row_pass() {
 
 #[test]
 fn placements_keep_stable_keys_and_paint_in_order() {
-    // The same image placed twice: each placement has its own key, by occurrence.
-    let twice = [kitty(7, Some(1)), place(7, 2, 2), place(7, 3, 3)].concat();
-    let rt = drawing(&twice);
+    // The same image placed three times on rows 2, 3 and 4 of a 6-row grid:
+    // each placement has its own key, by occurrence.
+    let thrice = [
+        b"\x1b[2;1H".to_vec(),
+        kitty(7, Some(1)),
+        place(7, 3, 2),
+        place(7, 4, 3),
+    ]
+    .concat();
+    let (mut rt, mut terminal, mut renderer, connection) = drawing_terminal(6, &thrice);
     assert_eq!(layers(&rt), [2, 2, 2]);
+    let rows_before: Vec<i32> = {
+        let key = rt.state.term_key("block:a");
+        rt.state.terminals[&key]
+            .frame
+            .as_ref()
+            .unwrap()
+            .images
+            .iter()
+            .map(|image| image.placement.cell[1])
+            .collect()
+    };
     let keys = grid_keys(&rt);
     let images: Vec<&str> = keys
         .iter()
@@ -142,12 +168,28 @@ fn placements_keep_stable_keys_and_paint_in_order() {
         ["gblock:a/img:7:0", "gblock:a/img:7:1", "gblock:a/img:7:2"],
         "a placement's key names its image and which placement of it, never its position"
     );
-    // Scrolling the grid does not renumber the keys: only the rows move.
-    let mut rt = rt;
-    rt.state
-        .terminals
-        .get_mut(&rt.state.term_key("block:a"))
-        .unwrap();
+    // Scrolling the grid up by one row moves every placement without renumbering its key.
+    terminal.vt_write(b"\x1b[6;1H\r\n");
+    {
+        let mut model = connection.model.lock().unwrap();
+        model.frame = Some(Arc::new(renderer.frame(&terminal).unwrap()));
+    }
+    let key = rt.state.term_key("block:a");
+    let rows_after: Vec<i32> = {
+        let ws = &mut rt.state;
+        let term = ws.terminals.get_mut(&key).unwrap();
+        term.refresh();
+        term.cache_images(ws.images.as_ref());
+        term.frame
+            .as_ref()
+            .unwrap()
+            .images
+            .iter()
+            .map(|image| image.placement.cell[1])
+            .collect()
+    };
+    assert_eq!(rows_after.len(), rows_before.len());
+    assert_ne!(rows_after, rows_before, "scrolling moved the placements");
     for _ in 0..3 {
         rt.frame(1. / 60.);
     }
