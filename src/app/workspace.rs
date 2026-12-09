@@ -717,9 +717,10 @@ impl Workspace {
             let old = std::mem::replace(&mut host.endpoint, endpoint.clone());
             let new_endpoint = self.settings.hosts[index].endpoint.clone();
             self.settings.sessions.remove(&old);
-            // An endpoint edit means another machine, not a history migration.
+            // An endpoint edit means another machine, not a history migration; saved
+            // workspace slots, pins and sidebar filter follow the edited host entry.
             self.settings.recent_paths.remove(&old);
-            self.settings.pinned_tabs.retain(|p| p.endpoint != old);
+            self.settings.rename_pinned_endpoint(&old, &new_endpoint);
             // Follow this host row's new endpoint in the sidebar filter so editing a
             // selected host does not make it vanish from the sidebar.
             self.settings

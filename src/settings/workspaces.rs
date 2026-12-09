@@ -401,8 +401,86 @@ pub fn identity(ws: &Value) -> Option<Value> {
         .cloned()
 }
 
+/// Whether `value` is a layout tree this version understands (as opposed to a future-schema
+/// layout object, which `SavedSlot`'s all-default serde impl would otherwise misread as vacant).
+fn is_known_layout_value(value: &Value) -> bool {
+    let Value::Object(obj) = value else {
+        return false;
+    };
+    if obj.contains_key("split") || obj.contains_key("first") || obj.contains_key("second") {
+        let side_ok = matches!(
+            obj.get("split").and_then(Value::as_str),
+            Some("right" | "down")
+        );
+        let ratio_ok = obj.get("ratio").is_none_or(|r| r.as_f64().is_some());
+        return side_ok
+            && ratio_ok
+            && obj.get("first").is_some_and(is_known_layout_value)
+            && obj.get("second").is_some_and(is_known_layout_value);
+    }
+    if obj.is_empty() {
+        return true;
+    }
+    obj.get("endpoint").and_then(Value::as_str).is_some()
+        && obj.get("session").and_then(Value::as_str).is_some()
+        && obj
+            .get("window")
+            .is_none_or(|w| w.is_null() || w.is_string())
+        && obj.get("label").is_none_or(Value::is_string)
+}
+
+/// Normalize a parsed layout JSON value in place against saved host endpoints, keeping
+/// unknown nested fields on kept splits and slots intact.
+fn clean_layout_value(
+    value: Value,
+    endpoints: &HashSet<&str>,
+    seen: &mut HashSet<(String, String, Option<String>)>,
+    count: &mut usize,
+    bound: &mut usize,
+) -> Option<Value> {
+    let Value::Object(mut obj) = value else {
+        return None;
+    };
+    if obj.contains_key("split") && obj.contains_key("first") && obj.contains_key("second") {
+        let first = obj.remove("first")?;
+        let second = obj.remove("second")?;
+        let first = clean_layout_value(first, endpoints, seen, count, bound);
+        let second = clean_layout_value(second, endpoints, seen, count, bound);
+        return match (first, second) {
+            (Some(first), Some(second)) => {
+                if let Some(ratio) = obj.get("ratio").and_then(Value::as_f64) {
+                    let q = quantize(ratio as f32);
+                    obj.insert("ratio".into(), Value::from(q));
+                }
+                obj.insert("first".into(), first);
+                obj.insert("second".into(), second);
+                Some(Value::Object(obj))
+            }
+            (Some(one), None) | (None, Some(one)) => Some(one),
+            (None, None) => None,
+        };
+    }
+    if *count >= MAX_SLOTS {
+        return None;
+    }
+    let Ok(slot) = serde_json::from_value::<SavedSlot>(Value::Object(obj.clone())) else {
+        return None;
+    };
+    if slot.is_vacant() {
+        *count += 1;
+        return Some(Value::Object(obj));
+    }
+    if !endpoints.contains(slot.endpoint.as_str()) || !seen.insert(slot.target()) {
+        return None;
+    }
+    *count += 1;
+    *bound += 1;
+    Some(Value::Object(obj))
+}
+
 /// The file's `workspaces` after a merge, held to what `load` keeps, keeping keys this
-/// version does not know; omitted when empty, and `last_workspace` with it when stale.
+/// version does not know (including unknown nested layout fields and newer-schema layouts
+/// this version cannot parse); omitted when empty, and `last_workspace` with it when stale.
 pub fn normalize_disk(disk: &mut Map<String, Value>, endpoints: &HashSet<&str>) {
     if let Some(list) = disk.get_mut("workspaces") {
         let items = match list.take() {
@@ -412,22 +490,41 @@ pub fn normalize_disk(disk: &mut Map<String, Value>, endpoints: &HashSet<&str>) 
         let mut ids = HashSet::new();
         let mut kept = Vec::new();
         for item in items {
-            let Value::Object(mut object) = item.clone() else {
+            let Value::Object(mut object) = item else {
                 continue;
             };
-            let Ok(mut ws) = serde_json::from_value::<SavedWorkspace>(item) else {
+            let Some(id) = object
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(clean_id)
+                .filter(|id| ids.insert(id.clone()))
+            else {
                 continue;
             };
-            let Some(id) = clean_id(&ws.id).filter(|id| ids.insert(id.clone())) else {
-                continue;
-            };
-            ws.layout = ws.layout.and_then(|l| clean_layout(l, endpoints));
             object.insert("id".into(), Value::String(id));
-            object.insert("name".into(), Value::String(clean_name(&ws.name)));
-            match ws.layout.and_then(|l| serde_json::to_value(l).ok()) {
-                Some(layout) => object.insert("layout".into(), layout),
-                None => object.remove("layout"),
-            };
+            if let Some(name) = object.get("name").and_then(Value::as_str) {
+                object.insert("name".into(), Value::String(clean_name(name)));
+            }
+            if let Some(raw_layout) = object.remove("layout") {
+                if raw_layout.is_null() {
+                    // Explicit null layout is omitted.
+                } else if is_known_layout_value(&raw_layout)
+                    && serde_json::from_value::<SavedLayout>(raw_layout.clone()).is_ok()
+                {
+                    let mut seen = HashSet::new();
+                    let mut count = 0;
+                    let mut bound = 0;
+                    if let Some(cleaned) =
+                        clean_layout_value(raw_layout, endpoints, &mut seen, &mut count, &mut bound)
+                        && bound > 0
+                    {
+                        object.insert("layout".into(), cleaned);
+                    }
+                } else {
+                    // Preserve a newer build's unreadable layout untouched rather than deleting it.
+                    object.insert("layout".into(), raw_layout);
+                }
+            }
             kept.push(Value::Object(object));
             if kept.len() == MAX_WORKSPACES {
                 break;
@@ -670,8 +767,11 @@ mod tests {
         let mut disk: Map<String, Value> = serde_json::from_value(json!({
             "workspaces": [
                 {"id":"w","name":"W","future":1,
-                 "layout":{"split":"right","first":{"endpoint":"a","session":"s"},
+                 "layout":{"split":"right","tilt":3,
+                    "first":{"endpoint":"a","session":"s","glow":true},
                     "second":{"endpoint":"b","session":"s"}}},
+                {"id":"future-ws","name":"Future",
+                 "layout":{"kind":"grid_v2","cells":[1,2,3]}},
                 {"id":"w","name":"again"},
                 "nonsense"
             ],
@@ -681,8 +781,30 @@ mod tests {
         normalize_disk(&mut disk, &endpoints);
         assert_eq!(
             Value::Object(disk.clone()),
-            json!({"workspaces":[{"id":"w","name":"W","future":1,
-                "layout":{"endpoint":"a","session":"s"}}]})
+            json!({"workspaces":[
+                {"id":"w","name":"W","future":1,
+                 "layout":{"endpoint":"a","session":"s","glow":true}},
+                {"id":"future-ws","name":"Future",
+                 "layout":{"kind":"grid_v2","cells":[1,2,3]}}
+            ]})
+        );
+        // Unknown nested keys on kept splits and slots also survive endpoint checks.
+        let both: HashSet<&str> = ["a", "b"].into();
+        let mut split_disk: Map<String, Value> = serde_json::from_value(json!({
+            "workspaces": [
+                {"id":"s","name":"S",
+                 "layout":{"split":"right","ratio":0.5,"tilt":3,
+                    "first":{"endpoint":"a","session":"s","glow":true},
+                    "second":{"endpoint":"b","session":"t","tag":"keep"}}}
+            ]
+        }))
+        .unwrap();
+        normalize_disk(&mut split_disk, &both);
+        assert_eq!(
+            split_disk["workspaces"][0]["layout"],
+            json!({"split":"right","ratio":0.5,"tilt":3,
+                "first":{"endpoint":"a","session":"s","glow":true},
+                "second":{"endpoint":"b","session":"t","tag":"keep"}})
         );
         disk.insert("last_workspace".into(), json!("w"));
         normalize_disk(&mut disk, &endpoints);

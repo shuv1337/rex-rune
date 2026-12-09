@@ -44,8 +44,9 @@ fn direction_of(axis: SplitAxis) -> Direction {
 /// Only the transitions in `workspaces.rs` change it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ViewMode {
-    /// One host's selected session, its server-active tab, the legacy visibility command and
-    /// no slot chrome. Never turned into slots behind the person's back.
+    /// One host's selected session, this client's tab for that session, the legacy
+    /// visibility command and no slot chrome. Never turned into slots behind the person's
+    /// back.
     #[default]
     Server,
     /// A saved workspace by ID, drawn as one to four slots with their own headers.
@@ -75,7 +76,9 @@ pub struct ViewportSlot {
     pub host: HostId,
     pub session: Option<String>,
     pub window: Option<String>,
-    pub seen_active: Option<String>,
+    /// Last observed explicit tab-choice sequence (`HostModel::active_tab_choice_seq`) for
+    /// this slot's session, so only this client's own tab choices move the focused slot.
+    pub seen_choice_seq: Option<u64>,
     pub area: Rect,
     /// The tab this slot was last bound to, as saved: kept while its session is gone, so the
     /// slot says what is missing and binds again if it comes back.
@@ -89,7 +92,7 @@ impl ViewportSlot {
             host,
             session: None,
             window: None,
-            seen_active: None,
+            seen_choice_seq: None,
             area: [0.; 4],
             saved: None,
         }
@@ -333,8 +336,8 @@ impl Workspace {
     }
 
     /// A tab of `session` for slot `id` that no other slot shows: `preferred` while it is
-    /// still there (or the session's tabs are not known yet), else the server-active tab,
-    /// else the first free one. None when every candidate is shown elsewhere.
+    /// still there (or the session's tabs are not known yet), else this client's tab for the
+    /// session, else the first free one. None when every candidate is shown elsewhere.
     pub(super) fn free_window(
         &self,
         id: SlotId,
@@ -379,16 +382,18 @@ impl Workspace {
         let Some(host) = self.host_index(visit.host) else {
             return Ok(());
         };
-        let seen = self.hosts[host]
-            .model
-            .active_window_id(&visit.session)
-            .map(str::to_owned);
+        let seen = Some(
+            self.hosts[host]
+                .model
+                .active_tab_choice_seq(&visit.session)
+                .unwrap_or(0),
+        );
         let saved = self.saved_slot_of(&visit);
         if let Some(slot) = self.slots.get_mut(id) {
             slot.host = visit.host;
             slot.session = Some(visit.session);
             slot.window = visit.window;
-            slot.seen_active = seen;
+            slot.seen_choice_seq = seen;
             slot.saved = Some(saved);
         }
         Ok(())
@@ -735,13 +740,25 @@ impl Workspace {
         }
     }
 
+    /// The tab shown in the focused workspace slot when a workspace is open, so configured
+    /// server actions align to that slot's tab rather than the session's `local_tabs` entry.
+    pub fn focused_action_window(&self) -> Option<String> {
+        if !self.slots.in_workspace() {
+            return None;
+        }
+        self.slots
+            .get(self.slots.focused)
+            .and_then(|slot| slot.window.clone())
+            .or_else(|| self.model().window().and_then(|w| w.window_id.clone()))
+    }
+
     pub fn toggle_multi_server_workspaces(&mut self, tx: &mut Tx) {
         let enabled = !self.multi_server_enabled();
         self.set_multi_server_workspaces(enabled, tx);
     }
 
     /// Turning it off leaves the focused slot's host and session on screen as the window's
-    /// one view, at that session's server-active tab. It changes no host's shared focus and
+    /// one view, at this client's tab for that session. It changes no host's shared focus and
     /// closes no pane, tab or session; other hosts go back to what they had selected before
     /// the workspace opened, and saved workspaces and pins wait on disk for it to come back
     /// on, with the open workspace still the one to reopen at launch.
@@ -807,7 +824,7 @@ impl Workspace {
         } else if let Some(slot) = self.slots.get_mut(id) {
             slot.session = None;
             slot.window = None;
-            slot.seen_active = None;
+            slot.seen_choice_seq = None;
             slot.saved = None;
         } else {
             return;
@@ -895,9 +912,9 @@ impl Workspace {
         }
     }
 
-    /// Back to one server's view, the focused slot's host and session on screen by selecting
-    /// that session on this client alone, which shows its server-active tab. No host's
-    /// shared focus changes.
+    /// Back to one server's view, the focused slot's host and session on screen by restoring
+    /// that session on this client passively, at this client's tab for that session. No
+    /// host's shared focus changes.
     fn settle_server(&mut self, tx: &mut Tx) {
         self.cancel_slot_input();
         self.slots.published.clear();
@@ -943,7 +960,7 @@ impl Workspace {
             let session = Some(&visit.session);
             if host.worker_selected.as_ref() != session || host.model.selected.as_ref() != session {
                 host.model.selected = Some(visit.session.clone());
-                self.send(self.active, HostCommand::Select(visit.session));
+                self.send(self.active, HostCommand::RestoreSelected(visit.session));
             }
         }
         self.update_title(tx);
@@ -1026,7 +1043,8 @@ impl Workspace {
                 {
                     live.session = Some(saved.session.clone());
                     live.window = Some(win.to_owned());
-                    live.seen_active = model.active_window_id(&saved.session).map(str::to_owned);
+                    live.seen_choice_seq =
+                        Some(model.active_tab_choice_seq(&saved.session).unwrap_or(0));
                     changed = true;
                 }
             }
@@ -1058,7 +1076,8 @@ impl Workspace {
                 ) {
                     slot.session = Some(saved.session.clone());
                     slot.window = window;
-                    slot.seen_active = model.active_window_id(&saved.session).map(str::to_owned);
+                    slot.seen_choice_seq =
+                        Some(model.active_tab_choice_seq(&saved.session).unwrap_or(0));
                 }
             }
             if model.connected
@@ -1088,7 +1107,7 @@ impl Workspace {
                 } else {
                     slot.session = Some(visit.session);
                     slot.window = visit.window;
-                    slot.seen_active = model.active_window_id(selected).map(str::to_owned);
+                    slot.seen_choice_seq = Some(model.active_tab_choice_seq(selected).unwrap_or(0));
                 }
             }
             if model.connected
@@ -1097,19 +1116,25 @@ impl Workspace {
                 if !model.sessions.iter().any(|s| &s.session_id == session) {
                     slot.session = None;
                     slot.window = None;
-                    slot.seen_active = None;
+                    slot.seen_choice_seq = None;
                 } else if model.views.contains_key(session) {
                     let active = model
                         .window_in(session, None)
                         .and_then(|w| w.window_id.clone());
-                    // The first view this slot sees sets the tab this client had there; only a
-                    // change from that, by this client's own request (#237), moves the
-                    // focused slot to it.
+                    let choice_seq = model.active_tab_choice_seq(session);
+                    // Only an explicit tab choice by this client (`choose_tab`, which bumps
+                    // `choice_seq`) moves the focused slot; initial pins and `settle_tabs`
+                    // close-recovery keep `choice_seq` unchanged so closing an unrelated tab
+                    // never moves a valid focused slot (#237).
                     let follow = slot.id == id
                         && focus.is_none()
-                        && slot.seen_active.is_some()
-                        && slot.seen_active != active;
-                    slot.seen_active.clone_from(&active);
+                        && matches!(
+                            (slot.seen_choice_seq, choice_seq),
+                            (Some(seen), Some(current)) if current != seen
+                        );
+                    if let Some(current) = choice_seq {
+                        slot.seen_choice_seq = Some(current);
+                    }
                     let valid = slot
                         .window
                         .as_ref()

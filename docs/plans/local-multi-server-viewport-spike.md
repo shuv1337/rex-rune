@@ -59,22 +59,22 @@ Rex still owns the tab layout, terminal, and PTY size. Visible slots request own
 
 ## The flag and its exit
 
-- **Flag:** `experimental.multi_server_workspaces`, one local boolean, default off. Off has no footprint (`with_the_preview_off_nothing_multi_server_shows_or_runs`), and every preview action and intent is refused by name before anything moves. Turning it off or on takes effect at once without a restart and loses no saved workspace or pin; while it is off, a save of anything else preserves the raw JSON values of `workspaces` and `last_workspace` in the file.
-- **Owner:** shuv1337 (rex-rune lead).
-- `removeBy: 2027-02-01` (promote-or-remove decision). On that date the flag goes: the behaviour becomes permanent, or the spike is deleted with its settings keys.
-- **Acceptance evidence:** `src/app/workspaces_tests.rs`, `src/app/drag_tests.rs` (`canvas`), `src/app/slots_tests.rs`, and a live local test drive recorded below in this document.
+- **Flag:** `experimental.multi_server_workspaces`, one local boolean, default off, with a checked declaration in `src/settings/experimental.rs` (`experimental::FLAGS`, enforced by unit tests for 1:1 field coverage, owner, literal `remove_by` date, and non-expiration). Off has no footprint (`with_the_preview_off_nothing_multi_server_shows_or_runs`), and every preview action and intent is refused by name before anything moves. Turning it off or on takes effect at once without a restart and loses no saved workspace or pin; while it is off, any save that does not change saved host endpoints, `workspaces`, `last_workspace`, or `pinned_tabs` preserves their raw JSON values in the file.
+- **Owner and authority:** `shuv1337` (rex-rune lead). Any user may opt in locally via **Settings → Experimental → Multi-server workspaces** (saved locally in `workspace.json` only while on). Promoting the feature to permanent/default-on or removing it requires `shuv1337` approval on recorded evidence meeting every criterion below.
+- `removeBy: 2027-02-01` (promote-or-remove decision, enforced by `src/settings/experimental.rs`). On that date the flag goes: the behaviour becomes permanent, or the spike is deleted with its settings keys.
+- **Verification for 0.17.0 (default-off experimental):** `src/app/workspaces_tests.rs`, `src/app/drag_tests.rs` (`canvas`), `src/app/slots_tests.rs`, `src/connection/visible_windows_tests.rs`, `src/settings/experimental.rs`, `src/settings/workspaces.rs`, `src/settings.rs`, and the 640 pt bar and 50-palette contrast checks listed in Checks below, plus a local review pass by `shuv1337` on spike commit `f26e1e60` before porting onto `master`.
 
-It is promoted only when all of these hold:
+It is promoted out of experimental only when all of these hold and are recorded:
 
-1. Named workspaces, drops and pins are used daily on at least two real multi-host setups for two weeks with no lost workspace, no unexpected server focus change and no closed pane, tab or session.
+1. Named workspaces, drops and pins are used daily on at least two real multi-host setups for two weeks with no lost workspace, no unexpected server focus change and no closed pane, tab or session, recorded under Live test drive below.
 2. The full suite, the 640 pt toolbar checks under every window-button layout, and the palette contrast checks stay green, and a private X11 run with two Rex servers covers drag to canvas, launch restore and turning the preview off.
 3. Upstream Rex agrees that client-side multi-server composition belongs in clients, or offers a server API this should use instead.
 
 Until then it ships off by default as an experimental feature, first in 0.17.0, and every part of it stays behind the setting.
 
-### Live test drive
+### Live test drive (promotion ledger)
 
-Not yet recorded. Record the date (Pacific Time), the build's commit, the hosts, and what was tried and seen here.
+Not yet recorded for the two-week multi-host promotion gate. Record the date (Pacific Time), the build's commit, the hosts, and what was tried and seen here before promotion.
 
 ## Checks
 

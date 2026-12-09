@@ -225,11 +225,13 @@ fn dispatch(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, global_only: bool) ->
                     if request.session_id.is_some() {
                         request.block_id = s.focused_block();
                     }
+                    let window = s.focused_action_window();
                     s.send(
                         s.active,
                         rex_rune::connection::HostCommand::Action {
                             generation: s.keymap_generation,
                             request: Box::new(request),
+                            window,
                         },
                     );
                     true
@@ -517,6 +519,7 @@ fn lock_key_reaches_terminal(s: &Workspace, tx: &Tx) -> bool {
         && s.panel.is_none()
         && s.drag.is_none()
         && s.layer_drag.is_none()
+        && s.slot_drag.is_none()
         && s.rearrange.gesture.is_none()
         && !unnamed_chord(tx)
         && s.bindings.sequence.depth == 0

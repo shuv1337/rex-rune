@@ -219,11 +219,13 @@ impl Run {
                 if request.session_id.is_some() {
                     request.block_id = s.focused_block();
                 }
+                let window = s.focused_action_window();
                 s.send(
                     s.active,
                     HostCommand::Action {
                         generation: s.keymap_generation,
                         request: Box::new(request),
+                        window,
                     },
                 );
             }

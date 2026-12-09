@@ -467,6 +467,14 @@ fn picker_targets_the_chosen_slot_and_worker_active_changes_stay_in_the_focused_
         new.window_id = Some("w3".into());
         view.windows.push(new);
         view.active_window_id = Some("w3".into());
+        updated.local_tabs.insert(
+            "s0".into(),
+            rex_rune::connection::LocalTab {
+                window_id: "w3".into(),
+                index: 2,
+                choice_seq: 1,
+            },
+        );
         *s.hosts[0].connection.model.lock().unwrap() = updated;
         s.sync(0, tx);
     });
@@ -492,9 +500,10 @@ fn only_this_clients_tab_changes_move_the_focused_slot() {
     frames(&mut rt);
     assert_eq!(rt.state.active, 0);
     assert_eq!(rt.state.slots.focused, SlotId(0));
-    let tab = |window: &str, index| rex_rune::connection::LocalTab {
+    let tab = |window: &str, index, choice_seq| rex_rune::connection::LocalTab {
         window_id: window.into(),
         index,
+        choice_seq,
     };
     let publish =
         |rt: &mut Runtime<Workspace>, server: &str, local: rex_rune::connection::LocalTab| {
@@ -506,19 +515,155 @@ fn only_this_clients_tab_changes_move_the_focused_slot() {
                 s.sync(0, tx);
             });
         };
-    publish(&mut rt, "w", tab("w", 0));
-    publish(&mut rt, "w2", tab("w", 0));
+    publish(&mut rt, "w", tab("w", 0, 0));
+    publish(&mut rt, "w2", tab("w", 0, 0));
     assert_eq!(
         rt.state.slots.get(SlotId(0)).unwrap().window.as_deref(),
         Some("w")
     );
     assert!(rt.state.tab_in_front(0, "s0", "w"));
-    publish(&mut rt, "w2", tab("w2", 1));
+    publish(&mut rt, "w2", tab("w2", 1, 1));
     assert_eq!(
         rt.state.slots.get(SlotId(0)).unwrap().window.as_deref(),
         Some("w2")
     );
     assert_eq!(rt.state.model().foreground_window.as_deref(), Some("w2"));
+}
+
+#[test]
+fn closing_an_unrelated_tab_keeps_a_valid_focused_slot() {
+    let (mut rt, _rx) = fixture();
+    rt.update(|s, tx| {
+        let view = s.hosts[0].model.views.get_mut("s0").unwrap();
+        let base = view.windows[0].clone();
+        for id in ["w2", "w3"] {
+            let mut extra = base.clone();
+            extra.window_id = Some(id.into());
+            extra.focused_block_id = None;
+            extra.layers.clear();
+            view.windows.push(extra);
+        }
+        s.hosts[0].model.local_tabs.insert(
+            "s0".into(),
+            rex_rune::connection::LocalTab {
+                window_id: "w".into(),
+                index: 0,
+                choice_seq: 0,
+            },
+        );
+        s.split_workspace(SplitAxis::Horizontal, tx);
+        let to = visit(s, 0, "s0", Some("w3"));
+        s.visit_slot(SlotId(0), to, tx);
+    });
+    frames(&mut rt);
+    assert_eq!(
+        rt.state.slots.get(SlotId(0)).unwrap().window.as_deref(),
+        Some("w3")
+    );
+    // Another client closes tab `w` (the local session choice). `settle_tabs` falls back to
+    // `w2` without bumping `choice_seq`; the valid focused slot on `w3` must stay on `w3`.
+    rt.update(|s, tx| {
+        let mut updated = s.hosts[0].model.clone();
+        let view = updated.views.get_mut("s0").unwrap();
+        view.windows.retain(|w| w.window_id.as_deref() != Some("w"));
+        view.active_window_id = Some("w2".into());
+        updated.settle_tabs();
+        assert_eq!(updated.active_window_id("s0"), Some("w2"));
+        assert_eq!(updated.active_tab_choice_seq("s0"), Some(0));
+        *s.hosts[0].connection.model.lock().unwrap() = updated;
+        s.sync(0, tx);
+    });
+    assert_eq!(
+        rt.state.slots.get(SlotId(0)).unwrap().window.as_deref(),
+        Some("w3")
+    );
+}
+
+#[test]
+fn lock_keys_do_not_reach_pty_during_workspace_divider_drag() {
+    let (mut rt, rx) = fixture();
+    rt.update(|s, tx| s.split_workspace(SplitAxis::Horizontal, tx));
+    frames(&mut rt);
+    let [x, y, w, h] = rect(&rt, "slot-divider:1");
+    let (x, y) = (x + w / 2., y + h / 2.);
+    rt.pointer_down(x, y);
+    rt.pointer_move(x + 40., y);
+    rt.frame(1. / 60.);
+    assert!(rt.state.slot_drag.is_some());
+    for commands in &rx {
+        commands.try_iter().for_each(drop);
+    }
+    for key in [Key::CapsLock, Key::NumLock] {
+        rt.key(KeyEvent {
+            key,
+            mods: Mods::default(),
+        });
+    }
+    for commands in rx {
+        assert!(
+            !commands
+                .try_iter()
+                .any(|cmd| matches!(cmd, HostCommand::Terminal { .. })),
+            "lock keys must not reach PTY during workspace divider drag"
+        );
+    }
+}
+
+#[test]
+fn endpoint_edit_migrates_pinned_tabs_while_removal_prunes_them() {
+    let (mut rt, _rx) = fixture();
+    let old_ep = rt.state.settings.hosts[1].endpoint.clone();
+    let new_ep = "ssh://moved-beta.example".to_owned();
+    rt.update(|s, _| {
+        s.settings.pinned_tabs.push(rex_rune::settings::PinnedTab {
+            endpoint: old_ep.clone(),
+            session: "s1".into(),
+            window: "w".into(),
+            label: "Beta tab".into(),
+        });
+        s.edit_host(1, "Beta".into(), new_ep.clone(), None);
+    });
+    assert_eq!(rt.state.settings.pinned_tabs.len(), 1);
+    assert_eq!(rt.state.settings.pinned_tabs[0].endpoint, new_ep);
+    rt.update(|s, tx| s.remove_host(1, tx));
+    assert!(rt.state.settings.pinned_tabs.is_empty());
+}
+
+#[test]
+fn server_action_in_workspace_captures_focused_slot_window() {
+    let (mut rt, rx) = fixture();
+    rt.update(|s, tx| {
+        let view = s.hosts[0].model.views.get_mut("s0").unwrap();
+        let mut second = view.windows[0].clone();
+        second.window_id = Some("w2".into());
+        view.windows.push(second);
+        s.hosts[0].model.local_tabs.insert(
+            "s0".into(),
+            rex_rune::connection::LocalTab {
+                window_id: "w".into(),
+                index: 0,
+                choice_seq: 0,
+            },
+        );
+        s.split_workspace(SplitAxis::Horizontal, tx);
+        let to = visit(s, 0, "s0", Some("w2"));
+        s.visit_slot(SlotId(0), to, tx);
+    });
+    for commands in &rx {
+        commands.try_iter().for_each(drop);
+    }
+    rt.update(|s, tx| {
+        crate::app::commands::Run::ServerAction("dev_layout".into()).run(s, tx);
+    });
+    let sent: Vec<HostCommand> = rx[0].try_iter().collect();
+    assert!(sent.iter().any(|cmd| matches!(
+        cmd,
+        HostCommand::Action {
+            request,
+            window: Some(w),
+            ..
+        } if request.action == "dev_layout" && w == "w2"
+    )));
 }
 
 #[test]
@@ -1476,15 +1621,21 @@ fn turning_the_preview_off_selects_the_focused_slots_session_on_this_client_only
     let sent: Vec<HostCommand> = rx[0].try_iter().collect();
     assert!(
         sent.iter()
-            .any(|cmd| matches!(cmd, HostCommand::Select(id) if id == "s0b"))
+            .any(|cmd| matches!(cmd, HostCommand::RestoreSelected(id) if id == "s0b"))
     );
     assert!(!sent.iter().any(|cmd| matches!(
         cmd,
-        HostCommand::Navigate { .. } | HostCommand::Close { .. } | HostCommand::Request { .. }
+        HostCommand::Select(_)
+            | HostCommand::Navigate { .. }
+            | HostCommand::Close { .. }
+            | HostCommand::Request { .. }
     )),);
     assert!(!rx[1].try_iter().any(|cmd| matches!(
         cmd,
-        HostCommand::Navigate { .. } | HostCommand::Close { .. } | HostCommand::Select(_)
+        HostCommand::Navigate { .. }
+            | HostCommand::Close { .. }
+            | HostCommand::Select(_)
+            | HostCommand::RestoreSelected(_)
     )));
 }
 

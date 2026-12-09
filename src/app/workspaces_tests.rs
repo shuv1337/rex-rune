@@ -990,12 +990,24 @@ fn saved_tabs_survive_a_cold_launch_and_a_session_that_comes_back() {
             "missing {missing}: the server-active w1 is not a change"
         );
         assert_eq!(ws.slot_state(SlotId(0)), Some(slots::SlotState::Bound));
-        // A real change of the server's active tab still moves the focused slot.
-        wake(&mut ws, 1, |m| {
-            m.views.get_mut("s1").unwrap().active_window_id = Some("w2".into());
-        });
+        // Another client switching the server's active tab does not move the focused slot,
+        // while an explicit tab choice by this client does (#237).
         wake(&mut ws, 1, |m| {
             m.views.get_mut("s1").unwrap().active_window_id = Some("w1".into());
+        });
+        assert_eq!(
+            ws.slots.get(SlotId(0)).unwrap().window.as_deref(),
+            Some("w2")
+        );
+        wake(&mut ws, 1, |m| {
+            m.local_tabs.insert(
+                "s1".into(),
+                rex_rune::connection::LocalTab {
+                    window_id: "w1".into(),
+                    index: 0,
+                    choice_seq: 1,
+                },
+            );
         });
         assert_eq!(
             ws.slots.get(SlotId(0)).unwrap().window.as_deref(),

@@ -341,6 +341,7 @@ async fn slot_attach_waits_for_exclusive_action_and_reconnect_skips_deleted_targ
         .send(HostCommand::Action {
             generation: 1,
             request: Box::new(rexrs::api::client::Action::new("probe")),
+            window: None,
         })
         .unwrap();
     let first = target(SESSION, Some("tab:b"));
@@ -683,4 +684,185 @@ async fn leaving_a_split_reconnected_while_split_attaches_the_restored_selection
         .await
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn configured_action_aligns_to_slot_window_or_refuses() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut ws = accept(&listener, "rex.control.v1").await;
+        welcome(&mut ws, 21).await;
+        let req = next_control(&mut ws, 9).await;
+        assert_eq!(req["method"], "session.bootstrap");
+        let mut initial = boot();
+        initial.selected_session.as_mut().unwrap().view =
+            view(&[("tab:a", "pane:a"), ("tab:b", "pane:b")]);
+        reply(&mut ws, &req, 1, json!(initial)).await;
+
+        // Server and local_tabs both start on tab:a, while the action targets slot window tab:b.
+        // The worker must focus tab:b on the server before sending client.action.
+        let req = next_control(&mut ws, 9).await;
+        assert_eq!(req["method"], "session.focus_window");
+        assert_eq!(req["payload"]["session_id"], SESSION);
+        assert_eq!(req["payload"]["window_id"], "tab:b");
+        reply(&mut ws, &req, 2, json!({})).await;
+
+        let req = next_control(&mut ws, 9).await;
+        assert_eq!(req["method"], "session.attach");
+        let mut focused_b = view(&[("tab:a", "pane:a"), ("tab:b", "pane:b")]);
+        focused_b.revision = 2;
+        focused_b.active_window_id = Some("tab:b".into());
+        reply(
+            &mut ws,
+            &req,
+            3,
+            json!({"client_id":"client:test", "view": focused_b}),
+        )
+        .await;
+
+        let req = next_control(&mut ws, 9).await;
+        assert_eq!(req["method"], "client.action");
+        assert_eq!(req["payload"]["action"], "split_here");
+        reply(&mut ws, &req, 4, json!({})).await;
+
+        // Follow-up refresh after config action.
+        let req = next_control(&mut ws, 9).await;
+        assert_eq!(req["method"], "session.attach");
+        reply(
+            &mut ws,
+            &req,
+            5,
+            json!({"client_id":"client:test", "view": focused_b}),
+        )
+        .await;
+
+        // A missing target window must be refused locally without sending client.action.
+        let req = next_control(&mut ws, 9).await;
+        assert_eq!(
+            req["method"], "test.done",
+            "action targeting missing window must not be sent"
+        );
+        reply(&mut ws, &req, 6, json!({})).await;
+    });
+
+    let host = HostConnection::spawn(endpoint, None, None, None, false, None);
+    until(&host, |m| {
+        m.connected && m.active_window_id(SESSION) == Some("tab:a")
+    })
+    .await;
+    host.commands
+        .send(HostCommand::Action {
+            generation: 1,
+            request: Box::new(
+                rexrs::api::client::Action::new("split_here")
+                    .origin("key")
+                    .session_id(SESSION),
+            ),
+            window: Some("tab:b".into()),
+        })
+        .unwrap();
+    until(&host, |m| {
+        m.server_active_window_id(SESSION) == Some("tab:b") && m.actions_in_flight == 0
+    })
+    .await;
+
+    host.commands
+        .send(HostCommand::Action {
+            generation: 1,
+            request: Box::new(
+                rexrs::api::client::Action::new("never_sent")
+                    .origin("key")
+                    .session_id(SESSION),
+            ),
+            window: Some("tab:missing".into()),
+        })
+        .unwrap();
+    until(&host, |m| m.notice.as_deref() == Some(ACTION_NOT_ALIGNED)).await;
+    host.commands
+        .send(HostCommand::Request {
+            method: "test.done".into(),
+            payload: json!({}),
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(8), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn restore_selected_never_sends_focus_window_or_view_on_api19() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut ws = accept(&listener, "rex.control.v1").await;
+        welcome(&mut ws, 21).await;
+        let req = next_control(&mut ws, 9).await;
+        assert_eq!(req["method"], "session.bootstrap");
+        let mut initial = boot();
+        initial.attach_all.sessions.push(session::Session {
+            session_id: OTHER.into(),
+            label: "other".into(),
+        });
+        initial.selected_session.as_mut().unwrap().view =
+            view(&[("tab:a", "pane:a"), ("tab:b", "pane:b")]);
+        reply(&mut ws, &req, 1, json!(initial)).await;
+
+        // First RestoreSelected(OTHER) while OTHER is unattached may send session.attach only:
+        // never session.focus_window and never session.view.
+        let req = next_control(&mut ws, 9).await;
+        assert_eq!(req["method"], "session.attach");
+        assert_eq!(req["payload"]["session_id"], OTHER);
+        let mut other_view = view(&[("tab:o1", "pane:o1"), ("tab:o2", "pane:o2")]);
+        other_view.active_window_id = Some("tab:o2".into());
+        reply(
+            &mut ws,
+            &req,
+            2,
+            json!({"client_id":"client:test", "view": other_view}),
+        )
+        .await;
+
+        // Second RestoreSelected(SESSION) while SESSION is already attached with tab drift
+        // must emit zero RPCs before test.done.
+        let req = next_control(&mut ws, 9).await;
+        assert_eq!(
+            req["method"], "test.done",
+            "RestoreSelected must not emit session.focus_window or session.view"
+        );
+        reply(&mut ws, &req, 3, json!({})).await;
+    });
+
+    let host = HostConnection::spawn(endpoint, None, None, None, false, None);
+    until(&host, |m| {
+        m.connected && m.active_window_id(SESSION) == Some("tab:a")
+    })
+    .await;
+    // Simulate tab drift on SESSION (server shows tab:b, local_tabs has tab:a).
+    {
+        let mut m = host.model.lock().unwrap();
+        m.views.get_mut(SESSION).unwrap().active_window_id = Some("tab:b".into());
+    }
+    host.commands
+        .send(HostCommand::RestoreSelected(OTHER.into()))
+        .unwrap();
+    until(&host, |m| m.selected.as_deref() == Some(OTHER)).await;
+    host.commands
+        .send(HostCommand::RestoreSelected(SESSION.into()))
+        .unwrap();
+    host.commands
+        .send(HostCommand::Request {
+            method: "test.done".into(),
+            payload: json!({}),
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(8), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        host.model.lock().unwrap().selected.as_deref(),
+        Some(SESSION)
+    );
 }

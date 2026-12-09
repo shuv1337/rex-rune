@@ -86,8 +86,10 @@ impl Workspace {
 
     /// [`Self::pin_index`] for a pin the toolbar draws.
     pub fn shown_pin_index(&self, host: usize, session: &str, window: &str) -> Option<usize> {
+        if !self.multi_server_enabled() {
+            return None;
+        }
         self.pin_index(host, session, window)
-            .filter(|_| self.multi_server_enabled())
     }
 
     pub fn pin_label(&self, target: &TabTarget) -> &'static str {

@@ -552,7 +552,7 @@ impl Workspace {
                             let new_endpoint = self.settings.hosts[row_idx].endpoint.clone();
                             self.settings.sessions.remove(&old);
                             self.settings.recent_paths.remove(&old);
-                            self.settings.pinned_tabs.retain(|p| p.endpoint != old);
+                            self.settings.rename_pinned_endpoint(&old, &new_endpoint);
                             self.settings
                                 .sidebar_host_filter
                                 .replace_endpoint(&old, &new_endpoint);
@@ -815,7 +815,7 @@ impl Workspace {
                         let new_endpoint = self.settings.hosts[upd.index].endpoint.clone();
                         self.settings.sessions.remove(&old);
                         self.settings.recent_paths.remove(&old);
-                        self.settings.pinned_tabs.retain(|p| p.endpoint != old);
+                        self.settings.rename_pinned_endpoint(&old, &new_endpoint);
                         self.settings
                             .sidebar_host_filter
                             .replace_endpoint(&old, &new_endpoint);

@@ -588,6 +588,27 @@ impl Settings {
         let settings = Self::load(&path)?;
         Ok((settings, path))
     }
+    /// Migrate saved pins from `old` to `new` when a host's endpoint is edited, keeping
+    /// existing order and dropping any duplicate target created by the rename.
+    pub fn rename_pinned_endpoint(&mut self, old: &str, new: &str) {
+        let mut seen = HashSet::new();
+        let mut kept = Vec::with_capacity(self.pinned_tabs.len());
+        for mut pin in std::mem::take(&mut self.pinned_tabs) {
+            if crate::hosts::same_endpoint(&pin.endpoint, old) {
+                pin.endpoint = new.to_owned();
+            }
+            if seen.insert((
+                pin.endpoint.clone(),
+                pin.session.clone(),
+                pin.window.clone(),
+            )) {
+                kept.push(pin);
+            }
+        }
+        kept.truncate(MAX_PINNED_TABS);
+        self.pinned_tabs = kept;
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         Self::load_for(path, crate::platform::PIXELS_ARE_NOT_POINTS)
     }
@@ -865,11 +886,15 @@ fn merge_settings(
     base: &Map<String, Value>,
     next: &Map<String, Value>,
 ) -> Result<()> {
-    // Saved workspaces are held to their hosts only by a save that changes them, the last
-    // one open or the hosts; any other save leaves the file's copy exactly as it is.
-    let workspaces_touched = ["workspaces", "last_workspace", "hosts"]
-        .iter()
-        .any(|key| base.get(*key) != next.get(*key));
+    // Saved workspaces and pins are held to their hosts only by a save that changes them or
+    // the set of host endpoints; collapsing or renaming a host, or any unrelated save, leaves
+    // the file's copy byte-identical.
+    let endpoints_changed = disk_endpoints(base) != disk_endpoints(next);
+    let workspaces_touched = endpoints_changed
+        || ["workspaces", "last_workspace"]
+            .iter()
+            .any(|key| base.get(*key) != next.get(*key));
+    let pins_touched = endpoints_changed || base.get("pinned_tabs") != next.get("pinned_tabs");
     let (mut base, mut next) = (base.clone(), next.clone());
     for (key, identity) in KEYED_LISTS {
         let (old, new) = (base.remove(key), next.remove(key));
@@ -905,7 +930,9 @@ fn merge_settings(
         }
     }
     merge_object(disk, &base, &next);
-    normalize_disk_pins(disk);
+    if pins_touched {
+        normalize_disk_pins(disk);
+    }
     if workspaces_touched {
         normalize_disk_workspaces(disk);
     }
@@ -2660,21 +2687,80 @@ mod tests {
         let path = dir.path().join("workspace.json");
         two_hosts().save(&path).unwrap();
         let mut raw = on_disk(&path);
-        // A future version's nested field, and a last workspace this one would drop.
-        raw["workspaces"] = json!([{"id":"w","name":"W","future":{"x":1},
-            "layout":{"split":"right","ratio":0.5,"tilt":3,
-                "first":{"endpoint":E1,"session":"s","glow":true},
-                "second":{"endpoint":"ssh://gone","session":"t"}}}]);
+        // A future version's nested fields, an unreadable future layout, a last workspace
+        // this version would drop, and pins with an endpoint this window does not list.
+        raw["workspaces"] = json!([
+            {"id":"w","name":"W","future":{"x":1},
+             "layout":{"split":"right","ratio":0.5,"tilt":3,
+                 "first":{"endpoint":E1,"session":"s","glow":true},
+                 "second":{"endpoint":"ssh://gone","session":"t"}}},
+            {"id":"v2","name":"V2","layout":{"kind":"grid_v2","cols":3}}
+        ]);
         raw["last_workspace"] = json!("w");
+        raw["pinned_tabs"] = json!([
+            {"endpoint":E1,"session":"s","window":"w1","future_pin":7},
+            {"endpoint":"ssh://gone","session":"s","window":"w2"}
+        ]);
         std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
         let mut settings = Settings::load(&path).unwrap();
         assert!(!settings.experimental.multi_server_workspaces);
+        // Sidebar width, host collapse, host label rename, and host filter changes do not
+        // alter the set of host endpoints and must leave saved preview data untouched.
         settings.sidebar_width = 300.;
+        settings.hosts[0].collapsed = true;
+        settings.hosts[0].label = "Renamed".into();
+        settings.sidebar_host_filter = HostFilter::Online;
         settings.save_merged(&path).unwrap();
         let after = on_disk(&path);
         assert_eq!(after["workspaces"], raw["workspaces"]);
         assert_eq!(after["last_workspace"], raw["last_workspace"]);
+        assert_eq!(after["pinned_tabs"], raw["pinned_tabs"]);
         assert_eq!(after["sidebar_width"], json!(300.0));
+        assert_eq!(after["hosts"][0]["collapsed"], json!(true));
+        assert_eq!(after["hosts"][0]["label"], json!("Renamed"));
+    }
+
+    #[test]
+    fn rename_pinned_endpoint_migrates_and_deduplicates_in_order() {
+        let mut settings = two_hosts();
+        settings.pinned_tabs = vec![
+            PinnedTab {
+                endpoint: E1.into(),
+                session: "s1".into(),
+                window: "w1".into(),
+                label: "First".into(),
+            },
+            PinnedTab {
+                endpoint: E2.into(),
+                session: "s1".into(),
+                window: "w1".into(),
+                label: "Dup".into(),
+            },
+            PinnedTab {
+                endpoint: E2.into(),
+                session: "s2".into(),
+                window: "w2".into(),
+                label: "Keep".into(),
+            },
+        ];
+        settings.rename_pinned_endpoint(E2, E1);
+        assert_eq!(
+            settings.pinned_tabs,
+            vec![
+                PinnedTab {
+                    endpoint: E1.into(),
+                    session: "s1".into(),
+                    window: "w1".into(),
+                    label: "First".into(),
+                },
+                PinnedTab {
+                    endpoint: E1.into(),
+                    session: "s2".into(),
+                    window: "w2".into(),
+                    label: "Keep".into(),
+                },
+            ]
+        );
     }
 
     #[test]

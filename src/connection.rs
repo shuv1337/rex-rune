@@ -908,6 +908,10 @@ pub enum HostCommand {
     Action {
         generation: u64,
         request: Box<rexrs::api::client::Action>,
+        /// Tab on screen when the action was asked for in a workspace slot, when that slot
+        /// may show a different tab from `local_tabs`. `None` uses this client's tab for the
+        /// session.
+        window: Option<String>,
     },
     Visibility(bool),
     VisibleWindows(Visible),
@@ -921,6 +925,10 @@ pub enum HostCommand {
         mode: OwnMode,
     },
     Select(String),
+    /// Restore `selected` passively when returning from a workspace to one server's view:
+    /// attaches via `session.attach` only if needed, and never sends `session.focus_window`
+    /// or `session.view`.
+    RestoreSelected(String),
     /// Read the session list and the selected session's layout again, on request. Read-only:
     /// nothing is attached, created or closed.
     RefreshSessions,
@@ -3238,24 +3246,87 @@ async fn run_host(
                         if !matches!(command, HostCommand::Terminal { .. }) {
                             busy_since = Some(command_started);
                         }
-                        if let HostCommand::Action { generation, request } = command {
+                        if let HostCommand::Action {
+                            generation,
+                            request,
+                            window,
+                        } = command
+                        {
                             // A config action acts on the server's active tab and may switch it:
-                            // show the server this client's tab first, and note where it was.
+                            // show the server this client's tab first (or the focused workspace
+                            // slot's tab when one is on screen), and note where it was.
                             // When that fails, or the server still names another tab, the action
                             // is not sent: it would act on a tab this client does not show.
                             let tab = match request.session_id.clone() {
                                 Some(session) if !request.action.contains('.') => {
-                                    let wanted = shared.model.lock().expect("host model").drifted_tab(&session);
-                                    let aligned = match align_server_window(&mut control, shared, &mut state, &mut sweep, &session).await {
-                                        Ok(_) => true,
-                                        Err(error) if matches!(error.downcast_ref::<rexrs::Error>(), Some(rexrs::Error::Api(_))) => false,
-                                        Err(error) => return Err(error),
+                                    let target = window.or_else(|| {
+                                        let m = shared.model.lock().expect("host model");
+                                        (m.selected.as_deref() == Some(session.as_str()))
+                                            .then(|| m.foreground_window.clone())
+                                            .flatten()
+                                    });
+                                    let (expected, aligned) = if let Some(target_window) = target {
+                                        let ok = match align_server_window_to(
+                                            &mut control,
+                                            shared,
+                                            &mut state,
+                                            &mut sweep,
+                                            &session,
+                                            &target_window,
+                                        )
+                                        .await
+                                        {
+                                            Ok(ok) => ok,
+                                            Err(error)
+                                                if matches!(
+                                                    error.downcast_ref::<rexrs::Error>(),
+                                                    Some(rexrs::Error::Api(_))
+                                                ) =>
+                                            {
+                                                false
+                                            }
+                                            Err(error) => return Err(error),
+                                        };
+                                        (Some(target_window), ok)
+                                    } else {
+                                        let wanted = shared
+                                            .model
+                                            .lock()
+                                            .expect("host model")
+                                            .drifted_tab(&session);
+                                        let aligned = match align_server_window(
+                                            &mut control,
+                                            shared,
+                                            &mut state,
+                                            &mut sweep,
+                                            &session,
+                                        )
+                                        .await
+                                        {
+                                            Ok(_) => true,
+                                            Err(error)
+                                                if matches!(
+                                                    error.downcast_ref::<rexrs::Error>(),
+                                                    Some(rexrs::Error::Api(_))
+                                                ) =>
+                                            {
+                                                false
+                                            }
+                                            Err(error) => return Err(error),
+                                        };
+                                        (wanted, aligned)
                                     };
-                                    let moved = wanted.is_some_and(|wanted| {
-                                        shared.model.lock().expect("host model").server_active_window_id(&session) != Some(wanted.as_str())
+                                    let moved = expected.is_some_and(|wanted| {
+                                        shared
+                                            .model
+                                            .lock()
+                                            .expect("host model")
+                                            .server_active_window_id(&session)
+                                            != Some(wanted.as_str())
                                     });
                                     if !aligned || moved {
-                                        shared.update(|m| m.notice = Some(ACTION_NOT_ALIGNED.into()));
+                                        shared
+                                            .update(|m| m.notice = Some(ACTION_NOT_ALIGNED.into()));
                                         continue;
                                     }
                                     let before = server_tab(shared, &session);
@@ -3265,7 +3336,17 @@ async fn run_host(
                             };
                             state.prompts.expire(shared);
                             let prompt_deadline = state.prompts.deadline();
-                            state.actions.start(&mut control, shared, generation, *request, prompt_deadline, tab).await?;
+                            state
+                                .actions
+                                .start(
+                                    &mut control,
+                                    shared,
+                                    generation,
+                                    *request,
+                                    prompt_deadline,
+                                    tab,
+                                )
+                                .await?;
                             continue;
                         }
                         if let HostCommand::SshAgent { socket, .. } = command {
@@ -3490,6 +3571,7 @@ async fn run_host(
                         if matches!(
                             command,
                             HostCommand::Select(_)
+                                | HostCommand::RestoreSelected(_)
                                 | HostCommand::Navigate { .. }
                                 | HostCommand::CreateSession { .. }
                                 | HostCommand::ReverseFocusHistory { .. }
@@ -3616,7 +3698,7 @@ async fn run_host(
             match command {
                 HostCommand::Shutdown => return Ok(()),
                 HostCommand::Reconnect => retry_now = true,
-                HostCommand::Select(id) => {
+                HostCommand::Select(id) | HostCommand::RestoreSelected(id) => {
                     // Shown now, attached on reconnect: a later wake must not bring back the
                     // selection this replaced.
                     shared.update(|m| {
@@ -3879,6 +3961,43 @@ const MAY_MOVE_ACTIVE_TAB: [&str; 3] = [
     "session.focus_next_window",
     "session.focus_previous_window",
 ];
+
+/// Focus `target_window` on the server if it exists in `session`'s view and another tab is
+/// currently active. Returns `Ok(false)` when `target_window` is not in the session's view,
+/// so the caller refuses rather than acting on a different tab.
+async fn align_server_window_to(
+    control: &mut Client,
+    shared: &Shared,
+    state: &mut ControlState,
+    sweep: &mut status_sweep::Reader,
+    session: &str,
+    target_window: &str,
+) -> Result<bool> {
+    let needs_focus = {
+        let m = shared.model.lock().expect("host model");
+        let Some(view) = m.views.get(session) else {
+            return Ok(false);
+        };
+        if !view
+            .windows
+            .iter()
+            .any(|w| w.window_id.as_deref() == Some(target_window))
+        {
+            return Ok(false);
+        }
+        m.server_active_window_id(session) != Some(target_window)
+    };
+    if needs_focus {
+        request(
+            control,
+            "session.focus_window",
+            json!({"session_id":session,"window_id":target_window}),
+        )
+        .await?;
+        refresh_for_event(control, shared, state, sweep, session).await?;
+    }
+    Ok(true)
+}
 
 /// Focus this client's tab on the server when another client left a different one active,
 /// so a request that acts on the active tab acts on the one on screen. True when it did.
@@ -4266,6 +4385,26 @@ async fn handle_command(
                 m.selected = Some(id);
                 m.notice = None;
             });
+        }
+        HostCommand::RestoreSelected(id) => {
+            state.attach_restored_selection = false;
+            let known = shared
+                .model
+                .lock()
+                .expect("host model")
+                .sessions
+                .iter()
+                .any(|s| s.session_id == id);
+            if known {
+                if !state.attached.contains(&id) {
+                    attach(control, shared, state, sweep, &id).await?;
+                }
+                shared.update(|m| {
+                    m.background_views.remove(&id);
+                    m.selected = Some(id);
+                    m.notice = None;
+                });
+            }
         }
         HostCommand::RefreshSessions => {
             list(control, shared, state, sweep).await?;

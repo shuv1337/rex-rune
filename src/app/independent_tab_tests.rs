@@ -13,6 +13,7 @@ fn drifted(server: &str, local: &str) -> (Workspace, flume::Receiver<HostCommand
         LocalTab {
             window_id: local.into(),
             index,
+            choice_seq: 0,
         },
     );
     (ws, rx)
