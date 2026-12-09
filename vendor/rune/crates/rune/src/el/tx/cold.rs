@@ -177,6 +177,8 @@ tx_cold_fields! {
             after_presented: Vec<crate::frame::after_presented::AfterPresentedRequest>,
             /// `Tx::invalidate_memos_by_prefix`.
             evict_memos: Vec<String>,
+            /// `Tx::invalidate_region` / `Tx::retained_only`, in call order.
+            retained_invalidations: Vec<crate::memo::retained::RegionToken>,
             popups: Vec<crate::popup_menu::Call>,
             file_dialogs: Vec<crate::file_dialog::Call>,
             shares: Vec<crate::share::Call>,
@@ -184,6 +186,8 @@ tx_cold_fields! {
             superseded_copy_images: Vec<CopyImageCallback>,
             /// `Tx::send_key`, in order.
             keys: Vec<crate::KeyEvent>,
+            /// `Tx::dispatch_action`, in order.
+            dispatch_actions: Vec<String>,
             playground: Vec<crate::playground::Request>,
             open_urls: Vec<crate::open_url::Link>,
             /// `Tx::haptic`, in order.
@@ -213,10 +217,14 @@ tx_cold_fields! {
             user_close_request: bool,
             /// `Tx::toggle_maximized`.
             toggle_maximized: bool,
+            /// `Tx::drag_window`: start an interactive OS/compositor window move.
+            drag_window: bool,
             /// `Tx::add_font`: new font bytes were registered during this handler.
             fonts_added: bool,
             /// `Tx::cancel_pointer`.
             cancel_pointer: bool,
+            /// `Tx::cancel_pending_key_sequence`.
+            cancel_pending_key_sequence: bool,
             /// `Tx::recover_panic`: clears this window's panic-recovery fallback state.
             recover_panic: bool,
             /// `Tx::register_remote_notifications`: calls `UIApplication.registerForRemoteNotifications` on iOS.
@@ -248,6 +256,8 @@ tx_cold_fields! {
             window_backdrop: Option<crate::WindowBackdrop>,
             /// `Tx::set_window_transparent`: toggles native window transparency at runtime.
             window_transparent: Option<bool>,
+            /// `Tx::set_window_opacity`: target opacity clamped to `0.0..=1.0` (last call wins).
+            window_opacity: Option<f32>,
             resize_anchor: Option<crate::ResizeAnchor>,
             window_size_limits: Option<crate::window::spec::WindowSizeLimits>,
             /// `Tx::set_window_aspect_ratio`: `Some(Some((w, h)))` sets, `Some(None)` clears.
@@ -271,6 +281,12 @@ tx_cold_fields! {
             menu_return_focus: Option<MenuReturnFocusOp>,
             /// `Tx::focus_window`: monotonic request order and key of the open window to activate.
             focus_window: Option<(std::num::NonZeroU64, String)>,
+            /// `Tx::set_cursor`: `Some(Some(c))` overrides the window cursor, `Some(None)` clears.
+            cursor_override: Option<Option<crate::Cursor>>,
+            /// `Tx::set_keymap` / `Tx::clear_keymap`; the last call in a turn wins.
+            keymap_op: Option<super::KeymapTxOp>,
+            /// `Tx::handoff_drag_out`: explicitly hand off the active in-app payload drag to an OS `drag_out` session.
+            handoff_drag_out: Option<crate::DragItem>,
         }
 
         custom {
@@ -318,6 +334,9 @@ tx_cold_fields! {
             drop_desc_set: Option<Option<crate::el::DropDescription>>,
             /// `Tx::drag_repeat_after`.
             drag_repeat_after: Option<std::time::Duration>,
+            /// `Tx::forward_wheel_to` and `Tx::release_wheel_owner`: per-call routing override
+            /// consumed immediately after the `on_wheel` handler returns.
+            wheel_route: Option<crate::input::canvas_input::WheelRoute>,
             /// `Tx::link_rect`.
             link_rect: Option<[f32; 4]>,
             /// Window-local pointer coordinates during an active in-app payload drag, for [`Tx::active_app_drag`](super::Tx::active_app_drag).
@@ -329,6 +348,10 @@ tx_cold_fields! {
             /// `El::virtual_document_copy`) for `Tx::virtual_document_selection` and
             /// `Tx::text_selection`.
             virtual_selection: Option<Rc<crate::runtime::selectable::LazyVirtualSelection>>,
+            /// Active focus chain's keymap snapshot during handler execution.
+            keymap_snapshot: Option<Rc<super::KeymapSnapshot>>,
+            /// `Tx::retained_only`: this handler only mutated state read by queued retained regions.
+            retained_only: bool,
         }
     }
 

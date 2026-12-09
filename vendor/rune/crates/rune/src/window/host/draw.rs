@@ -8,7 +8,6 @@ use super::render::{
     FrameProfile, PreparedWindowFrame, open_trace_if_needed, prepare_window_render,
     record_trace_frame, render_window_frame, submit_and_present_window,
 };
-use super::stepping::FrameMove;
 use crate::window::DriverBridge;
 use crate::frame::clock::FrameClock;
 use crate::frame::host_step::{
@@ -175,6 +174,7 @@ impl Host {
         #[cfg(target_os = "windows")]
         if shown && self.life.covered() && !l.minimized() { l.covered_draw = l.covered_draw.step(CoveredDrawEvent::Asked(crate::time::now())); }
         self.land_frame();
+        self.land_opacity_if_occluded();
         if shown {
             self.app.set_live_visible(false);
             self.app.covered_wake();
@@ -267,10 +267,67 @@ struct WindowFrame<'a> {
 }
 
 impl WindowFrame<'_> {
+    /// Checks minimized / zero-size state and reconfigures a stale swap chain (including
+    /// coalesced X11 resizes staged in `Host::on_resized`) right before acquiring the drawable.
+    /// On X11, reconciles the runtime viewport with the live swap-chain extent whenever geometry
+    /// advanced past or reverted from a staged resize so presented content remains 1:1 unscaled.
+    fn prepare_surface_for_acquire(&mut self) -> Result<(), Missed> {
+        let (Some(l), Some((gpu, _))) = (self.host.win.as_mut(), self.host.gpu.as_ref()) else {
+            return Err(Missed::Unconfigured);
+        };
+        let inner = l.window.inner_size();
+        #[cfg(x11)]
+        let mut sync_viewport = false;
+        match prepare_window_acquire(
+            l.minimized(),
+            (inner.width, inner.height),
+            (l.config.width, l.config.height),
+            l.surface_ok,
+            crate::window::surface::max_surface_dim(Some(gpu)),
+        ) {
+            AcquirePrep::SkipOccluded => {
+                self.host.meter.skipped();
+                return Err(Missed::Occluded);
+            }
+            AcquirePrep::Reconfigure(width, height) => {
+                let _resized = l.resize_surface(
+                    Some(gpu),
+                    winit::dpi::PhysicalSize::new(width, height),
+                    &mut self.host.meter,
+                );
+                if !l.surface_ok {
+                    self.host.meter.failed(Missed::Unconfigured);
+                    return Err(Missed::Unconfigured);
+                }
+                #[cfg(x11)]
+                { sync_viewport = !self.host.wayland; }
+            }
+            AcquirePrep::Ready => {
+                #[cfg(x11)]
+                if !self.host.wayland && l.surface_ok && l.take_pending_surface_resize().is_some() {
+                    sync_viewport = true;
+                }
+            }
+        }
+        #[cfg(x11)]
+        if sync_viewport {
+            let scale = l.window.scale_factor() as f32;
+            let viewport = (l.config.width as f32 / scale, l.config.height as f32 / scale);
+            let rt = self.host.app.rt_mut();
+            if viewport != rt.window_viewport() || (scale - rt.window_scale()).abs() > f32::EPSILON {
+                rt.set_viewport(viewport, scale);
+            }
+        }
+        Ok(())
+    }
+
     fn reblend_surface(&mut self) -> bool {
         let (Some(l), Some((gpu, renderer))) = (self.host.win.as_mut(), self.host.gpu.as_mut()) else { return false };
         let Some(surface) = l.surface.as_ref() else { return false };
         let ok = reblend_core(surface, gpu, &mut l.config, renderer, &mut l.alpha, self.host.app.rt_mut(), Some(&mut self.host.meter));
+        if ok && crate::window::is_wide_color_config(&l.config) {
+            self.host.wide_color_blend = if self.host.app.rt().srgb_blend() { crate::WideColorBlend::Srgb } else { crate::WideColorBlend::Linear };
+        }
         l.damage.reset();
         #[cfg(target_os = "windows")]
         l.native.slot.reconfigured(ok);
@@ -371,23 +428,70 @@ impl WindowFrame<'_> {
     #[cfg(target_os = "macos")]
     fn settle_launch_drawables(&mut self, now: Instant) {
         let Some(l) = self.host.win.as_mut() else { return };
-        if self.state.hidden { return; }
-        let Some(latency) = l.native.launch_drawables.settle(self.host.idle, now) else { return };
-        l.config.desired_maximum_frame_latency = latency;
-        let configured = match (l.surface.as_ref(), self.host.gpu.as_ref()) {
-            (Some(surface), Some((gpu, _))) => Some(configure(surface, gpu, &l.config)),
-            _ => None,
+        if self.state.hidden || !l.native.launch_drawables.is_capped() { return; }
+        let Some(steady) = l.native.launch_drawables.settle(self.host.idle, now) else { return };
+        // Re-resolve auto latency when leaving the launch cap: a window created while hidden may
+        // have had no NSScreen during surface setup and fallen back to steady latency 2.
+        let latency = if self.host.frame_latency.is_none() {
+            crate::window::window_frame_latency(None, &l.window)
+        } else {
+            steady
         };
-        match configured {
-            Some(Ok(())) => {
+        if latency != l.config.desired_maximum_frame_latency {
+            self.host.apply_frame_latency(latency);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Host {
+    /// Reconciles `desired_maximum_frame_latency` against the current macOS display without
+    /// calling `configure`, returning `Some(next)` when the caller must configure the surface
+    /// (unless an upcoming `resize_surface` already does). Skips hidden, shrunk (`1×1`),
+    /// minimized, zero-sized, or unconfigured surfaces so hidden drawables are never expanded.
+    pub(in crate::window) fn stage_display_frame_latency(&mut self) -> Option<u32> {
+        if self.frame_latency.is_some() || !self.life.shown() { return None; }
+        let l = self.win.as_mut()?;
+        if !l.surface_ok
+            || l.surface.is_none()
+            || self.gpu.is_none()
+            || l.minimized()
+            || l.native.hidden_drawable == crate::window::surface::HiddenDrawable::Shrunk
+            || l.config.width == 0
+            || l.config.height == 0
+        {
+            return None;
+        }
+        let target = crate::window::window_frame_latency_if_known(&l.window)?;
+        let next = l.native.launch_drawables.sync_target(target, l.config.desired_maximum_frame_latency)?;
+        l.config.desired_maximum_frame_latency = next;
+        Some(next)
+    }
+
+    pub(in crate::window) fn apply_frame_latency(&mut self, latency: u32) {
+        let Some(l) = self.win.as_mut() else { return };
+        l.config.desired_maximum_frame_latency = latency;
+        if !l.surface_ok || l.native.hidden_drawable == crate::window::surface::HiddenDrawable::Shrunk || l.config.width == 0 || l.config.height == 0 { return; }
+        let (Some(surface), Some((gpu, _))) = (l.surface.as_ref(), self.gpu.as_ref()) else { return };
+        match configure(surface, gpu, &l.config) {
+            Ok(()) => {
                 l.note_surface_configured();
-                self.host.meter.configured();
+                self.meter.configured();
             }
-            Some(Err(error)) => {
+            Err(error) => {
                 eprintln!("rune: a window's surface refused its frame latency: {error}");
                 l.surface_ok = false;
             }
-            None => {}
+        }
+    }
+
+    /// Updates `desired_maximum_frame_latency` when an auto-latency window moves between
+    /// standard (`<= 65 Hz`, 2 drawables) and high-refresh (`> 65 Hz`, 3 drawables) displays.
+    /// No-ops while hidden/shrunk/minimized/zero-sized, when an explicit `.frame_latency(...)` is
+    /// set, when no display refresh rate is reported, or when the resolved latency is unchanged.
+    pub(in crate::window) fn sync_display_frame_latency(&mut self) {
+        if let Some(next) = self.stage_display_frame_latency() {
+            self.apply_frame_latency(next);
         }
     }
 }

@@ -29,16 +29,15 @@ impl Renderer {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn try_new_warm(device: &wgpu::Device, format: wgpu::TextureFormat) -> Result<WarmRenderer, ShaderError> {
-        Self::try_create_warm(device, format, None, cfg!(target_os = "macos"))
+        Self::try_create_warm(device, format, cfg!(target_os = "macos"))
     }
 
     pub(super) fn try_create(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
-        properties: Option<(&[crate::gpu::springs::Node], &[u32])>,
         classic: bool,
     ) -> Result<Renderer, ShaderError> {
-        Ok(Self::from_warm(Self::try_create_warm(device, format, properties, classic)?))
+        Ok(Self::from_warm(Self::try_create_warm(device, format, classic)?))
     }
 
     /// True when the renderer was created with the Windfoil uber shader rather than Classic.
@@ -51,7 +50,6 @@ impl Renderer {
     fn try_create_warm(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
-        properties: Option<(&[crate::gpu::springs::Node], &[u32])>,
         classic: bool,
     ) -> Result<WarmRenderer, ShaderError> {
         let limits = device.limits();
@@ -66,7 +64,7 @@ impl Renderer {
         let stand_in = Self::image_texture(device, 1, 1);
         // Subpixel text waits for the subpixel pipeline (`lcd_ready`), not just the feature.
         if !device.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING) { crate::text::note_dual_source(false); }
-        let vertex_entry = if properties.is_some() { "vs_springs" } else { "vs" };
+        let vertex_entry = "vs";
         #[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut))]
         let mut uber_check = UberCheck::default();
         #[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut))]
@@ -76,7 +74,7 @@ impl Renderer {
         #[cfg(target_arch = "wasm32")]
         let web_scopes = crate::platform::web::health::Scopes::push(device);
         // The shader machine starts Classic; everywhere but macOS (whose default text keeps the
-        // Classic shader it always drew) and GPU springs, it asks for Windfoil at once.
+        // Classic shader it always drew), it asks for Windfoil at once.
         let (uber, windfoil) = if classic {
             (variant::Uber::Classic, None)
         } else {
@@ -85,14 +83,10 @@ impl Renderer {
         let (uber_key, built) = match windfoil {
             Some(built) => (
                 cache::UberKey::Windfoil { precompiled: cache::windfoil_precompiled() },
-                Ok((built.bind_layout, built.layout, None, built.shader, built.pipeline)),
+                Ok((built.bind_layout, built.layout, built.shader, built.pipeline)),
             ),
             None => {
-                let uber_key = if properties.is_some() {
-                    cache::UberKey::ClassicSprings
-                } else {
-                    cache::UberKey::Classic { precompiled: cache::classic_precompiled() }
-                };
+                let uber_key = cache::UberKey::Classic { precompiled: cache::classic_precompiled() };
                 #[cfg(test)]
                 let refuse_classic = shader_check::refuse_classic();
                 #[cfg(not(test))]
@@ -108,55 +102,43 @@ impl Renderer {
                 let cached_pipe = device_cache.as_ref().and_then(|c| c.get_uber_pipeline(pipe_key));
                 let built = match (cached_uber, cached_pipe) {
                     (Some(u), Some(pipeline)) => {
-                        Ok((u.bind_layout, u.layout, u.spring_layout, u.shader, pipeline))
+                        Ok((u.bind_layout, u.layout, u.shader, pipeline))
                     }
                     (Some(u), None) => {
+                        let mut shader = u.shader;
                         let pipeline = shader_check::checked_sync(device, || {
-                            Self::pipeline(device, &u.layout, &u.shader, format, vertex_entry, Blend::SourceOver)
+                            Self::build_uber_pipeline_lazy(device, uber_key, &u.layout, &mut shader, format, vertex_entry, Blend::SourceOver)
                         });
-                        pipeline.map(|pipeline| {
+                        pipeline.map(|(pipeline, rebuilt)| {
                             if let Some(c) = &device_cache {
+                                if rebuilt && let Some(s) = &shader {
+                                    c.set_uber_shader(uber_key, s.clone());
+                                }
                                 c.put_uber_pipeline(pipe_key, pipeline.clone());
                             }
-                            (u.bind_layout, u.layout, u.spring_layout, u.shader, pipeline)
+                            (u.bind_layout, u.layout, shader, pipeline)
                         })
                     }
                     (None, _) => {
-                        let spring_layout = properties.map(|_| crate::gpu::springs::Bindings::layout(device));
                         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                             label: None,
                             entries: &metallib::uber_bind_entries(),
                         });
-                        let layouts = [Some(&bgl), spring_layout.as_ref()];
-                        let layout = device.create_pipeline_layout(&metallib::uber_pipeline_layout(
-                            &layouts, properties.is_some(),
-                        ));
+                        let layouts = [Some(&bgl)];
+                        let layout = device.create_pipeline_layout(&metallib::uber_pipeline_layout(&layouts));
                         let make_pipeline = |shader: &dxbc::Shaders| Self::pipeline(device, &layout, shader, format, vertex_entry, Blend::SourceOver);
-                        let res = if properties.is_some() {
-                            let source = format!("{}\n{}", super::uber_wgsl::classic(), crate::gpu::springs::SHADER);
-                            shader_check::checked_sync(device, || {
-                                let shader = dxbc::Shaders::one(device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                                    label: Some("uber"),
-                                    source: wgpu::ShaderSource::Wgsl(source.into()),
-                                }));
-                                let pipeline = make_pipeline(&shader);
-                                (shader, pipeline)
-                            })
-                        } else {
-                            metallib::uber_shader_and_pipeline(device, make_pipeline)
-                        };
+                        let res = metallib::uber_shader_and_pipeline(device, make_pipeline);
                         res.map(|(shader, pipeline)| {
                             if let Some(c) = &device_cache {
                                 c.put_uber(uber_key, cache::CachedUber {
                                     bind_layout: bgl.clone(),
                                     layout: layout.clone(),
-                                    spring_layout: spring_layout.clone(),
-                                    shader: shader.clone(),
+                                    shader: Some(shader.clone()),
                                     source: variant::Source::Compiled,
                                 });
                                 c.put_uber_pipeline(pipe_key, pipeline.clone());
                             }
-                            (bgl, layout, spring_layout, shader, pipeline)
+                            (bgl, layout, Some(shader), pipeline)
                         })
                     }
                 };
@@ -168,7 +150,9 @@ impl Renderer {
             let answer = shader_check::pop_scope_answer(scopes, &uber_check_wake);
             let _ = uber_check.step(&mut uber_check_seq, shader_check::UberCheckEvent::Started(answer));
         }
-        let (bgl, layout, spring_layout, shader, pipeline) = built?;
+        let (bgl, layout, shader, pipeline) = built?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let pipeline_cache = cache::for_device(device).map(|c| std::sync::Arc::downgrade(&c));
         cache::flush_pipeline_cache_async(device);
         #[cfg(not(target_arch = "wasm32"))]
         crate::window::rest::maybe_trim_heap_post_compile();
@@ -182,8 +166,6 @@ impl Renderer {
             256,
             0,
         );
-        let spring_instances = properties.map_or(0, |(_, ids)| ids.len());
-        let springs = properties.map(|(nodes, ids)| crate::gpu::springs::Bindings::new(device, spring_layout.as_ref().unwrap(), nodes, ids));
         Ok(WarmRenderer {
             effect_warm: Default::default(),
             first_frame_submitted: std::sync::atomic::AtomicBool::new(false),
@@ -194,6 +176,8 @@ impl Renderer {
             layout,
             vertex_entry,
             uber_key,
+            #[cfg(not(target_arch = "wasm32"))]
+            pipeline_cache,
             extra: Vec::new(),
             bind_group,
             bind_layout: bgl,
@@ -213,8 +197,6 @@ impl Renderer {
             image_batches: Vec::new(),
             instances,
             count: 0,
-            springs,
-            spring_instances,
             layers: Default::default(),
             srgb_blend: default_srgb_blend(format),
             effects: Vec::new(),
@@ -250,24 +232,96 @@ impl Renderer {
         Self::pipeline_with(device, layout, shader, format, vertex_entry, "uber", super::blend_state(blend))
     }
 
-    pub(super) fn cached_uber_pipeline(
+    /// Compiles `uber`'s shader module on demand and feeds it to `make_pipeline`, preferring
+    /// precompiled bytecode when `uber` specifies `precompiled: true`.
+    pub(super) fn compile_uber_for_key<T>(
+        device: &wgpu::Device,
+        uber: cache::UberKey,
+        mut make_pipeline: impl FnMut(&dxbc::Shaders) -> T,
+    ) -> (dxbc::Shaders, T) {
+        let wgsl = match uber {
+            cache::UberKey::Windfoil { precompiled } => {
+                #[cfg(target_os = "windows")]
+                if precompiled && let Some(pair) = dxbc::uber(device, &mut make_pipeline) {
+                    return pair;
+                }
+                #[cfg(target_os = "macos")]
+                if precompiled && let Some((m, p)) = super::windfoil_metallib::load(device, &mut make_pipeline) {
+                    return (dxbc::Shaders::one(m), p);
+                }
+                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                let _ = precompiled;
+                variant::windfoil_wgsl()
+            }
+            cache::UberKey::Classic { precompiled } => {
+                #[cfg(target_os = "macos")]
+                if precompiled && let Some(pair) = metallib::try_classic_uber(device, &mut make_pipeline) {
+                    return pair;
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = precompiled;
+                metallib::uber_wgsl()
+            }
+        };
+        let shader = dxbc::Shaders::one(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("uber"),
+            source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+        }));
+        let built = make_pipeline(&shader);
+        (shader, built)
+    }
+
+    /// Builds an uber `RenderPipeline` using `*shader` when resident, or otherwise pulls a
+    /// live module from `DevicePipelineCache` / compiles one lazily into `*shader`. Returns
+    /// `(pipeline, rebuilt)`, leaving `DevicePipelineCache::set_uber_shader` to the caller so
+    /// error-scoped builds only publish after validation succeeds.
+    pub(super) fn build_uber_pipeline_lazy(
         device: &wgpu::Device,
         uber: cache::UberKey,
         layout: &wgpu::PipelineLayout,
-        shader: &dxbc::Shaders,
+        shader: &mut Option<dxbc::Shaders>,
+        format: wgpu::TextureFormat,
+        vertex_entry: &str,
+        blend: Blend,
+    ) -> (wgpu::RenderPipeline, bool) {
+        let make = |s: &dxbc::Shaders| Self::pipeline(device, layout, s, format, vertex_entry, blend);
+        if let Some(s) = shader.as_ref() {
+            return (make(s), false);
+        }
+        let device_cache = (format != wgpu::TextureFormat::Rgba8Snorm)
+            .then(|| cache::for_device(device))
+            .flatten();
+        if let Some(s) = device_cache.as_ref().and_then(|c| c.get_uber(uber)).and_then(|u| u.shader) {
+            let p = make(&s);
+            *shader = Some(s);
+            return (p, false);
+        }
+        let (rebuilt, pipeline) = Self::compile_uber_for_key(device, uber, make);
+        *shader = Some(rebuilt);
+        (pipeline, true)
+    }
+
+    pub(super) fn cached_uber_pipeline(
+        &mut self,
+        device: &wgpu::Device,
         format: wgpu::TextureFormat,
         vertex_entry: &'static str,
         blend: Blend,
     ) -> wgpu::RenderPipeline {
-        let key = cache::UberPipelineKey { uber, format, vertex_entry, blend };
+        let key = cache::UberPipelineKey { uber: self.uber_key, format, vertex_entry, blend };
         let device_cache = (format != wgpu::TextureFormat::Rgba8Snorm)
             .then(|| cache::for_device(device))
             .flatten();
         if let Some(pipeline) = device_cache.as_ref().and_then(|c| c.get_uber_pipeline(key)) {
             return pipeline;
         }
-        let pipeline = Self::pipeline(device, layout, shader, format, vertex_entry, blend);
+        let (pipeline, rebuilt) = Self::build_uber_pipeline_lazy(
+            device, self.uber_key, &self.layout, &mut self.shader, format, vertex_entry, blend,
+        );
         if let Some(c) = &device_cache {
+            if rebuilt && let Some(s) = &self.shader {
+                c.set_uber_shader(self.uber_key, s.clone());
+            }
             c.put_uber_pipeline(key, pipeline.clone());
         }
         pipeline
@@ -409,7 +463,7 @@ impl Renderer {
 
     fn ensure_extra_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
         if format != self.format && !self.extra.iter().any(|(f, _)| *f == format) {
-            let p = Self::cached_uber_pipeline(device, self.uber_key, &self.layout, &self.shader, format, self.vertex_entry, Blend::SourceOver);
+            let p = self.cached_uber_pipeline(device, format, self.vertex_entry, Blend::SourceOver);
             self.extra.push((format, p));
             cache::flush_pipeline_cache_async(device);
         }
@@ -465,17 +519,26 @@ impl Renderer {
                 if let Some(cached) = device_cache.as_ref().and_then(|c| c.get_uber_pipeline(pipe_key)) {
                     cached
                 } else {
+                    let mut shader = self.shader.clone();
                     #[cfg(target_arch = "wasm32")]
                     let web_scopes = crate::platform::web::health::Scopes::push(device);
                     let built = shader_check::checked_sync(device, || {
-                        Self::pipeline(device, &self.layout, &self.shader, format, self.vertex_entry, Blend::SourceOver)
+                        Self::build_uber_pipeline_lazy(device, self.uber_key, &self.layout, &mut shader, format, self.vertex_entry, Blend::SourceOver)
                     });
                     #[cfg(target_arch = "wasm32")]
                     if let Some(scopes) = web_scopes {
                         let answer = shader_check::pop_scope_answer(scopes, &self.uber_check_wake);
                         let _ = self.uber_check.step(&mut self.uber_check_seq, shader_check::UberCheckEvent::Started(answer));
                     }
-                    let pipeline = built?;
+                    let (pipeline, rebuilt) = built?;
+                    if let Some(s) = shader {
+                        if rebuilt && let Some(c) = &device_cache {
+                            c.set_uber_shader(self.uber_key, s.clone());
+                        }
+                        if self.shader.is_none() {
+                            self.shader = Some(s);
+                        }
+                    }
                     if let Some(c) = &device_cache {
                         c.put_uber_pipeline(pipe_key, pipeline.clone());
                     }

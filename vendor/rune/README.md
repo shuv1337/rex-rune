@@ -1,7 +1,7 @@
 # Vendored Rune
 
 `crates/rune` is [anomalyco/rune](https://github.com/anomalyco/rune) at
-`ff2c874fcf3a600c0c82181a56566f2c0cd92173` (MIT, see `LICENSE`). Its `Cargo.toml`
+`4d37ba9ddc9264b548f79e6526b1d5c26d79b8d0` (MIT, see `LICENSE`). Its `Cargo.toml`
 expands inherited package fields and dependencies, pins internal dependencies
 to that revision, and drops the standalone crate's workspace lint reference.
 All other Rune crates and eight of upstream's nine registry patches, `winit`
@@ -52,6 +52,14 @@ registry patch: Cargo would record it as `[[patch.unused]]`, and an offline
 build from a vendored tree (Nix's `importCargoLock`, `cargo vendor`) then fails
 because the vendored source has no `sctk-adwaita` to resolve the patch against.
 Turning `wayland-csd-frame` on means adding that patch back.
+Since `4d37ba9d` the crate always depends on `procwatch` (no longer optional)
+and on the new `rune-paint` and `rune-preview` crates, none of which needs a
+system library. `rune-paint`'s build script reads six WGSL shaders from
+`../rune/src/shaders/`, which exists in Cargo's git checkout but not in Nix's
+flat vendor tree, so `nix/package.nix` copies them from this crate's
+`src/shaders/` (no Rex patch touches them) into the vendored `rune-paint`'s
+`shaders/`, the layout upstream's `scripts/publish-crates.sh` gives the
+published crate.
 
 To refresh the copy: replace `crates/rune` with upstream's at the new revision,
 expand `workspace = true` in its `Cargo.toml` from upstream's workspace table
@@ -60,17 +68,26 @@ table, then re-apply the patches below. The patched tests run in an upstream
 checkout with this `src/` copied over it: `cargo test -p rune --lib` filtered to
 `window::present`, `present_mode`, `titlebar`, `ime_purpose`,
 `platform::preferences`, `caret_blink`, `text_scale` and `cold_tests` (the
-`Tx` size guard, which `Tx::system_dark` must stay within). Run them with the
+`Tx` size guard, which `Tx::system_dark` must stay within), and, for the live
+text guard below, `live_latch`, `live_text`, `live_size` and `live_reflow`. Run them with the
 desktop's session bus out of reach
 (`DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/rex-no-bus`): upstream's
 `the_desktops_layout_is_kept_and_a_new_one_is_reported` expects the default
 button layout, and an earlier test in the set starts the settings portal
 listener, which stores the desktop's own layout. Unsetting the variable is not
 enough, since zbus then finds the bus under `/run/user/<uid>/bus`. At
-`ff2c874f` all 121 selected tests passed that way, including
+`4d37ba9d` 126 of the 127 selected tests passed that way, including
 `el::tx::cold_tests::default_tx_is_small_and_boxes_nothing` (400-byte ceiling;
-`Tx` is 376 bytes with the patch, 368 without), and the patched crate checks for
-`wasm32-unknown-unknown` with and without default features. Checking it there
+`Tx` is 344 bytes with the patch, 336 without), and the patched crate checks for
+`wasm32-unknown-unknown` with and without default features. The one failure,
+`runtime::tests::row_baseline::system_text_scale_and_mixed_scripts_stay_baseline_aligned_and_secure_omits_tree_baseline`
+(new with upstream [#4621](https://github.com/anomalyco/rune/pull/4621), picked
+up by the `text_scale` filter), fails the same way on unpatched `4d37ba9d`:
+it compares Latin and CJK baselines in the fonts installed on the machine
+(`latin=33 vs cjk=30.140625` at a 1.3 text scale with Noto Sans CJK). Of the
+live text filters, 77 of 79 passed with the patch and the same 77 without it;
+the two `live_text_reflow_tests` failures (layout of the opt-in
+`El::live_text_reflow`) are upstream's too. Checking it there
 needs that upstream checkout: alone, `vendor/rune/crates/rune/Cargo.toml` has no
 `[patch]` table and cannot resolve `parley_engine`. With the bus in reach on a desktop holding a
 Close-only layout, that one test passed alone but failed in
@@ -78,12 +95,14 @@ the set, even with one test thread, so keep the bus out.
 
 Rex's [#271](https://github.com/shuv1337/rex-rune/issues/271) (rows a scroll
 brings into view stay missing from the accessibility tree) is still open at
-`ff2c874f`. Upstream's walk cache (`src/a11y/tree/cache.rs`,
-[#4455](https://github.com/anomalyco/rune/pull/4455)) and its focus-only path
-serve only turns that are not scrolled-only; `src/a11y/tree/scroll.rs` and the
-scrolled-only branch of `a11y_update` in `src/a11y/tree.rs` are unchanged, so a
-scrolled-only turn still updates scroll viewports and long fields and skips
-ordinary rows.
+`4d37ba9d`. `src/a11y/tree/scroll.rs` was reworked (f64 scroll origins,
+[#4742](https://github.com/anomalyco/rune/pull/4742); the semantic host
+boundary, [#4820](https://github.com/anomalyco/rune/pull/4820); packed nodes,
+[#4949](https://github.com/anomalyco/rune/pull/4949)), but a scrolled-only turn
+in `a11y_update` (`src/a11y/tree.rs`) still goes to `scroll::scrolled`, which
+rebuilds scroll viewports, sticky nodes and long fields "without walking
+regular scrolling rows" and gives each viewport its previously sent children,
+so ordinary rows a scroll brings into view are still skipped.
 
 ## Local patches
 
@@ -115,6 +134,10 @@ ordinary rows.
   Windows the decoupling #4118 gave macOS: `Cx::system_dark` there now reads
   `AppsUseLightTheme` and ignores a `ColorScheme` override, so the snapshot
   follows that value too.
+  Upstream [#4650](https://github.com/anomalyco/rune/pull/4650) (`f68a6cf8`)
+  boxes `Tx`'s press and drop pointer events, so unpatched `Tx` shrinks from
+  368 to 336 bytes and patched `Tx` from 376 to 344, 56 bytes under the guard.
+  The patch is unchanged.
 - **Presentation override:** upstream [#2681](https://github.com/anomalyco/rune/pull/2681)
   chooses Mailbox when a frame-callback-paced Wayland surface advertises it,
   including paced overlays, and AutoVsync otherwise by default. Rune's
@@ -156,6 +179,20 @@ ordinary rows.
   survives it; the new Linux and Windows `App::ambient_fps` frame cap
   ([#4442](https://github.com/anomalyco/rune/pull/4442)) never touches the
   present mode.
+  Upstream [#4710](https://github.com/anomalyco/rune/pull/4710) (`1eee23ec`)
+  adds `WideColorBlend` and moves the configuration body into
+  `surface_config_with_blend`, so that is now the wrapper passing
+  `top_level = false` and `surface_config_scoped` takes the blend beside
+  `top_level`; `surface_config_with` is upstream's own again, and the patched
+  imports in `setup.rs` and `handover.rs` name `surface_config_scoped` in its
+  place. Upstream [#4666](https://github.com/anomalyco/rune/pull/4666)
+  (`186a1b87`) adds a second Windows handover setup, a plain HWND swap chain
+  for WARP (`prepare_warp_hwnd`); it configures the same native window, so it
+  also calls `surface_config_scoped` with `top_level = true`. Upstream's
+  Rune-owned Wayland `xdg_popup` surfaces
+  ([#4808](https://github.com/anomalyco/rune/pull/4808),
+  `src/platform/wayland/popup/surface.rs`) are not top-level windows and set
+  `top_level: false`, like overlays.
 - **IME purpose read-back:** `Runtime::ime_purpose` reports the content purpose
   sent with the frame's `ime_area` (`El::ime_purpose`), beside the public
   `ime_area` field, so Rex's headless tests can check that the terminal caret
@@ -174,7 +211,10 @@ ordinary rows.
   adds an off-portal fallback read of GNOME's `button-layout` for Rune's own
   frame (`src/window/titlebar/linux.rs`), which goes through the same
   `with_gsettings` and so through the guard; Rex draws its own window buttons
-  and still reads `button-layout` through `rune::desktop_setting`.
+  and still reads `button-layout` through `rune::desktop_setting`. Upstream
+  [#4509](https://github.com/anomalyco/rune/pull/4509) (`942268e7`) reads
+  GNOME's `overlay-scrolling` for `system_scroll_bars()` the same way
+  (`src/platform/scroll_bars.rs`), so it is guarded too.
   Upstream's `leave_preferences_to_app()` skips these reads
   altogether, but with them the desktop's appearance, contrast, text scale and
   blink rate that Rex follows, so Rex does not call it and the guard stays.
@@ -192,3 +232,17 @@ ordinary rows.
   `src/window/host.rs` upstream).
   Bare-region window menus no longer need a patch: X11 opens on release when
   the WM supports the menu, Wayland on press while the compositor serial is valid.
+- **Live text without reflow keeps off the layout store:** upstream
+  [#4818](https://github.com/anomalyco/rune/pull/4818) (`7c1bc5d6`, opt-in
+  `El::live_text_reflow`) made `FrameState::latch_live`
+  (`src/runtime/motion/live_latch.rs`) read every live node's layout style
+  (`fixed_taffy_box`) before looking at the node, though only a node that may
+  reflow uses the answer. A plain `El::live_text` node can still hold a layout
+  slot the store has since compacted away, and that read then panics with an
+  index out of bounds in `rune-taffy`'s `LayoutStore::style`. Rex's list
+  scroll hint (`ScrollFx::hint_el`) is such a node: 11 headless UI tests
+  panicked this way at `4d37ba9d` (a slot of 1044 in a store of 104), and the
+  app would too. The patch computes `fixed_taffy_box` only when the conditions
+  `can_reflow` checks hold (`live_reflow` on, in the scene, not exiting), the
+  only case in which its result is read, so a reflowing node behaves as
+  upstream's. The unconditional read is still in upstream `d28732db`.

@@ -198,7 +198,7 @@ impl RuntimeCore {
             match n.looping.as_ref().map(|l| l.kind) {
                 Some(rune_motion::LoopKind::OpacityCycle(_)) => {
                     let inh = self.paint.inh_scratch.get(i).copied().unwrap_or_default();
-                    let parent = n.parent.map_or_else(|| self.root_inh(), |p| self.paint.inh_scratch[p]);
+                    let parent = n.parent().map_or_else(|| self.root_inh(), |p| self.paint.inh_scratch[p]);
                     return if !self.paint.seen.get(i).copied().unwrap_or(false) { "a cycle out of sight" }
                         else if !n.a11y.hidden { "a cycle screen readers see" }
                         else if n.vis.layer_opacity != 1.0 || n.vis.paint_alpha != 1.0 { "a cycle that fades itself" }
@@ -209,9 +209,9 @@ impl RuntimeCore {
                 }
                 Some(rune_motion::LoopKind::Rotation | rune_motion::LoopKind::RotationPaced { .. }) => {
                     let inh = self.paint.inh_scratch.get(i).copied().unwrap_or_default();
-                    let parent = n.parent.map_or_else(|| self.root_inh(), |p| self.paint.inh_scratch[p]);
+                    let parent = n.parent().map_or_else(|| self.root_inh(), |p| self.paint.inh_scratch[p]);
                     return if !self.paint.seen.get(i).copied().unwrap_or(false) { "a rotation out of sight" }
-                        else if self.tree.nodes.get(i + 1).is_some_and(|m| m.parent == Some(i)) { "a rotation with children" }
+                        else if self.tree.nodes.get(i + 1).is_some_and(|m| m.parent() == Some(i)) { "a rotation with children" }
                         else if inh.in_cache() || inh.skip_paint() || inh.turn != 0 || parent.in_cache() || parent.skip_paint() || parent.turn != 0 { "a rotation in a layer" }
                         else if n.handlers.get().is_some() || n.focus.get().is_some() || n.vis_flags.hit() { "a rotation that takes input" }
                         else if n.vis.icon.is_none() { "a rotation without an icon" }
@@ -294,7 +294,7 @@ impl RuntimeCore {
     /// live (non-evicted) pages so `loop_step` never allocates or evicts a glyph page.
     fn icon_slots_ready(&self) -> bool {
         self.paint.keep.cycles.icons.iter().all(|s| {
-            self.text.icon_anim_slots_ready_with_playback(s.ic, s.sized, s.facing, s.stroke_scale, s.rate, s.playback, s.scope_id)
+            self.text.icon_anim_slots_ready_with_playback_source(&s.ic, s.sized, s.facing, s.stroke_scale, s.rate, s.playback, s.scope_id)
         })
     }
 
@@ -304,14 +304,14 @@ impl RuntimeCore {
     fn predict_icon_slots(&mut self, t: f64, predicted: &mut [Instance]) {
         let count = self.paint.keep.cycles.icons.len();
         for idx in 0..count {
-            let s = self.paint.keep.cycles.icons[idx];
-            let Some((dur, is_indef)) = self.text.icon_anim_clip_info(s.ic) else { continue };
-            let ic_ptr = s.ic as *const crate::text::Icon as usize;
-            let mut clock = self.paint.icon_playback_clock(s.node_id, s.scope_id, ic_ptr);
+            let s = self.paint.keep.cycles.icons[idx].clone();
+            let Some((dur, is_indef)) = self.text.icon_anim_clip_info_source(&s.ic) else { continue };
+            let ic_key = s.ic.cache_key();
+            let mut clock = self.paint.icon_playback_clock(s.node_id, s.scope_id, ic_key);
             let sample = clock.advance(s.playback, dur, is_indef, t, self.reduced_motion);
             let mount_t = if s.playback.is_auto() && !is_indef { t - sample.sample_t } else { 0.0 };
             let input = crate::text::PlaybackInput { playback: s.playback, clock, reduced_motion: self.reduced_motion };
-            let Some(anim) = self.text.animated_icon_quad_in_place_with_playback(s.ic, s.sized, s.origin, s.facing, s.stroke_scale, s.rate, t, mount_t, input, s.scope_id) else {
+            let Some(anim) = self.text.animated_icon_quad_in_place_with_playback_source(&s.ic, s.sized, s.origin, s.facing, s.stroke_scale, s.rate, t, mount_t, input, s.scope_id) else {
                 continue;
             };
             let next = icon_inst(&anim.quad, s.origin, s.draw_side, s.turn, [0.0; 4], [0.0; 4], [0.0; 4]);
@@ -333,19 +333,19 @@ impl RuntimeCore {
         let mut any_moving = false;
         let count = self.paint.keep.cycles.icons.len();
         for idx in 0..count {
-            let s = self.paint.keep.cycles.icons[idx];
-            let Some((dur, is_indef)) = self.text.icon_anim_clip_info(s.ic) else { continue };
-            let ic_ptr = s.ic as *const crate::text::Icon as usize;
-            let (mount_t, clock_snap) = if s.playback.is_auto() && is_indef && !self.paint.has_icon_playback_clock(s.node_id, s.scope_id, ic_ptr) {
+            let s = self.paint.keep.cycles.icons[idx].clone();
+            let Some((dur, is_indef)) = self.text.icon_anim_clip_info_source(&s.ic) else { continue };
+            let ic_key = s.ic.cache_key();
+            let (mount_t, clock_snap) = if s.playback.is_auto() && is_indef && !self.paint.has_icon_playback_clock(s.node_id, s.scope_id, ic_key) {
                 (0.0, crate::PlaybackClock::new())
             } else {
-                let clock = self.paint.icon_playback_clock_mut(s.node_id, s.scope_id, ic_ptr);
+                let clock = self.paint.icon_playback_clock_mut(s.node_id, s.scope_id, ic_key);
                 let sample = clock.advance(s.playback, dur, is_indef, self.t, self.reduced_motion);
                 let mt = if s.playback.is_auto() && !is_indef { self.t - sample.sample_t } else { 0.0 };
                 (mt, *clock)
             };
             let input = crate::text::PlaybackInput { playback: s.playback, clock: clock_snap, reduced_motion: self.reduced_motion };
-            let Some(anim) = self.text.animated_icon_quad_in_place_with_playback(s.ic, s.sized, s.origin, s.facing, s.stroke_scale, s.rate, self.t, mount_t, input, s.scope_id) else {
+            let Some(anim) = self.text.animated_icon_quad_in_place_with_playback_source(&s.ic, s.sized, s.origin, s.facing, s.stroke_scale, s.rate, self.t, mount_t, input, s.scope_id) else {
                 continue;
             };
             match anim.state {

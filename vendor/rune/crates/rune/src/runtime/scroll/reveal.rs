@@ -233,10 +233,10 @@ impl RuntimeCore {
             let s = self.viewport_of(i).filter(|&s| in_scope(&self.tree.nodes[s].path, scope))?;
             let parent = &self.tree.nodes[s];
             let (laid_top, laid_h) = (target_top - parent.target[1], target_h);
-            let (top, height) = std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent)
+            let (top, height) = std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
                 .take_while(|&p| p != s)
                 .find_map(|row| {
-                    let c = self.tree.nodes[row].parent?;
+                    let c = self.tree.nodes[row].parent()?;
                     self.tree.nodes[c].growth.as_ref()?;
                     let stack = self.motion.stacks.get(&self.tree.nodes[c].id)?;
                     let rid = self.tree.nodes[row].id;
@@ -256,29 +256,31 @@ impl RuntimeCore {
                     }
                 })
                 .unwrap_or((laid_top, laid_h));
-            let laid_end = self.scroll_children(s).map(|c| self.tree.nodes[c].target[3] - parent.target[1]).reduce(f32::max).unwrap_or(0.0);
-            Some((parent.path.clone(), f64::from(top), f64::from(height), f64::from(parent.local.h), f64::from(laid_top), f64::from(laid_h), f64::from(laid_end)))
+            let origin = self.virtual_layout_origin_between(i, s);
+            let laid_end = self.scroll_children(s)
+                .map(|c| f64::from(self.tree.nodes[c].target[3] - parent.target[1]) + self.virtual_omitted_under(c, &parent.path))
+                .reduce(f64::max)
+                .unwrap_or(0.0);
+            Some((parent.path.to_string(), f64::from(top) + origin, f64::from(height), f64::from(parent.local.h), f64::from(laid_top) + origin, f64::from(laid_h), laid_end))
         }).or_else(|| {
             let (v, index) = self.resolve_virtual_row(scope, key)?;
             if v.horizontal { return None; }
             estimated = true;
-            let top = f64::from(v.top + v.pad_top + v.item_offset(index));
-            let height = f64::from(v.item_extent(index));
-            let end = f64::from(v.top + v.pad_top + v.prefix(v.row_count()) + v.pad_bottom);
+            let top = f64::from(v.top) + f64::from(v.pad_top) + v.item_offset(index);
+            let height = v.item_extent_f64(index);
+            let end = f64::from(v.top) + f64::from(v.pad_top) + v.prefix(v.row_count()) + f64::from(v.pad_bottom);
             Some((v.scroll_path.clone(), top, height, f64::from(v.viewport), top, height, end))
         });
         let Some((path, top, height, viewport, laid_top, laid_h, laid_end)) = geometry else { return (false, None) };
         // Stuck headers cover the viewport's top: land the row below them.
         let Some(cover) = self.stuck_cover_for(&path, scope, key, highlight) else { return (false, None) };
         let margin = self.node(&path).map_or(0.0, |n| f64::from(n.scroll_edges.margin));
-        let Some(&id) = self.tree.path_ids.get(&path) else { return (false, None) };
+        let Some(&id) = self.tree.path_ids.get(path.as_str()) else { return (false, None) };
         let Some(&s_idx) = self.tree.node_index.get(&id) else { return (false, None) };
         // Intersect the scroll viewport's vertical span with `visual_viewport_y` / `keyboard_inset`
         // so soft keyboards and shifted visual viewports do not obscure revealed targets.
-        let vp_start = f64::from(
-            scroll_offsets(&self.scroll.scrolls, &self.tree.nodes, s_idx)
-                .fold(self.tree.nodes[s_idx].target[1], |p, o| p - o[1]),
-        );
+        let [_, sy] = scrolled_delta_f64(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, s_idx);
+        let vp_start = f64::from(self.tree.nodes[s_idx].target[1]) + sy;
         let (top_inset, vis_viewport) = self.visible_viewport_band(vp_start, viewport);
         let vis_cover = (cover - top_inset).max(0.0);
         let top_shift = top_inset + vis_cover;
@@ -352,7 +354,7 @@ impl RuntimeCore {
             return None;
         }
         let lists: Vec<(&str, &VirtualList)> = self.tree.nodes.iter()
-            .filter_map(|n| Some((n.path.as_str(), self.commit.virtuals.get(&n.path)?)))
+            .filter_map(|n| Some((n.path.as_str(), self.commit.virtuals.get(n.path.as_str())?)))
             .collect();
         let (list_idx, row_idx) = resolve_virtual_row_in(&lists, scope, key)?;
         Some((lists[list_idx].1, row_idx))

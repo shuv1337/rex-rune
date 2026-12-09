@@ -30,7 +30,7 @@ use crate::render::loss_latch::TerminalLoss;
 use crate::window::surface::{
     Backoff, BackoffEvent, HiddenPace, LoopFrame, Native, Redraw, SurfaceParams, SurfaceRetries, SurfaceStep,
     SURFACE_TRIES, TimerFrame, Win, alpha_pass, build_renderer, configure_surface, drawable_size, max_surface_dim,
-    is_wide_color_config, rebuild_renderer_core,
+    effective_srgb_blend_for_config, rebuild_renderer_core,
 };
 #[cfg(target_os = "windows")]
 use crate::window::win32::{covered_draw::CoveredDraw, cpu_frame, handover};
@@ -129,7 +129,7 @@ impl Host {
         #[cfg(target_os = "windows")]
         if center_on_create {
             let (min, _) = self.options.size_limits(self.geometry.min_size);
-            crate::platform::win32::apply_window_frame(&window, None, min, true, self.resize_anchor, self.aspect_ratio);
+            crate::platform::win32::apply_window_frame(&window, None, None, min, true, self.resize_anchor, self.aspect_ratio);
         }
         crate::marks::mark("window.frame_installed");
         #[cfg(target_os = "windows")]
@@ -372,17 +372,16 @@ impl Host {
             eprintln!("transparency unavailable for {}; using an opaque window", self.native_handle.key());
         }
         self.app.rt_mut().set_transparent(actual_transparent);
-        let wide_active = is_wide_color_config(&config);
-        if wide_active {
-            self.app.rt_mut().set_srgb_blend(false);
+        let effective_srgb_blend = effective_srgb_blend_for_config(&config, srgb_blend);
+        if effective_srgb_blend != srgb_blend {
+            self.app.rt_mut().set_srgb_blend(effective_srgb_blend);
         }
-        let effective_srgb_blend = if wide_active { false } else { srgb_blend };
         let target_format = crate::window::blend_target(config.format, effective_srgb_blend);
         install_gpu(&mut self.gpu, &self.terminal_loss, &mut self.recover_wake, visible, gpu, renderer);
         let (gpu, renderer) = self.gpu.as_mut().unwrap();
         rebuild_renderer_core(&gpu.device, renderer, target_format, self.app.rt_mut());
         #[cfg(target_os = "macos")]
-        crate::platform::macos::pin_contents(&surface, self.macos_window.color_space, wide_active, self.resize_anchor);
+        crate::platform::macos::pin_contents(&surface, self.macos_window.color_space, crate::window::wide_color_space_of(&config), self.resize_anchor);
         #[cfg(target_os = "macos")]
         crate::platform::macos::window_shape::apply_corners(&window, &self.macos_window, self.options.transparent, self.options.borderless);
         // Metal's PostMultiplied mode only makes CAMetalLayer non-opaque; Core Animation
@@ -403,6 +402,10 @@ impl Host {
         self.idle = true;
         self.app.set_live_visible(visible);
         *crate::sync::lock_unpoisoned(&self.native_handle.native.window) = Arc::downgrade(&window);
+        #[cfg(target_os = "linux")]
+        if let Some(app_id) = self.app_id.as_deref() {
+            crate::taskbar::linux::register_window_app_id(u64::from(window.id()), app_id);
+        }
         self.native_handle.native.number.store(native_window_number(&window).unwrap_or(0), Ordering::Release);
         self.native_handle.native.concealed.store(false, Ordering::Release);
         #[cfg(target_os = "macos")]
@@ -438,6 +441,15 @@ impl Host {
         #[cfg(target_os = "macos")]
         let prime = if visible && panel.is_none() { native::Prime::launching() } else { native::Prime::Steady };
         #[cfg(target_os = "macos")]
+        let materials = crate::system_material::macos::Materials::new();
+        #[cfg(target_os = "macos")]
+        let native_views = {
+            let nv = crate::native_view::macos::NativeViews::new(materials.present_flag());
+            let handle = self.native_handle.clone();
+            nv.set_wake(std::rc::Rc::new(move || handle.send(WakeEvent::App)));
+            nv
+        };
+        #[cfg(target_os = "macos")]
         let native = Native {
             // A window whose first frame is drawn here, at once (`prime`), gets its display link
             // after that frame. `RUNE_PACING_BEFORE_FRAME` keeps the old order.
@@ -447,9 +459,12 @@ impl Host {
             shadow,
             aspect_ratio: crate::platform::macos::AspectRatio::new(&window, self.aspect_ratio),
             panel,
-            materials: crate::system_material::macos::Materials::new(),
+            materials,
+            native_views,
             help: Default::default(),
+            cursor_sync: Default::default(),
             full_screen,
+            edr_observer: None,
             fn_key,
             media_keys,
             prime,
@@ -477,7 +492,13 @@ impl Host {
                 gpu.adapter.get_info().vendor,
                 config.alpha_mode,
             ));
-            Native { cloak, frame, mode, a11y_start, last_maximized, video_layers, ..Default::default() }
+            let native_views = {
+                let nv = crate::native_view::windows::NativeViews::default();
+                let handle = self.native_handle.clone();
+                nv.set_wake(std::rc::Rc::new(move || handle.send(WakeEvent::App)));
+                nv
+            };
+            Native { cloak, frame, mode, a11y_start, last_maximized, video_layers, native_views, ..Default::default() }
         };
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         let native = Native {
@@ -536,6 +557,7 @@ impl Host {
         self.sync_window_backdrop(false);
         self.sync_subpixel_order();
         self.sync_keep_awake();
+        self.sync_window_opacity_on_create();
         self.apply_placement(event_loop);
         #[cfg(target_os = "macos")]
         if visible && let Some(w) = &mut self.win && w.native.panel.is_some() { w.show(focus); }

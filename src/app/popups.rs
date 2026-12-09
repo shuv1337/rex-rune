@@ -102,7 +102,7 @@ pub(super) fn dismiss_layer() -> El {
     el().key("popup-dismiss")
         .pin(Some(0.), Some(0.), Some(0.), Some(0.))
         .preserve_focus_on_press(true)
-        .on_press_tx(|s: &mut Workspace, tx: &mut Tx| dismiss(s, tx))
+        .on_press(|s: &mut Workspace, tx: &mut Tx| dismiss(s, tx))
         .on_secondary_press(|s: &mut Workspace, _, tx| dismiss(s, tx))
 }
 
@@ -202,7 +202,7 @@ fn activity_view(s: &Workspace) -> El {
             .hover_group()
             .preserve_focus_on_press(true)
             .tab_index(-1)
-            .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
+            .on_press(move |s: &mut Workspace, tx: &mut Tx| {
                 s.set_activity_view(target);
                 tx.instant();
             });
@@ -466,7 +466,7 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
                                 .cursor(rune::Cursor::Pointer)
                                 .preserve_focus_on_press(true)
                                 .tab_index(-1)
-                                .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
+                                .on_press(move |s: &mut Workspace, tx: &mut Tx| {
                                     s.perform(action.clone(), tx)
                                 })
                                 .child(glyph(&PLUS, 13., rgb(muted())))
@@ -967,7 +967,7 @@ fn host_filter_checkbox(
         .cursor(rune::Cursor::Pointer)
         .preserve_focus_on_press(true)
         .tab_index(-1)
-        .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
+        .on_press(move |s: &mut Workspace, tx: &mut Tx| {
             s.perform(Intent::HostFilterToggle(host), tx);
             tx.instant();
         });

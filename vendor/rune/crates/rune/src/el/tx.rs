@@ -19,11 +19,14 @@ mod commit;
 mod elements;
 mod focus;
 mod hover;
+mod keymap;
 mod keys;
 mod pick;
 mod press;
 mod rects;
 mod scroll;
+#[cfg(any(test, feature = "test-support"))]
+mod test_support;
 mod wake;
 mod window;
 
@@ -34,16 +37,22 @@ pub(crate) use cold::{SharedWindowRequest, TraceCalls, TxCold};
 pub(crate) use commit::{Commit, MotionSource};
 pub(crate) use focus::{FocusAsk, MenuReturnFocusOp, SelectRequest};
 pub(crate) use hover::{HoverSnapshot, innermost_key as innermost_hover_key};
+pub(crate) use keymap::{KeymapSnapshot, KeymapTxOp};
 pub(crate) use keys::{InputVisualSnapshot, InputVisualSource};
 pub use press::PressActivation;
 pub use scroll::ScrollGlide;
 pub use wake::WakeKey;
 pub(crate) use wake::{KeyedWake, KeyedWakeOp, normalize_wake_deadline};
 pub(crate) use window::FullScreenRequest;
+#[cfg(any(test, feature = "test-support"))]
+pub use test_support::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
 pub use window::Shell;
 
 #[cfg(test)]
 mod cold_tests;
+
+#[cfg(test)]
+mod test_support_tests;
 
 #[cfg(test)]
 #[path = "tx/wake_tests.rs"]
@@ -109,7 +118,7 @@ pub struct Tx {
     /// `Tx::drag_id`.
     pub(crate) drag_id: Option<FileDragId>,
     /// `Tx::drop_point`.
-    pub(crate) drop_point: Option<PointerEvent>,
+    pub(crate) drop_point: Option<Box<PointerEvent>>,
     /// `Tx::drag_paths`.
     pub(crate) drag_paths: Option<Rc<[std::path::PathBuf]>>,
     /// `Tx::drag_mods`.
@@ -126,7 +135,7 @@ pub struct Tx {
     /// [`Tx::press_activation`].
     pub(crate) press_activation: Option<PressActivation>,
     /// `Tx::press_point`.
-    pub(crate) press_point: Option<PointerEvent>,
+    pub(crate) press_point: Option<Box<PointerEvent>>,
     /// Modifier keys held as the handler runs.
     pub(crate) mods: crate::Mods,
     /// Extended lock and modifier state as the handler runs (`Tx::key_modifier_state`).
@@ -199,6 +208,23 @@ impl Tx {
         self.cold_mut().evict_memos.push(prefix.into());
     }
 
+    /// Queues an isolated invalidation of a [`RetainedRegion`](crate::RetainedRegion) in call
+    /// order. Rolls back automatically if this handler panics under panic recovery.
+    pub fn invalidate_region(&mut self, token: crate::memo::retained::RegionToken) {
+        self.cold_mut().retained_invalidations.push(token);
+    }
+
+    /// Marks that this handler mutated state read only by the targeted
+    /// [`RetainedRegion`](crate::RetainedRegion), skipping a full root `view()` rebuild unless
+    /// another handler, environment change, focus/IME constraint, or layout-bounds escape requires
+    /// fallback. Call alongside additional [`invalidate_region`](Self::invalidate_region) calls
+    /// when one handler updates multiple retained regions.
+    pub fn retained_only(&mut self, token: crate::memo::retained::RegionToken) {
+        let cold = self.cold_mut();
+        cold.retained_invalidations.push(token);
+        cold.retained_only = true;
+    }
+
     /// Whether this runtime has an attached motion or tooling trace.
     pub fn tracing(&self) -> bool { self.cold().is_some_and(|cold| cold.trace.is_some()) }
 
@@ -208,7 +234,7 @@ impl Tx {
         self.cold().is_some_and(|cold| {
             cold.scrolls()
                 || !cold.keep_on_screen.is_empty() || !cold.text_flights.is_empty() || !cold.launches.is_empty()
-                || !cold.pick_reads.is_empty() || !cold.highlight_reads.is_empty() || !cold.subtree_captures.is_empty() || !cold.haptics.is_empty() || !cold.frame_captures.is_empty() || !cold.after_presented.is_empty() || cold.select.is_some() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || !cold.drop_finishes.is_empty() || cold.recover_panic
+                || !cold.pick_reads.is_empty() || !cold.highlight_reads.is_empty() || !cold.subtree_captures.is_empty() || !cold.haptics.is_empty() || !cold.frame_captures.is_empty() || !cold.after_presented.is_empty() || cold.select.is_some() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || !cold.drop_finishes.is_empty() || cold.recover_panic || !cold.retained_invalidations.is_empty()
         })
     }
 
@@ -539,6 +565,12 @@ impl Tx {
     /// follow-the-end (opening or returning to a session, guarantee 8).
     pub fn settle(&mut self) {
         self.commit = Commit::Settle;
+    }
+
+    /// Apply this change with no animation and land every running track without re-pinning
+    /// scrolled-up stick-to-bottom viewports to their end (returning to a scrolled-up session).
+    pub fn settle_keep_scroll(&mut self) {
+        self.commit = Commit::SettleKeepScroll;
     }
 
     /// Animate this change's colours with `spring` (a theme change uses `tok::motion::CALM`).

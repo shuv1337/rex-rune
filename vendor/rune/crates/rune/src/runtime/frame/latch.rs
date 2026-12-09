@@ -2,6 +2,18 @@
 use super::*;
 
 impl RuntimeCore {
+    /// Takes and clears the pending clipboard write requested by a focused field or handler.
+    #[inline]
+    pub fn take_copy_request(&mut self) -> Option<crate::ClipboardWrite> {
+        self.copy_request.take()
+    }
+
+    /// Takes and clears the pending window-close, quit, or relaunch request.
+    #[inline]
+    pub fn take_shell_request(&mut self) -> Option<Shell> {
+        self.shell_request.take()
+    }
+
     /// Starts an [`Runtime::update`] transaction with the clock reading now and begins its
     /// stall timer right before the app callback runs.
     pub(crate) fn begin_update(&self, app: &dyn ViewDriver) -> (Tx, crate::tooling::perf_warn::Stall) {
@@ -22,11 +34,20 @@ impl RuntimeCore {
     ) -> (bool, Option<std::num::NonZeroU64>) {
         stall.end_named("an `update` closure");
         let queued_before = self.frame.queue.len();
-        let mut stale = changed || one.frame_work() || one.cold().is_some_and(|cold| cold.window_frame.is_some()) || one.cold().is_some_and(|cold| cold.srgb_blend.is_some_and(|b| b != self.paint.srgb_blend()) || cold.animated_images_paused.is_some_and(|p| p != self.images.animated_images_paused()) || cold.font_smoothing.is_some_and(|m| m != self.text.font_smoothing()) || (cold.wheel_glide == Some(false) && self.scroll.has_active_wheel_ease()) || (cold.trackpad_momentum == Some(false) && self.scroll.trackpad_momentum() && self.has_active_trackpad_scroll()))
+        let mut stale = changed || one.frame_work() || one.cold().is_some_and(|cold| cold.window_frame.is_some() || cold.window_opacity.is_some()) || one.cold().is_some_and(|cold| cold.srgb_blend.is_some_and(|b| b != self.paint.srgb_blend()) || cold.animated_images_paused.is_some_and(|p| p != self.images.animated_images_paused()) || cold.font_smoothing.is_some_and(|m| m != self.text.font_smoothing()) || (cold.wheel_glide == Some(false) && self.scroll.has_active_wheel_ease()) || (cold.trackpad_momentum == Some(false) && self.scroll.trackpad_momentum() && self.has_active_trackpad_scroll()))
             || self.changes_families(&one)
             || (one.blur && self.kbd.focus.path().is_some())
             || (one.cold().is_some_and(|cold| cold.cancel_pointer) && self.has_pointer_activity())
-            || one.pointer_mode_set.is_some_and(|m| m != self.requested_pointer_mode());
+            || (one.cold().is_some_and(|cold| cold.handoff_drag_out.is_some()) && self.owns_active_app_drag())
+            || one.cold().is_some_and(|cold| cold.drag_window)
+            || one.cold().and_then(|cold| cold.cursor_override).is_some_and(|c| c != self.pointer.cursor_override)
+            || one.pointer_mode_set.is_some_and(|m| m != self.requested_pointer_mode())
+            || (self.host.titlebar.caption.is_some()
+                && one.cold().and_then(|cold| cold.color_scheme).is_some_and(|scheme| {
+                    let app = crate::window::app_color_scheme();
+                    let next = self.host.theme_override.unwrap_or_else(|| scheme.effective_for_window(app)).is_dark(self.env.system_dark);
+                    next != self.caption_dark_with_app(app)
+                }));
         let minimize = if ordered {
             let asked = one.cold().and_then(|cold| cold.minimize_order);
             self.run_pick_reads(app, &mut one);
@@ -37,7 +58,8 @@ impl RuntimeCore {
             self.latch_requests(app, &mut one);
             None
         };
-        stale |= self.frame.queue.len() > queued_before;
+        let retained_pending = self.commit.retained.has_pending_live();
+        stale |= self.frame.queue.len() > queued_before || retained_pending;
         if !changed && !self.needs_commit() && !one.frame_work() && self.frame.queue.len() == queued_before {
             let rechecks = one.take_cold(|cold| &mut cold.recheck_held_drag);
             stale |= self.arm_recheck_held_drags(rechecks);
@@ -52,7 +74,7 @@ impl RuntimeCore {
         self.cancel_timer_frame();
         merge(&mut self.frame.pending, one);
         self.commit.dirty |= changed;
-        if changed && !local_only {
+        if (changed || retained_pending) && !local_only {
             app.notify_state_changed();
         }
         if changed && !self.live_visible() {
@@ -141,8 +163,14 @@ impl RuntimeCore {
         if !crate::compose::offscreen_refusal_keys_suppressed() {
             for ev in keys { self.key(ev); }
         }
+        self.latch_keymap(tx);
         self.latch_playground(app, tx);
         for prefix in tx.take_cold(|cold| &mut cold.evict_memos) { self.invalidate_memos_by_prefix(&prefix); }
+        for token in tx.take_cold(|cold| &mut cold.retained_invalidations) {
+            if token.invalidate() && !self.commit.retained.owns_token(&token) {
+                self.commit.dirty = true;
+            }
+        }
         let open_urls = tx.take_cold(|cold| &mut cold.open_urls);
         if !open_urls.is_empty() { self.open_urls(open_urls); }
         let open_paths = tx.take_cold(|cold| &mut cold.open_paths);
@@ -289,11 +317,22 @@ impl RuntimeCore {
         if let Some(on) = tx.take_cold(|cold| &mut cold.trackpad_momentum) { self.set_trackpad_momentum(on); }
         if let Some(rewind) = tx.take_cold(|cold| &mut cold.rewind) { self.motion.set_rewind(rewind); }
         self.latch_focus(tx);
-        if tx.take_cold(|cold| &mut cold.cancel_pointer) { self.cancel_pointer(); }
+        if tx.take_cold(|cold| &mut cold.cancel_pointer) {
+            drop(tx.take_cold(|cold| &mut cold.handoff_drag_out));
+            self.cancel_pointer();
+        } else if let Some(item) = tx.take_cold(|cold| &mut cold.handoff_drag_out) {
+            self.handoff_active_app_drag_with_item(item);
+        }
         if tx.take_cold(|cold| &mut cold.recover_panic) { self.recover_panic_at(self.now_clock()); }
         if let Some(mode) = tx.pointer_mode_set.take() { self.set_pointer_mode(mode); }
+        if tx.take_cold(|cold| &mut cold.drag_window) {
+            self.host.titlebar.action = Some(crate::TitlebarAction::Drag);
+        }
+        if let Some(cursor) = tx.take_cold(|cold| &mut cold.cursor_override) {
+            self.pointer.cursor_override = cursor;
+        }
         if let Some(title) = tx.take_cold(|cold| &mut cold.title) { self.host.window_title.set(title); }
-        if let Some(scheme) = tx.take_cold(|cold| &mut cold.color_scheme) { self.host.set_color_scheme(scheme); self.host.window_color_scheme = Some(scheme); }
+        if let Some(scheme) = tx.take_cold(|cold| &mut cold.color_scheme) { self.set_color_scheme(scheme); self.host.window_color_scheme = Some(scheme); }
         if let Some(backdrop) = tx.take_cold(|cold| &mut cold.window_backdrop) { self.host.window_backdrop_request = Some(backdrop); }
         if let Some(transparent) = tx.take_cold(|cold| &mut cold.window_transparent) { self.host.window_transparent_request = Some(transparent); }
         if let Some(anchor) = tx.take_cold(|cold| &mut cold.resize_anchor) { self.host.resize_anchor = anchor; self.host.window_resize_anchor = Some(anchor); }
@@ -316,10 +355,26 @@ impl RuntimeCore {
             self.host.haptics.push_at(haptics, now);
         }
         if let Some(mut request) = tx.take_cold(|cold| &mut cold.window_frame) {
-            request.spring = (request.animate && !tx.commit.snaps() && !self.reduced_motion).then(|| tx.motion.map_or(crate::tok::motion::DEFAULT, MotionSource::spring));
+            request.spring = request.resolve_tx_spring(tx.commit.snaps(), self.reduced_motion, tx.motion.map(MotionSource::spring));
             self.host.window_frame = Some(self.host.window_frame.unwrap_or_default().merge(request));
         }
+        if let Some(opacity) = tx.take_cold(|cold| &mut cold.window_opacity) {
+            let spring = crate::window::opacity::resolve_tx_opacity_spring(tx.commit.snaps(), self.reduced_motion, tx.motion.map(MotionSource::spring), tx.color_motion);
+            self.host.window_opacity = Some(crate::window::opacity::OpacityRequest::new(opacity, spring));
+        }
         crate::clipboard::flush_memory(self);
+    }
+
+    /// Takes only the pending `Tx::drag_resize_window` edge from `host.window_frame` so
+    /// synchronous pre-dispatch callers leave concurrent size/center requests intact.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn take_window_resize_drag(&mut self) -> Option<crate::ResizeEdge> {
+        let req = self.host.window_frame.as_mut()?;
+        let edge = req.resize_drag.take()?;
+        if !req.has_frame_change() {
+            self.host.window_frame = None;
+        }
+        Some(edge)
     }
 
     pub fn tracing(&self) -> bool { self.frame.tracing_channels() || self.scene.tracing() }
@@ -334,6 +389,7 @@ impl RuntimeCore {
         tx.focused_link = focused_at
             .and_then(|i| self.edit.focused_link_id(&self.tree.nodes[i]))
             .map(String::into_boxed_str);
+        self.attach_tx_keymap_snapshot(tx);
     }
 
     pub(in crate::runtime) fn transaction(&self, app: &dyn ViewDriver) -> Tx {
@@ -369,5 +425,11 @@ impl RuntimeCore {
     pub(crate) fn trace_event_dyn(&mut self, event: &dyn std::fmt::Display) {
         if self.frame.tracing_channels() { event_log::push(&mut self.events, event.to_string()); }
         if let Some(trace) = self.scene.trace_mut() { trace.event(event); }
+    }
+
+    /// Drops this runtime's cached subtrees whose memo id starts with `prefix`, then invalidates.
+    pub(crate) fn invalidate_memos_by_prefix(&mut self, prefix: &str) {
+        self.commit.evict_memo_prefix(prefix);
+        self.invalidate();
     }
 }

@@ -29,7 +29,7 @@ pub(super) fn changed_axes(old_c: [f32; 4], new_c: [f32; 4], old_pc: [f32; 4], n
 pub(super) fn blocked_by_sticky(rt: &RuntimeCore, i: usize) -> bool {
     rt.tree.has_sticky
         && (rt.tree.nodes[i].sticky.is_some()
-            || rt.scroll.sticky_bands.iter().any(|b| Some(b.0) == rt.tree.nodes[i].parent))
+            || rt.scroll.sticky_bands.iter().any(|b| Some(b.0) == rt.tree.nodes[i].parent()))
 }
 
 /// True when visible outer-clip reuse is unsafe because `round_clip_corners` (`fade[3]`) or a
@@ -109,6 +109,7 @@ pub(super) fn patch_inh_clips(
 /// Fractional-scale rounding tolerance for `check_shifted`: preserves the `1e-4` pt floor near
 /// the origin and scales by 4 `f32` ULPs of the dominant coordinate magnitude so ordinary rounding
 /// on large coordinates does not false-trip while real subpixel shifts remain rejected.
+#[cfg(any(debug_assertions, test))]
 #[inline(always)]
 pub(super) fn near_coord(a: f32, b: f32, ref_mag: f32) -> bool {
     if !a.is_finite() || !b.is_finite() { return false; }
@@ -117,6 +118,7 @@ pub(super) fn near_coord(a: f32, b: f32, ref_mag: f32) -> bool {
     (a - b).abs() <= 1e-4_f32.max(4.0 * ulp)
 }
 
+#[cfg(any(debug_assertions, test))]
 #[inline(always)]
 pub(super) fn near_rect(a: [f32; 4], b: [f32; 4], ref_r: [f32; 4], pow2: bool) -> bool {
     if pow2 { (0..4).all(|e| a[e].is_finite() && a[e] == b[e]) } else { (0..4).all(|e| near_coord(a[e], b[e], ref_r[e])) }

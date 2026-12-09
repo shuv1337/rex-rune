@@ -200,9 +200,9 @@ impl AnyHost for Host {
         self.in_turn(|h| h.reopen_hook_in_turn(event_loop, has_visible_windows))
     }
     fn has_power_hook(&self) -> bool { !self.life.finished() && self.app.has_power() }
-    fn power_hook(&mut self, event_loop: &ActiveEventLoop, event: crate::PowerEvent) {
-        self.in_turn(|h| h.power_hook_in_turn(event_loop, event))
-    }
+    fn power_hook(&mut self, event_loop: &ActiveEventLoop, event: crate::PowerEvent) { self.in_turn(|h| h.run_app_hook_in_turn(event_loop, |a| a.queue_on_power(event))) }
+    fn has_clipboard_change_hook(&self) -> bool { !self.life.finished() && self.app.has_clipboard_change() }
+    fn clipboard_change_hook(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.run_app_hook_in_turn(event_loop, |a| a.queue_on_clipboard_change())) }
     fn apply_pending(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.apply_pending_in_turn(event_loop)) }
     fn reopen(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.reopen_in_turn(event_loop)) }
     fn apply_app_color_scheme(&mut self) { self.sync_app_color_scheme(); }
@@ -212,9 +212,7 @@ impl AnyHost for Host {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) -> bool { self.in_turn(|h| h.about_to_wait_in_turn(event_loop)) }
     fn resumed(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.resumed_in_turn(event_loop)) }
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: WakeEvent) { self.in_turn(|h| h.user_event_in_turn(event_loop, event)) }
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        self.in_turn(|h| h.window_event_in_turn(event_loop, id, event))
-    }
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) { self.in_turn(|h| h.window_event_in_turn(event_loop, id, event)) }
     fn pointer_motion(&mut self, dx: f64, dy: f64) {
         if !self.app.rt().wants_raw_pointer_motion() { return; }
         self.in_turn(|h| h.pointer_motion_in_turn(dx, dy));
@@ -225,6 +223,8 @@ impl AnyHost for Host {
     fn deliver_cross_window_app_drag(&mut self, sx: i32, sy: i32, release: bool) -> bool { self.in_turn(|h| h.host_deliver_cross_window_app_drag(sx, sy, release)) }
     fn clear_cross_window_app_drag_hover(&mut self) { self.host_clear_cross_window_app_drag_hover() }
     fn track_covered_app_drag_move(&mut self, pos: winit::dpi::PhysicalPosition<f64>) { self.host_track_covered_app_drag_move(pos) }
+    fn handoff_app_drag_to_os(&mut self, pos: winit::dpi::PhysicalPosition<f64>) -> bool { self.in_turn(|h| h.host_handoff_app_drag_to_os(pos)) }
+    fn note_app_drag_in_app(&mut self) { self.host_note_app_drag_in_app() }
     fn finish_covered_app_drag_release(&mut self, outside: bool, screen: Option<(i32, i32)>) -> bool { self.host_finish_covered_app_drag_release(outside, screen) }
     fn wake_if_app_drag_pending(&mut self) { self.host_wake_if_app_drag_pending() }
     #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
@@ -463,10 +463,10 @@ impl Host {
         handled.load(Ordering::Relaxed)
     }
 
-    fn power_hook_in_turn(&mut self, event_loop: &ActiveEventLoop, event: crate::PowerEvent) {
+    fn run_app_hook_in_turn(&mut self, event_loop: &ActiveEventLoop, queue: impl FnOnce(&mut dyn WindowApp) -> bool) {
         if !self.started || self.life.finished() || self.poll_gpu_loss() { return; }
         // As an update, so state changes, Tx wakes/requests, and redraws run in the same turn.
-        if !self.app.queue_on_power(event) { return; }
+        if !queue(&mut *self.app) { return; }
         self.drain(event_loop, false);
         self.publish();
     }
@@ -496,7 +496,7 @@ impl Host {
         #[cfg(target_os = "macos")]
         self.poll_macos_launch_display(event_loop);
         self.meter.turn(matches!(cause, StartCause::ResumeTimeReached { .. } | StartCause::Poll), crate::frame::surface_stats::slept(cause));
-        if matches!(cause, StartCause::ResumeTimeReached { .. }) && let Some(w) = &self.win { w.cursor.reassert(); }
+        if matches!(cause, StartCause::ResumeTimeReached { .. }) && let Some(w) = &mut self.win { w.reassert_cursor_core(); }
         if self.window_script.is_some() { self.replay_window_script(crate::time::now()); }
         self.watch_turn_cloaks_and_handover(event_loop, crate::time::now());
         #[cfg(target_os = "windows")]
@@ -549,7 +549,7 @@ impl Host {
         }
         self.tick_frame_hold(crate::time::now());
         let now = crate::time::now();
-        self.rest_step(RestEvent::Woke { now });
+        if self.rest_step_and_flush(event_loop, RestEvent::Woke { now }) { return; }
         self.retire_due(now);
         self.flush_due_frame_cap(now);
         if let Some(w) = &mut self.win && !self.life.shown() && w.hidden_pace.take_due(crate::time::now()) {
@@ -558,8 +558,8 @@ impl Host {
         // A covered window with motion on screen looks again whether it's still covered (`look`),
         // without a frame: asked for while covered, one would draw (`CoveredDraw`) for no one.
         #[cfg(target_os = "windows")]
-        if look_deadline(self.win.as_ref(), self.life).is_some_and(|at| at <= crate::time::now()) {
-            self.look();
+        if look_deadline(self.win.as_ref(), self.life).is_some_and(|at| at <= crate::time::now()) && self.look_and_flush_rest(event_loop) {
+            return;
         }
         if matches!(cause, StartCause::ResumeTimeReached { .. } | StartCause::Poll)
             && self.poll_deadline().is_some_and(|deadline| deadline <= crate::time::now())
@@ -624,8 +624,8 @@ impl Host {
         if self.idle_placement(event_loop) { return false; }
         #[cfg(target_os = "macos")]
         {
-            self.fn_key(Some(event_loop));
-            self.media_keys(Some(event_loop));
+            self.fn_key(Some(event_loop)); self.media_keys(Some(event_loop));
+            if self.life.shown() && !self.gpu_loss_failed() && let Some(w) = self.win.as_mut() { w.flush_deferred_cursor_core(event_loop, self.app.rt()); }
         }
         self.flush_files(event_loop);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

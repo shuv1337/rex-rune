@@ -18,7 +18,6 @@ use crate::window::file_drop::FileDrop;
 use crate::window::handle::native_window_number;
 use crate::window::is_wayland;
 use crate::window::state::minimize::{HiddenPoll, shell_take_core};
-use super::stepping::FrameMove;
 use crate::window::state::{
     Cover, Found, FrameHoldEffect, FrameHoldEvent, HoldFacts, Life, MinimizeEvent, RestEffect,
     RestEvent, Reveal, RevealEffect, WakeFacts, WakeWork, found_for_window, hold, rest,
@@ -196,8 +195,7 @@ impl Host {
         self.macos_window.level = None;
         if !is_wayland(event_loop) && let Some(w) = &self.win {
             w.window.set_window_level(if on { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal });
-            #[cfg(target_os = "windows")]
-            crate::platform::win32::apply_window_styles(&w.window, &self.windows_window);
+            #[cfg(target_os = "windows")] { crate::platform::win32::apply_window_styles(&w.window, &self.windows_window); self.reapply_win32_opacity(); }
         }
     }
 
@@ -309,8 +307,8 @@ impl Host {
             drawable: !self.life.covered() && !w.minimized(),
             waiting: w.backing_off(now) || w.waits_for_slot(),
             paced: w.paced(),
-            animating: self.app.rt().animating || compositing || FrameMove::moving(&self.frame_move),
-            window_frame_pending: self.app.rt().host.window_frame.is_some(),
+            animating: self.app.rt().animating || compositing || self.window_motion_moving(),
+            window_frame_pending: self.window_motion_pending(),
             idle: self.idle,
             already_holding: self.frame_hold.is_holding(),
         }
@@ -325,8 +323,8 @@ impl Host {
             && !w.backing_off(now)
             && !w.waits_for_slot()
             && !w.paced()
-            && !FrameMove::moving(&self.frame_move)
-            && self.app.rt().host.window_frame.is_none()
+            && !self.window_motion_moving()
+            && !self.window_motion_pending()
     }
 
     /// Steps `frame_hold` for a completed off-draw dispatch, either arming a deferred redraw hold
@@ -423,7 +421,7 @@ impl Host {
         let shown = self.shown_win().is_some();
         let stale_before = self.app.rt().needs_commit();
         #[cfg(target_os = "linux")]
-        if self.app.rt().edit.primary.wanted {
+        if self.app.rt().primary_selection_wanted() {
             self.app.driver(|rt, app| rt.serve_primary(app));
         }
         let clipboard = self.clipboard.receive_core(self.app.rt_mut());
@@ -590,8 +588,7 @@ impl Host {
         self.apply_tx_resize_anchor();
         self.apply_tx_size_limits();
         self.apply_tx_aspect_ratio();
-        self.apply_tx_keep_awake();
-
+        self.apply_tx_keep_awake(); self.apply_tx_window_opacity();
         if !self.gpu_loss_failed() {
             self.apply_tx_window_appearance(event_loop);
             if self.life.shown() && let Some(w) = &mut self.win {
@@ -603,8 +600,7 @@ impl Host {
         }
         if self.app.rt_mut().take_toggle_maximized() && let Some(w) = self.shown_win() {
             w.toggle_maximized();
-            #[cfg(target_os = "windows")]
-            crate::platform::win32::apply_window_styles(&w.window, &self.windows_window);
+            #[cfg(target_os = "windows")] { crate::platform::win32::apply_window_styles(&w.window, &self.windows_window); self.reapply_win32_opacity(); }
             self.placement_watch.mark_dirty();
         }
         if let Some(req) = self.app.rt_mut().take_full_screen_request() && let Some(w) = self.shown_win() {
@@ -612,8 +608,7 @@ impl Host {
                 crate::el::FullScreenRequest::Toggle => w.toggle_full_screen(),
                 crate::el::FullScreenRequest::Set(on) => w.set_full_screen(on),
             }
-            #[cfg(target_os = "windows")]
-            crate::platform::win32::apply_window_styles(&w.window, &self.windows_window);
+            #[cfg(target_os = "windows")] { crate::platform::win32::apply_window_styles(&w.window, &self.windows_window); self.reapply_win32_opacity(); }
             self.placement_watch.mark_dirty();
         }
         if let Some(menu) = self.app.rt_mut().take_window_menu() && native_dialogs && let Some(w) = self.shown_win() {
@@ -711,6 +706,7 @@ impl Host {
             self.idle = true;
             self.app.set_live_visible(live);
             self.app.rt_mut().cancel_timer_frame();
+            self.edr_watch.reset_armed();
             self.rest_step(RestEvent::Unseen);
             if !self.launcher() {
                 self.app.rt_mut().drop_images();
@@ -729,15 +725,13 @@ impl Host {
             crate::platform::display_link::DisplayLink::rebuild_or_create_slot(&mut l.native.pacing, &l.window, &self.frame_wake, |p| self.pacing_config.apply(p));
         }
         if was {
-            self.app.rt_mut().settle_reveal();
-            l.request_redraw();
-            self.reset_frame_hold();
+            self.app.rt_mut().settle_reveal(); l.request_redraw(); self.reset_frame_hold();
         } else if self.app.rt().stale() {
-            l.request_redraw();
-            self.reset_frame_hold();
+            l.request_redraw(); self.reset_frame_hold();
         } else {
-            self.release_frame_hold();
+            self.release_frame_hold(); self.note_edr_screen_change();
         }
+        #[cfg(target_os = "macos")] self.sync_display_frame_latency();
     }
 
     pub(in crate::window) fn rest_step(&mut self, event: RestEvent) {
@@ -765,7 +759,9 @@ impl Host {
     }
 
     fn trim_unused(&mut self) {
-        self.app.rt_mut().trim_unused();
+        if super::app::trim_unused_app(&mut *self.app) {
+            self.request_active_redraw();
+        }
         if let Some((gpu, renderer)) = &mut self.gpu {
             self.retire.trim_unused(gpu, renderer, self.app.rt_mut());
         } else {
@@ -781,11 +777,10 @@ impl Host {
         if let Some(w) = self.win.as_mut() && (all || !crate::window::Presented::is_valid(&w.presented)) {
             w.presented = None;
         }
-        if all && !self.launcher() {
-            self.app.rt_mut().drop_images();
+        let launcher = self.launcher();
+        if super::app::give_back_app(&mut *self.app, all, launcher) {
+            self.request_active_redraw();
         }
-        self.app.rt_mut().rest();
-        self.app.run_on_rest();
         if let Some((gpu, renderer)) = &mut self.gpu {
             // Out of sight, what the last frame used goes too, and the staging chunks, without
             // waiting on the GPU: work still in flight retires on a later turn (`retire_due`).

@@ -101,7 +101,7 @@ pub(super) struct OpenCycle {
     icon_start: usize,
     surface_start: usize,
     material_start: usize,
-    shader_start: usize,
+    shader_start: usize, mask_start: usize, motion_blur_start: usize,
     rect: [f32; 4],
     disqualified: Option<&'static str>,
 }
@@ -194,15 +194,15 @@ fn scalable_kind(inst: &Instance) -> Option<crate::render::Kind> {
 fn node_takes_input(m: &Node) -> bool {
     m.handlers.get().is_some() || m.focus.get().is_some() || m.vis_flags.hit()
         || m.input.is_some() || m.help.is_some() || m.sticky.is_some() || m.scroll.is_some()
-        || m.vis.tracks_hover_paint() || m.vis.tracks_press()
-        || m.text.as_deref().is_some_and(|t| t.selectable || !t.cold.links.is_empty() || !t.cold.helps.is_empty())
+        || m.vis.tracks_hover_paint() || m.vis.tracks_hover_scale() || m.vis.tracks_press()
+        || m.text_spec().is_some_and(|t| t.selectable || !t.cold.links.is_empty() || !t.cold.helps.is_empty())
 }
 
 #[inline]
 fn node_blocks_cycle(m: &Node) -> bool {
     m.vis_flags.cache() || m.vis.effect.is_some() || m.vis.backdrop_blur > 0.0
-        || m.material.is_some() || m.vis.surface.is_some() || m.vis.web_image.is_some()
-        || m.vis.cold.get().is_some_and(|c| c.shader.is_some())
+        || m.material.is_some() || m.native_view.is_some() || m.vis.surface.is_some() || m.vis.web_image.is_some()
+        || m.vis.cold.get().is_some_and(|c| c.shader.is_some() || c.mask.is_some() || !c.blend_mode.is_normal())
 }
 
 impl SavedInst {
@@ -302,12 +302,12 @@ struct RotationSlot {
     uv: [f32; 4],
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(in crate::runtime) struct IconSlot {
     pub(in crate::runtime) at: usize,
     pub(in crate::runtime) node_id: NodeId,
     pub(in crate::runtime) scope_id: u64,
-    pub(in crate::runtime) ic: &'static crate::text::Icon,
+    pub(in crate::runtime) ic: crate::text::IconSource,
     pub(in crate::runtime) sized: (u32, f32),
     pub(in crate::runtime) origin: [f32; 2],
     pub(in crate::runtime) draw_side: f32,
@@ -531,6 +531,18 @@ impl paint_state::PaintState {
         let is_cycle = self.keep.cycles.open_cycle.as_ref().is_some_and(|oc| oc.layer_start == start);
         let is_track = !is_cycle && self.keep.cycles.open_track.as_ref().is_some_and(|ot| ot.layer_start == start);
         let primitives = before - start - 1;
+        if primitives == 0 && surfaces.len() == surface_start {
+            if instances[start].params[3] == crate::render::LAYER_MASK_PARAM {
+                instances.pop(); if marks.len() > start { marks.pop(); }
+                if self.layer_masks.last().is_some_and(|m| m.layer_instance as usize == start) { self.layer_masks.pop(); }
+                return true;
+            }
+            if instances[start].params[3] == crate::render::LAYER_MOTION_BLUR_PARAM {
+                instances.pop(); if marks.len() > start { marks.pop(); }
+                if self.layer_motion_blurs.last().is_some_and(|m| m.layer_instance as usize == start) { self.layer_motion_blurs.pop(); }
+                return true;
+            }
+        }
         let lone_unscaled = ((is_cycle || is_track) && primitives == 1).then(|| instances[start + 1]);
         crate::render::end_layer(instances, surfaces, marks, start, surface_start);
         let folded = instances.len() < before;
@@ -567,7 +579,7 @@ impl paint_state::PaintState {
         }
         if surfaces_len != oc.surface_start
             || self.materials.len() != oc.material_start
-            || self.element_shaders.len() != oc.shader_start
+            || self.element_shaders.len() != oc.shader_start || self.layer_masks.len() != oc.mask_start || self.layer_motion_blurs.len() != oc.motion_blur_start
         {
             self.keep.cycles.note_missed("a cycle in a layer");
             return;
@@ -703,7 +715,7 @@ impl RuntimeCore {
             icon_start: self.paint.keep.cycles.icons.len(),
             surface_start: self.surfaces.len(),
             material_start: self.paint.materials.len(),
-            shader_start: self.paint.element_shaders.len(),
+            shader_start: self.paint.element_shaders.len(), mask_start: self.paint.layer_masks.len(), motion_blur_start: self.paint.layer_motion_blurs.len(),
             rect: info.rect,
             disqualified: None,
         });
@@ -731,7 +743,7 @@ impl RuntimeCore {
             || !n.vis.shadows.is_empty() || n.vis.outline.is_some()
             || n.vis.has_shape() || n.vis.grid.is_some()
             || node_takes_input(n) || node_blocks_cycle(n)
-            || n.text.as_deref().is_some_and(|t| t.positioned().is_some())
+            || n.text_spec().is_some_and(|t| t.positioned().is_some())
         {
             return;
         }

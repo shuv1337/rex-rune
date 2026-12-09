@@ -27,6 +27,7 @@ pub(in crate::runtime::paint) struct ShapeEmitArgs {
     pub(super) rigid: [f32; 2],
     pub(super) snaps: bool,
     pub(super) sc: f32,
+    pub(super) non_scaling_strokes: bool,
     pub(super) o: f32,
     pub(super) draw: f32,
     pub(super) clip: [f32; 4],
@@ -44,6 +45,7 @@ pub(in crate::runtime::paint) struct ShapeEmitArgs {
 #[derive(Clone, Copy, Default)]
 pub(in crate::runtime::paint) struct ShapePostArgs {
     pub(super) eff_brightness: f32,
+    pub(super) eff_color_matrix: Option<crate::color_matrix::ColorMatrix>,
     pub(super) fade: [f32; 4],
     pub(super) fade_origin: [f32; 4],
     pub(super) clip: [f32; 4],
@@ -90,6 +92,9 @@ pub(in crate::runtime) struct PaintFastState {
     pub(in crate::runtime) had_painted_loop: bool,
     pub(in crate::runtime) last_build_tree_order: bool,
     pub(in crate::runtime) last_build_interaction: bool,
+    /// Set when `land_unseen_entrances` called `scene.enter_now` during the prior `build()`,
+    /// mutating presence tracks outside `PaintKeep::moved`.
+    pub(in crate::runtime) last_build_landed_entrance: bool,
     /// Set by `frame_step` right before `step_motion` when no commit, input, handler, scroll
     /// request, live wake, or spellcheck mark ran on this frame.
     pub(in crate::runtime) frame_quiet: bool,
@@ -97,6 +102,8 @@ pub(in crate::runtime) struct PaintFastState {
     /// once without rebuilding the view, re-anchoring clocks and re-arming image frame deadlines.
     pub(in crate::runtime) image_resume_pending: bool,
     pub(in crate::runtime) idle_stamp: Option<crate::runtime::frame::idle_paint::IdlePaintStamp>,
+    /// Active semantic frame snapshot recorder, populated strictly inside `Runtime::frame_snapshot`.
+    pub(in crate::runtime::paint) snapshot: Option<Box<crate::runtime::paint::build::snapshot::SnapshotRecorder>>,
     #[cfg(test)]
     pub(in crate::runtime) last_repaint_spliced: bool,
     #[cfg(test)]
@@ -113,6 +120,15 @@ impl PaintFastState {
         self.image_resume_pending = false;
         self.last_build_tree_order = tree_order;
         self.last_build_interaction = false;
+        self.last_build_landed_entrance = false;
+    }
+
+    /// Whether a follow-up `build()` in the same frame may advance `PaintKeep::frame` and reuse
+    /// clean subtrees from the immediately preceding pass without risking stale interaction or
+    /// presence-entrance state.
+    #[inline]
+    pub(in crate::runtime) fn can_reuse_keep_same_frame(&self) -> bool {
+        !self.last_build_interaction && !self.last_build_landed_entrance
     }
 
     #[inline]
@@ -150,10 +166,12 @@ pub(in crate::runtime::paint) fn emit_shape_instances(
     a: &ShapeEmitArgs,
     s: f32,
     srgb: bool,
+    outlines: Option<&mut crate::text::outline::OutlineStore>,
 ) {
     let (w, h) = ((a.r[2] - a.r[0]).max(0.0), (a.r[3] - a.r[1]).max(0.0));
     let (w_exact, h_exact) = ((a.r_exact[2] - a.r_exact[0]).max(0.0), (a.r_exact[3] - a.r_exact[1]).max(0.0));
     let k_px = a.sc * s;
+    let stroke_k_px = if a.non_scaling_strokes && a.sc > 1e-6 { s } else { k_px };
     let still = a.cover_is_none && a.scale_motion == ScaleMotion::Still && !a.gliding && (a.sc - 1.0).abs() < 1e-5;
     let settled_snap = still || (a.cover_is_none && a.moving_to_one && !a.pos_gliding && (a.sc - 1.0).abs() <= 1e-5);
     let at = if a.snaps && still {
@@ -187,11 +205,11 @@ pub(in crate::runtime::paint) fn emit_shape_instances(
     };
     if let Some(t) = a.trim {
         let end = t.x + (t.y - t.x) * a.draw;
-        push_shape(out, &shape.trimmed(t.x, end), origin, k, k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade);
+        push_shape(out, &shape.trimmed(t.x, end), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines);
     } else if a.draw < 1.0 {
-        push_shape(out, &shape.drawn(a.draw), origin, k, k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade);
+        push_shape(out, &shape.drawn(a.draw), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines);
     } else {
-        push_shape(out, shape, origin, k, k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade);
+        push_shape(out, shape, origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines);
     }
 }
 
@@ -213,6 +231,7 @@ impl Default for ShapeEmitArgs {
             rigid: [0.0; 2],
             snaps: false,
             sc: 1.0,
+            non_scaling_strokes: false,
             o: 1.0,
             draw: 1.0,
             clip: [0.0; 4],
@@ -254,6 +273,7 @@ impl RuntimeCore {
         &mut self,
         i: usize,
         eff_brightness: f32,
+        eff_color_matrix: Option<crate::color_matrix::ColorMatrix>,
         fade: [f32; 4],
         fade_origin: [f32; 4],
         clip: [f32; 4],
@@ -293,7 +313,7 @@ impl RuntimeCore {
                 in_open_layer,
                 in_open_cycle,
                 emit: p.emit,
-                post: ShapePostArgs { eff_brightness, fade, fade_origin, clip, rounded, mark },
+                post: ShapePostArgs { eff_brightness, eff_color_matrix, fade, fade_origin, clip, rounded, mark },
             },
             _ => VersionedShapeSlot {
                 node_id: n.id,
@@ -340,7 +360,7 @@ impl RuntimeCore {
             || !self.tree.built_matches()
             || !self.paint.keep.is_recording()
             || self.paint.fast.last_build_tree_order
-            || self.paint.fast.last_build_interaction
+            || !self.paint.fast.can_reuse_keep_same_frame()
             || self.paint.fast.had_painted_loop
             || self.paint.animated_icons_shown()
             || !self.motion.flights().is_empty()
@@ -445,9 +465,16 @@ impl RuntimeCore {
             }
             let scratch_start = scratch.len();
             if let Some(shape) = new_shape.as_deref() {
-                emit_shape_instances(&mut scratch, shape, &slot.emit, s, srgb);
+                emit_shape_instances(&mut scratch, shape, &slot.emit, s, srgb, Some(&mut self.text.atlas.outlines));
             }
             let scratch_end = scratch.len();
+            if scratch[scratch_start..scratch_end]
+                .iter()
+                .any(|q| q.params[1] == crate::render::KIND_GLYPH && q.radii[3] > 0.0)
+            {
+                ok = false;
+                break;
+            }
             let old_len = abs_end - abs_start;
             let new_len = scratch_end - scratch_start;
             if new_len != old_len {
@@ -462,7 +489,7 @@ impl RuntimeCore {
                     ok = false;
                     break;
                 }
-                if old_len == 0 && (!self.surfaces.is_empty() || !self.paint.element_shaders.is_empty()) {
+                if old_len == 0 && (!self.surfaces.is_empty() || !self.paint.element_shaders.is_empty() || !self.paint.layer_masks.is_empty() || !self.paint.layer_motion_blurs.is_empty()) {
                     ok = false;
                     break;
                 }
@@ -470,6 +497,9 @@ impl RuntimeCore {
             let slice = &mut scratch[scratch_start..scratch_end];
             if (slot.post.eff_brightness - 1.0).abs() > 1e-6 {
                 blend::apply_instances_brightness(slice, slot.post.eff_brightness, srgb);
+            }
+            if let Some(matrix) = slot.post.eff_color_matrix {
+                blend::apply_instances_color_matrix(slice, matrix, srgb);
             }
             let packed_fade = crate::render::pack_fade(slot.post.fade, slot.post.fade_origin, slot.post.clip);
             for inst in slice.iter_mut() {
@@ -529,6 +559,16 @@ impl RuntimeCore {
                         }
                     }
                     for draw in &mut self.paint.element_shaders {
+                        if draw.layer_instance as usize >= p.abs_end {
+                            draw.layer_instance = shift_u32(draw.layer_instance, delta);
+                        }
+                    }
+                    for draw in &mut self.paint.layer_masks {
+                        if draw.layer_instance as usize >= p.abs_end {
+                            draw.layer_instance = shift_u32(draw.layer_instance, delta);
+                        }
+                    }
+                    for draw in &mut self.paint.layer_motion_blurs {
                         if draw.layer_instance as usize >= p.abs_end {
                             draw.layer_instance = shift_u32(draw.layer_instance, delta);
                         }

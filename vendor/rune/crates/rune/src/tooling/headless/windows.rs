@@ -14,19 +14,11 @@ use crate::{WindowHandle, WindowSpec};
 
 // This module is itself loaded by `#[path]`, so a child's implicit directory is `headless/`
 // rather than `headless/windows/`; name the file so it is found beside this one.
-#[path = "windows/quit.rs"]
-mod quit;
-#[path = "windows/target.rs"]
-mod target;
-#[cfg(all(test, not(target_arch = "wasm32")))]
-#[path = "windows/focus_tests.rs"]
-mod focus_tests;
-#[cfg(all(test, not(target_arch = "wasm32")))]
-#[path = "windows/quit_tests.rs"]
-mod quit_tests;
-#[cfg(all(test, not(target_arch = "wasm32")))]
-#[path = "windows/target_tests.rs"]
-mod target_tests;
+#[path = "windows/quit.rs"] mod quit;
+#[path = "windows/target.rs"] mod target;
+#[cfg(all(test, not(target_arch = "wasm32")))] #[path = "windows/focus_tests.rs"] mod focus_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))] #[path = "windows/quit_tests.rs"] mod quit_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))] #[path = "windows/target_tests.rs"] mod target_tests;
 
 use super::HeadlessWake;
 use super::app::{HeadlessApp, TypedHeadlessApp};
@@ -77,8 +69,10 @@ pub(crate) struct HostedWindow {
     pub(super) app_options: crate::WindowOptions,
     pub(super) keep_running: bool,
     pub(super) on_top: bool,
+    #[cfg(not(target_arch = "wasm32"))] pub(super) overlay_defaults: Option<crate::overlay::OverlayDefaults>,
     pub(super) initial_gpu: Option<Arc<crate::render::Gpu>>,
     pub(super) frame_sink: Option<Box<dyn crate::tooling::FrameSink>>,
+    pub(super) gpu_frame_sink: Option<Box<dyn crate::tooling::GpuFrameSink>>,
     pub(super) on_ready: Option<crate::app::OnWindow>,
     pub(super) on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
     pub(super) observability: crate::frame::stage::HostObservability,
@@ -160,17 +154,19 @@ impl HostedWindow {
         let (chrome, titlebar, fit_height, resize_anchor, color_scheme) = (app.chrome, app.titlebar, app.fit_content_height, app.resize_anchor, app.color_scheme);
         let (open, keep_running) = (app.open, app.keep_running || secondary);
         let initial_gpu = app.gpu.take().map(Arc::new);
-        let frame_sink = app.frame_sink.take();
+        let (frame_sink, gpu_frame_sink) = (app.frame_sink.take(), app.gpu_frame_sink.take());
         let comp = app.compositor.take();
-        let (on_close_request, on_quit_request, on_close, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup, on_reopen, on_power, on_open_url, on_open_files) = (
-            app.on_close_request, app.on_quit_request, app.on_close, app.on_quit, app.on_quit_cleanup, app.keep_visible_during_quit_cleanup, app.on_reopen, app.on_power, app.on_open_url, app.on_open_files,
+        let (on_close_request, on_quit_request, on_close, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup, on_reopen, on_power, on_clipboard_change, on_open_url, on_open_files) = (
+            app.on_close_request, app.on_quit_request, app.on_close, app.on_quit, app.on_quit_cleanup, app.keep_visible_during_quit_cleanup, app.on_reopen, app.on_power, app.on_clipboard_change, app.on_open_url, app.on_open_files,
         );
         let on_ready = app.on_ready.take().filter(|_| args.realtime);
         let on_frame_encoded = app.on_frame_encoded.take();
         let observability = crate::frame::stage::HostObservability::new(app.observability.take(), Some(&key));
+        let on_services = std::mem::take(&mut app.on_services);
         let settle_ready = app.settle_ready.take();
         let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
         let shared_defaults = crate::runtime::SharedWindowDefaults::from_app(&app);
+        #[cfg(not(target_arch = "wasm32"))] let overlay_defaults = Some(crate::overlay::headless::overlay_defaults_from_app(&app));
         let shared_state = app.shared_state.take();
         crate::credentials::note_headless_runtime();
         let (spec, mut rt, shared, shortcuts, menus) = {
@@ -187,6 +183,7 @@ impl HostedWindow {
             (spec, rt, shared, shortcuts, menus)
         };
         rt.core_mut().set_window_key(Some(&key));
+        own.apply_accessibility_preferences_with(args, rt.core_mut());
         if let Some(attach) = attach_playground {
             attach(&mut rt, playground, &spec, own.playground.clone(), own.variant.clone(), false)
                 .map_err(crate::tooling::StartError::Headless)?;
@@ -209,7 +206,7 @@ impl HostedWindow {
         };
         let mut typed: Box<dyn HeadlessApp> = Box::new(TypedHeadlessApp {
             rt, shared, shared_waker: wake.waker(), shared_defaults: Some(shared_defaults), comp, on_close_request, on_quit_request, on_close, on_quit,
-            on_quit_cleanup, keep_visible_during_quit_cleanup, on_reopen, on_power, on_open_url, on_open_files, settle_ready,
+            on_quit_cleanup, keep_visible_during_quit_cleanup, on_reopen, on_power, on_clipboard_change, on_open_url, on_open_files, on_services, settle_ready,
         });
         typed.rt_mut().headless_chrome(chrome, titlebar, options.borderless);
         typed.rt_mut().transparent = transparent;
@@ -225,7 +222,7 @@ impl HostedWindow {
             typed.rt_mut().set_viewport((size.0, height), scale);
         }
         if args.tree.is_some() {
-            typed.rt_mut().commit.enable_key_warnings();
+            typed.rt_mut().enable_key_warnings();
         }
         let has_comp = typed.has_compositor();
         typed.rt_mut().track_marks = has_comp;
@@ -247,8 +244,10 @@ impl HostedWindow {
             app_options: options,
             keep_running,
             on_top,
+            #[cfg(not(target_arch = "wasm32"))] overlay_defaults,
             initial_gpu,
             frame_sink,
+            gpu_frame_sink,
             on_ready,
             on_frame_encoded,
             observability,
@@ -268,6 +267,7 @@ impl HostedWindow {
     }
 
     pub(super) fn start_on_desktop(&mut self, desktop: &VirtualDesktop) {
+        #[cfg(not(target_arch = "wasm32"))] if self.start_overlay_on_desktop(desktop) { return; }
         let opened = desktop.open_at(self.app_options.position, self.size);
         self.app.rt_mut().set_window_origin((opened[0], opened[1]));
     }
@@ -320,6 +320,7 @@ impl HostedWindow {
             self.app.cancel_file_dialogs();
             self.app.cancel_shares();
             self.app.cancel_user_presence();
+            self.app.drop_compositor();
             self.life.finish();
         }
     }
@@ -351,6 +352,7 @@ impl HostedWindow {
     }
 
     pub(super) fn drain_requests(&mut self, desktop: &VirtualDesktop, t: f64, is_capture: bool, quitting: bool) -> WindowChanges {
+        #[cfg(not(target_arch = "wasm32"))] if let Some(ov) = self.drain_overlay_requests(desktop, t) { return ov; }
         let mut changes = WindowChanges::default();
         self.shortcuts.drain();
         let requests = self.shared_core.take_window();
@@ -391,7 +393,12 @@ impl HostedWindow {
                 WakeEvent::Position(_, p) => { self.app.rt_mut().set_window_origin(desktop.to_points(p)); }
                 WakeEvent::LogicalPosition(_, (x, y)) => { self.app.rt_mut().set_window_origin((x as f32, y as f32)); }
                 WakeEvent::OuterFrame(_, (x, y), size) => {
-                    self.frame_anim = None;
+                    if self.frame_anim.take().is_some_and(|a| a.notify) {
+                        let rt = self.app.rt_mut();
+                        let (ox, oy) = rt.host.window_origin();
+                        let (vw, vh) = rt.window_viewport();
+                        rt.push_frame_landed(crate::FrameLanded { frame: [ox, oy, vw, vh], superseded: true });
+                    }
                     let (w, h) = crate::window::frame::clamp_size(size, self.limits.0, self.limits.1);
                     let rt = self.app.rt_mut();
                     rt.host.window_frame = None;
@@ -400,20 +407,18 @@ impl HostedWindow {
                     rt.set_viewport((w, h), scale);
                 }
                 WakeEvent::Zoom(_) => {}
-                WakeEvent::Focus(_) if self.life.shown() => {
-                    changes.front = true;
-                    changes.keys = true;
-                }
-                #[cfg(not(target_arch = "wasm32"))]
+                WakeEvent::Focus(_) if self.life.shown() => { changes.front = true; changes.keys = true; }
                 WakeEvent::Level(_, on) => self.on_top = on,
                 WakeEvent::ResizeAnchor(_, anchor) => {
                     self.resize_anchor = anchor;
                     self.app.rt_mut().host.set_resize_anchor(anchor);
                 }
                 WakeEvent::SizeLimits(_, limits) => self.limits = limits.as_tuple(),
+                WakeEvent::Opacity(_, req) => if let Some(h) = &self.handle { h.set_opacity_state(req.target); },
+                WakeEvent::BindOpacity(_, b) => if let (Some(h), Some(v)) = (&self.handle, b.peek_f32()) { h.set_opacity_state(v); },
                 WakeEvent::Frame(_, mut request) => {
                     let rt = self.app.rt_mut();
-                    request.spring = (request.animate && !rt.reduced_motion).then_some(crate::tok::motion::DEFAULT);
+                    request.spring = request.resolve_handle_spring(rt.reduced_motion);
                     rt.host.window_frame = Some(rt.host.window_frame.unwrap_or_default().merge(request));
                 }
                 _ => {}
@@ -455,6 +460,7 @@ impl HostedWindow {
         self.shared_core.asks_window()
             || self.app.has_updates()
             || self.app.has_pending_shared_windows()
+            || { #[cfg(not(target_arch = "wasm32"))] { self.has_pending_overlays() } #[cfg(target_arch = "wasm32")] { false } }
             || self.app.rt().shell_request.is_some()
             || self.handle.as_ref().is_some_and(WindowHandle::headless_pending)
     }
@@ -469,6 +475,7 @@ impl HostedWindow {
             let rt = self.app.rt_mut();
             rt.host.window_resting = self.frame_anim.is_none() && rt.host.window_frame.is_none();
         }
+        self.app.tick_overlay(real_t);
         let animating = self.app.frame(dt);
         self.app.open_popup_headless();
         if let Some(limits) = self.app.rt_mut().host.window_size_limits.take() {
@@ -507,6 +514,7 @@ pub(super) struct WindowPool {
     pub(super) scale: f32,
     pub(super) dark: bool,
     pub(super) wake: HeadlessWake,
+    pub(super) script_prefs: crate::tooling::LivePrefs,
     quit: quit::PoolQuit,
 }
 
@@ -530,7 +538,7 @@ impl WindowPool {
             None => None,
         };
         let mut z: Vec<usize> = (0..windows.len()).collect();
-        z.sort_by_key(|&i| windows[i].on_top);
+        z.sort_by_key(|&i| { #[cfg(not(target_arch = "wasm32"))] { windows[i].z_rank() } #[cfg(target_arch = "wasm32")] { u8::from(windows[i].on_top) } });
         let active = capture
             .filter(|&i| windows[i].can_key() || target_key.is_some())
             .or_else(|| z.iter().rev().copied().find(|&i| windows[i].can_key()));
@@ -543,8 +551,7 @@ impl WindowPool {
             target_key,
             scale,
             dark,
-            wake,
-            quit: quit::PoolQuit::default(),
+            wake, script_prefs: Default::default(), quit: quit::PoolQuit::default(),
         };
         // Drain any windows opened during initial state creation (`init`, `--scene`, `setup`).
         pool.drain_opened(args, desktop, None, true)?;
@@ -569,16 +576,14 @@ impl WindowPool {
         self.windows.iter_mut().find_map(|w| w.initial_gpu.take())
     }
 
-    pub(super) fn take_frame_sink(&mut self) -> Option<Box<dyn crate::tooling::FrameSink>> {
-        self.capture.and_then(|c| self.windows[c].frame_sink.take())
-            .or_else(|| self.windows.iter_mut().find_map(|w| w.frame_sink.take()))
-    }
+    pub(super) fn take_frame_sink(&mut self) -> Option<Box<dyn crate::tooling::FrameSink>> { self.capture.and_then(|c| self.windows[c].frame_sink.take()).or_else(|| self.windows.iter_mut().find_map(|w| w.frame_sink.take())) }
+    pub(super) fn take_gpu_frame_sink(&mut self) -> Option<Box<dyn crate::tooling::GpuFrameSink>> { self.capture.and_then(|c| self.windows[c].gpu_frame_sink.take()).or_else(|| self.windows.iter_mut().find_map(|w| w.gpu_frame_sink.take())) }
 
     pub(super) fn bring_to_front(&mut self, i: usize) {
         self.z.retain(|&j| j != i);
         self.z.push(i);
         let windows = &self.windows;
-        self.z.sort_by_key(|&j| windows[j].on_top);
+        self.z.sort_by_key(|&j| { #[cfg(not(target_arch = "wasm32"))] { windows[j].z_rank() } #[cfg(target_arch = "wasm32")] { u8::from(windows[j].on_top) } });
     }
 
     pub(super) fn focus(&mut self, next: Option<usize>) {
@@ -615,7 +620,7 @@ impl WindowPool {
     fn has_pending_opens(&self) -> bool {
         !self.quitting()
             && (crate::windows::has_opened()
-                || self.windows.iter().any(|w| !w.finished() && w.app.has_pending_shared_windows()))
+                || self.windows.iter().any(|w| !w.finished() && (w.app.has_pending_shared_windows() || { #[cfg(not(target_arch = "wasm32"))] { w.has_pending_overlays() } #[cfg(target_arch = "wasm32")] { false } })))
     }
 
     pub(super) fn drain_opened(
@@ -631,11 +636,11 @@ impl WindowPool {
         while self.has_pending_opens() {
             let mut raw = crate::windows::take_opened();
             for w in &mut self.windows {
-                if !w.finished() && w.app.has_pending_shared_windows() {
-                    raw.extend(w.app.take_pending_shared_windows());
-                }
+                if !w.finished() && w.app.has_pending_shared_windows() { raw.extend(w.app.take_pending_shared_windows()); }
+                #[cfg(not(target_arch = "wasm32"))]
+                if !w.finished() && w.has_pending_overlays() { raw.extend(w.take_pending_overlays()); }
             }
-            let specs = crate::windows::flatten(raw);
+            let specs = crate::windows::flatten_with_overlays(raw);
             if specs.is_empty() { break; }
             for spec in specs {
                 if spec.key().is_empty() {
@@ -651,6 +656,7 @@ impl WindowPool {
                 }
                 let is_target = self.target_key.as_deref() == Some(spec.key());
                 let mut win = spec.into_headless(args, is_target, false, self.scale, self.dark, self.wake.clone())?;
+                self.script_prefs.apply_to(win.app.rt_mut());
                 win.start_on_desktop(desktop);
                 win.opened_on_frame = current_frame;
                 let idx = self.windows.len();
@@ -659,7 +665,7 @@ impl WindowPool {
                 self.windows.push(win);
                 self.z.push(idx);
                 let windows = &self.windows;
-                self.z.sort_by_key(|&j| windows[j].on_top);
+                self.z.sort_by_key(|&j| { #[cfg(not(target_arch = "wasm32"))] { windows[j].z_rank() } #[cfg(target_arch = "wasm32")] { u8::from(windows[j].on_top) } });
                 if is_target {
                     self.capture = Some(idx);
                     opened_target = Some(idx);

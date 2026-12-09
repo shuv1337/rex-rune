@@ -143,9 +143,10 @@ pub enum ScriptEvent {
     /// `{"reopen": true}`: the app reopened, as a click on its macOS Dock icon does.
     Reopen,
     /// `{"power": "sleep" | "wake" | "dark-wake" | "lock" | "unlock" | "session-active" | "session-inactive"}`:
-    /// a system power, screen-lock, or user-session event (`App::on_power`). `"wake"` accepts an
-    /// optional `"user": false` for an automatic dark wake.
+    /// a system power/lock event (`App::on_power`); `"wake"` takes optional `"user": false`.
     Power(crate::PowerEvent),
+    /// `{"clipboard_change": true}`: OS clipboard changed (`App::on_clipboard_change`).
+    ClipboardChange,
     /// `{"close_request": true}`: a user-initiated close request (`App::on_close_request`).
     ///
     /// ```
@@ -196,6 +197,8 @@ pub enum ScriptEvent {
     /// # );
     /// ```
     OpenFiles(Vec<std::path::PathBuf>),
+    /// `{"service": {"message": …, …}}`: a service invocation delivered to `App::on_service`.
+    Service { message: String, input: crate::ServiceInput },
     /// `{"type": "resize", "dw": …, "dh": …, "dur": …}`: a person resizing the window, one step
     /// a frame, (dw, dh) points from its size when the resize began.
     Resize { dw: f32, dh: f32 },
@@ -232,6 +235,11 @@ pub enum ScriptEvent {
     /// `{"window": "KEY"}` (or `{"type": "window", "key": "KEY"}`): switch the active headless
     /// script window to the open window keyed `KEY`.
     Window(String),
+    /// `{"prefer": {"reduce_motion"?: bool, "reduce_transparency"?: bool, "increase_contrast"?: bool}}`:
+    /// host accessibility preference overrides applied mid-run.
+    Prefer { reduce_motion: Option<bool>, reduce_transparency: Option<bool>, increase_contrast: Option<bool> },
+    /// `{"text_scale": <f32>}`: host system text-size scale factor applied mid-run (clamped to `0.25..=5.0`).
+    TextScale(f32),
 }
 
 #[non_exhaustive]

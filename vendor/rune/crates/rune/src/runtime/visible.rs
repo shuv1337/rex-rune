@@ -135,7 +135,7 @@ impl RuntimeCore {
             if node.named(selector) {
                 return Some(a);
             }
-            cursor = node.parent;
+            cursor = node.parent();
         }
         None
     }
@@ -159,7 +159,7 @@ impl RuntimeCore {
     /// Composed drawn clip bounds of clipping ancestors strictly between `cursor` and `root_idx`
     /// (in window points, with `page_top` subtracted from Y). Excludes `root_idx` itself so a
     /// positive `root_margin` can expand past `root_idx`'s own scroll/clip bounds for prefetch.
-    fn intermediate_clip_between(&self, mut cursor: Option<usize>, root_idx: usize, page_top: f32) -> Option<[f32; 4]> {
+    pub(super) fn intermediate_clip_between(&self, mut cursor: Option<usize>, root_idx: usize, page_top: f32) -> Option<[f32; 4]> {
         let mut bounds: Option<[f32; 4]> = None;
         while let Some(a) = cursor {
             if a == root_idx {
@@ -167,15 +167,22 @@ impl RuntimeCore {
             }
             let an = &self.tree.nodes[a];
             if let Some(&ad) = self.paint.drawn.get(a) {
-                let clips_box = an.scroll.is_some()
-                    || an.collapsing
-                    || an.vis.cold.get().is_some_and(|vc| {
-                        vc.clip.is_some() || vc.clip_radius.is_some() || vc.clip_corners.is_some()
-                    });
-                if clips_box {
-                    let b = [ad[0], ad[1] - page_top, ad[0] + ad[2], ad[1] - page_top + ad[3]];
+                let clips_both = an.scroll.is_some()
+                    || an.collapsing()
+                    || an.vis.cold.get().is_some_and(|vc| vc.clip_radius.is_some() || vc.clip_corners.is_some());
+                let rect_axes = if clips_both {
+                    Some(crate::el::ClipAxes::Both)
+                } else {
+                    an.vis.cold.get().and_then(|vc| vc.clip.map(|_| vc.clip_axes))
+                };
+                if let Some(axes) = rect_axes {
+                    let raw = [ad[0], ad[1] - page_top, ad[0] + ad[2], ad[1] - page_top + ad[3]];
+                    let b = axes.intersect([f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY], raw);
                     bounds = Some(bounds.map_or(b, |cur| intersect(cur, b)));
-                } else if self.paint.row_mask.get(a).copied().is_some_and(|m| m >= 0.0) {
+                }
+                if rect_axes.is_none_or(|ax| !ax.y())
+                    && self.paint.row_mask.get(a).copied().is_some_and(|m| m >= 0.0)
+                {
                     let bottom = ad[1] - page_top + ad[3];
                     bounds = Some(bounds.map_or(
                         [f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, bottom],
@@ -183,7 +190,7 @@ impl RuntimeCore {
                     ));
                 }
             }
-            cursor = an.parent;
+            cursor = an.parent();
         }
         bounds
     }
@@ -216,7 +223,7 @@ impl RuntimeCore {
             let mut queue_vis = None;
             if has_vis {
                 let on = opaque && {
-                    let raw = self.screen_clip_of_parent(n.parent);
+                    let raw = self.screen_clip_of_parent(n.parent());
                     let clip = [raw[0] / s, raw[1] / s - top, raw[2] / s, raw[3] / s - top];
                     on_screen_clipped(target, clip, (self.viewport.0, view))
                 };
@@ -228,16 +235,16 @@ impl RuntimeCore {
             let mut queue_int = None;
             if let Some(obs) = h.on_intersection.as_deref() {
                 let (root, clip) = match obs.root.as_deref() {
-                    Some(selector) => match self.find_ancestor_named(n.parent, selector) {
+                    Some(selector) => match self.find_ancestor_named(n.parent(), selector) {
                         Some(root_idx) => (
                             self.paint.drawn.get(root_idx).map(|&r| [r[0], r[1] - top, r[2], r[3]]),
-                            self.intermediate_clip_between(n.parent, root_idx, top),
+                            self.intermediate_clip_between(n.parent(), root_idx, top),
                         ),
                         None => (None, None),
                     },
                     None => (
                         Some([0.0, 0.0, self.viewport.0, view]),
-                        self.window_clip_of_parent(n.parent, s, top),
+                        self.window_clip_of_parent(n.parent(), s, top),
                     ),
                 };
                 let entry = compute_intersection(target, root, obs.root_margin, clip, opaque);
@@ -251,13 +258,13 @@ impl RuntimeCore {
             if let Some(on) = queue_vis {
                 let path = n.path.clone();
                 self.frame.queue.retain(|a| !matches!(a, Action::Visible(p, _) if *p == path));
-                self.frame.queue.push(Action::Visible(path, on));
+                self.frame.queue.push(Action::Visible(path.to_string(), on));
                 queued = true;
             }
             if let Some(entry) = queue_int {
                 let path = n.path.clone();
                 self.frame.queue.retain(|a| !matches!(a, Action::Intersection(p, _) if *p == path));
-                self.frame.queue.push(Action::Intersection(path, entry));
+                self.frame.queue.push(Action::Intersection(path.to_string(), entry));
                 queued = true;
             }
         }

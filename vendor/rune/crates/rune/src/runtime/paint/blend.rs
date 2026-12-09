@@ -160,7 +160,12 @@ impl RuntimeCore {
                 crate::system_material::fallback_fill(Color::TRANSPARENT, self.env.system_dark)
             };
             return if self.paint.srgb_blend {
-                [srgb_encode(c.r), srgb_encode(c.g), srgb_encode(c.b), 1.0]
+                [
+                    crate::color::extended_srgb_encode(c.r),
+                    crate::color::extended_srgb_encode(c.g),
+                    crate::color::extended_srgb_encode(c.b),
+                    1.0,
+                ]
             } else {
                 [c.r, c.g, c.b, 1.0]
             };
@@ -168,7 +173,12 @@ impl RuntimeCore {
         self.tree.nodes.get(self.app_root()).map_or([0.0, 0.0, 0.0, 1.0], |n| {
             let c = self.color(n.id, P_FILL, n.vis.fill);
             if self.paint.srgb_blend {
-                [srgb_encode(c.r), srgb_encode(c.g), srgb_encode(c.b), 1.0]
+                [
+                    crate::color::extended_srgb_encode(c.r),
+                    crate::color::extended_srgb_encode(c.g),
+                    crate::color::extended_srgb_encode(c.b),
+                    1.0,
+                ]
             } else {
                 [c.r, c.g, c.b, 1.0]
             }
@@ -314,39 +324,59 @@ fn scale_premul_brightness(c: &mut [f32; 4], brightness: f32, srgb: bool) {
     }
 }
 
-/// Applies `El::brightness` to every colour-bearing instance in `instances` (fills, borders,
-/// gradients, shadows, text, monochrome icons, shapes, outlines and tinted images). Layer scopes,
-/// effect slots, backdrop blurs and untinted raster images are left untouched.
-pub(in crate::runtime) fn apply_instances_brightness(instances: &mut [Instance], brightness: f32, srgb: bool) {
+#[inline]
+fn map_instance_colors(instances: &mut [Instance], mut f: impl FnMut(&mut [f32; 4])) {
     use crate::render::Kind;
     for inst in instances {
         let Some(kind) = inst.kind() else { continue };
         match kind {
             Kind::Rect => {
-                scale_premul_brightness(&mut inst.fill, brightness, srgb);
-                scale_premul_brightness(&mut inst.border, brightness, srgb);
+                f(&mut inst.fill);
+                f(&mut inst.border);
             }
             Kind::Gradient => {
-                scale_premul_brightness(&mut inst.fill, brightness, srgb);
-                scale_premul_brightness(&mut inst.border, brightness, srgb);
-                scale_premul_brightness(&mut inst.uv, brightness, srgb);
+                f(&mut inst.fill);
+                f(&mut inst.border);
+                f(&mut inst.uv);
             }
             Kind::Dashed | Kind::Radial => {
-                scale_premul_brightness(&mut inst.fill, brightness, srgb);
-                scale_premul_brightness(&mut inst.border, brightness, srgb);
+                f(&mut inst.fill);
+                f(&mut inst.border);
             }
             Kind::Shadow | Kind::Inset | Kind::Segment | Kind::Triangle => {
-                scale_premul_brightness(&mut inst.fill, brightness, srgb);
+                f(&mut inst.fill);
             }
             Kind::Glyph if inst.params[3] >= 0.0 => {
-                scale_premul_brightness(&mut inst.fill, brightness, srgb);
+                f(&mut inst.fill);
             }
             Kind::Image if (((inst.params[2].max(0.0) + 0.5) as u32) & 2) != 0 => {
-                scale_premul_brightness(&mut inst.fill, brightness, srgb);
+                f(&mut inst.fill);
             }
             Kind::Glyph | Kind::Image | Kind::Layer | Kind::LayerEnd | Kind::Effect | Kind::BackdropBlur => {}
         }
     }
+}
+
+/// Applies `El::brightness` to every colour-bearing instance in `instances` (fills, borders,
+/// gradients, shadows, text, monochrome icons, shapes, outlines and tinted images). Layer scopes,
+/// effect slots, backdrop blurs and untinted raster images are left untouched.
+pub(in crate::runtime) fn apply_instances_brightness(instances: &mut [Instance], brightness: f32, srgb: bool) {
+    map_instance_colors(instances, |c| scale_premul_brightness(c, brightness, srgb));
+}
+
+/// Applies a 5×4 sRGB [`ColorMatrix`](crate::color_matrix::ColorMatrix) to every non-empty
+/// colour-bearing slot in `instances` (same coverage as [`apply_instances_brightness`]).
+/// Transparent unused slots (`c[3] <= 1e-6`, such as `border` on a borderless rect) are skipped.
+pub(in crate::runtime) fn apply_instances_color_matrix(
+    instances: &mut [Instance],
+    matrix: crate::color_matrix::ColorMatrix,
+    srgb: bool,
+) {
+    map_instance_colors(instances, |c| {
+        if c[3] > 1e-6 {
+            *c = matrix.apply_premul(*c, srgb);
+        }
+    });
 }
 
 pub(in crate::runtime) fn flat_base(c: Color, srgb: bool, translucent: bool) -> [f32; 4] {
@@ -358,3 +388,10 @@ pub(in crate::runtime) fn flat_base(c: Color, srgb: bool, translucent: bool) -> 
     }
     rgba
 }
+
+#[cfg(test)]
+#[path = "blend_mode_tests.rs"]
+mod blend_mode_tests;
+#[cfg(test)]
+#[path = "color_matrix_tests.rs"]
+mod color_matrix_tests;

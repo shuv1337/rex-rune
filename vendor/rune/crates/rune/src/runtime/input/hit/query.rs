@@ -41,7 +41,7 @@ impl RuntimeCore {
             window_x: x,
             window_y: y,
             pressing: self.pointer.any_button_down(),
-            touch: self.pointer.is_touch_input(),
+            telemetry: self.pointer.current_telemetry(),
         }
     }
 
@@ -73,7 +73,9 @@ impl RuntimeCore {
             && let Some(&(b, _)) = self.paint.unturned_drawn.get(i)
         {
             let s = self.env.scale;
-            let [ux, uy] = t.unturn([x * s, y * s]).map(|v| v / s);
+            let Some([ux, uy]) = t.unturn([x * s, y * s]).map(|p| p.map(|v| v / s)) else {
+                return ([0.0; 4], 0.0, 0.0);
+            };
             return (b, ux, uy);
         }
         (self.drawn_box(i), x, y)
@@ -105,7 +107,9 @@ impl RuntimeCore {
         if !contains(t.outer_clip.map(|v| v / s), x, y) {
             return false;
         }
-        let [ux, uy] = t.unturn([x * s, y * s]).map(|v| v / s);
+        let Some([ux, uy]) = t.unturn([x * s, y * s]).map(|p| p.map(|v| v / s)) else {
+            return false;
+        };
         if !contains(r, ux, uy) {
             return false;
         }
@@ -123,6 +127,7 @@ impl RuntimeCore {
         let Some(t) = self.turn_of(i) else {
             return r;
         };
+        if t.is_singular() { return [0.0; 4]; }
         let s = self.env.scale;
         let b = t.bbox(r.map(|v| v * s)).map(|v| v / s);
         let c = t.outer_clip.map(|v| v / s);
@@ -139,19 +144,25 @@ impl RuntimeCore {
             if !contains(t.outer_clip.map(|v| v / s), x, y) {
                 return false;
             }
-            let lc = self.tree.nodes[i].parent
+            let lc = self.tree.nodes[i].parent()
                 .filter(|&p| self.paint.inh_scratch.get(p).is_some_and(|h| h.turn == turn_k))
                 .and_then(|p| self.paint.unturned_drawn.get(p))
                 .map_or(NO_CLIP, |u| u.1)
                 .map(|v| v / s);
+            let b = if self.tree.has_hover_scale || self.tree.has_group_scale {
+                self.unscale_hover_rect_from(Some(i), b, turn_k)
+            } else { b };
             let shown = intersect(b, lc);
-            let [ux, uy] = t.unturn([x * s, y * s]).map(|v| v / s);
+            let Some([ux, uy]) = t.unturn([x * s, y * s]).map(|p| p.map(|v| v / s)) else { return false };
             return contains(shown, ux, uy) && slant_contains(b, self.tree.nodes[i].vis.slant, ux, uy);
         }
         let k = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
         let s = self.env.scale;
-        let r = crate::runtime::paint::content::clip::expand_text_line_layout_x(&self.tree.nodes[i], self.drawn_edges(i).map(|v| v * s), k, s).map(|v| v / s);
-        let c = self.tree.nodes[i].parent.and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| h.clip).map(|v| v / s);
+        let edges = if self.tree.has_hover_scale || self.tree.has_group_scale {
+            self.unscale_hover_rect_from(Some(i), self.drawn_edges(i), 0)
+        } else { self.drawn_edges(i) };
+        let r = crate::runtime::paint::content::clip::expand_text_line_layout_x(&self.tree.nodes[i], edges.map(|v| v * s), k, s).map(|v| v / s);
+        let c = self.tree.nodes[i].parent().and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| h.clip).map(|v| v / s);
         let shown = intersect(r, c);
         contains(shown, x, y) && slant_contains(r, self.tree.nodes[i].vis.slant, x, y)
     }
@@ -165,18 +176,24 @@ impl RuntimeCore {
             && let Some(&t) = self.paint.turn_scratch.get(turn_k as usize - 1)
             && let Some(&(b, _)) = self.paint.unturned_drawn.get(i)
         {
-            let lc = self.tree.nodes[i].parent
+            let lc = self.tree.nodes[i].parent()
                 .filter(|&p| self.paint.inh_scratch.get(p).is_some_and(|h| h.turn == turn_k))
                 .and_then(|p| self.paint.unturned_drawn.get(p))
                 .map_or(NO_CLIP, |u| u.1)
                 .map(|v| v / s);
+            let b = if self.tree.has_hover_scale || self.tree.has_group_scale {
+                self.unscale_hover_rect_from(Some(i), b, turn_k)
+            } else { b };
             let shown = intersect(b, lc);
             let r = conservative_turned_bbox(t, shown, s);
             return (r[0] < r[2] && r[1] < r[3]).then_some((r, false));
         }
         let k = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
-        let r = crate::runtime::paint::content::clip::expand_text_line_layout_x(&self.tree.nodes[i], self.drawn_edges(i).map(|v| v * s), k, s).map(|v| v / s);
-        let c = self.tree.nodes[i].parent.and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| h.clip).map(|v| v / s);
+        let edges = if self.tree.has_hover_scale || self.tree.has_group_scale {
+            self.unscale_hover_rect_from(Some(i), self.drawn_edges(i), 0)
+        } else { self.drawn_edges(i) };
+        let r = crate::runtime::paint::content::clip::expand_text_line_layout_x(&self.tree.nodes[i], edges.map(|v| v * s), k, s).map(|v| v / s);
+        let c = self.tree.nodes[i].parent().and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| h.clip).map(|v| v / s);
         let shown = intersect(r, c);
         if !(shown[0] < shown[2] && shown[1] < shown[3]) {
             return None;
@@ -210,7 +227,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn subtree_unmounted(&self, mut i: usize) -> bool {
         loop {
             if !self.scene.contains(self.tree.nodes[i].id) { return true; }
-            let Some(parent) = self.tree.nodes[i].parent else { return false };
+            let Some(parent) = self.tree.nodes[i].parent() else { return false };
             i = parent;
         }
     }
@@ -224,11 +241,11 @@ impl RuntimeCore {
     /// hover hit testing and cursor updates use the container's role directly.
     pub(in crate::runtime) fn textbox_input(&self, i: usize) -> Option<usize> {
         if self.tree.nodes[i].input.is_some() { return self.can_focus(i).then_some(i); }
-        if self.tree.nodes[i].role != "textbox" { return None; }
+        if self.tree.nodes[i].role() != "textbox" { return None; }
         let matches = |j: usize| {
             self.tree.nodes[j].input.is_some()
                 && self.can_focus(j)
-                && std::iter::successors(self.tree.nodes[j].parent, |&p| self.tree.nodes[p].parent).any(|p| p == i)
+                && std::iter::successors(self.tree.nodes[j].parent(), |&p| self.tree.nodes[p].parent()).any(|p| p == i)
         };
         if let Some(indices) = self.tree.fresh_input_indices() {
             let start = if indices.preorder { indices.inputs.partition_point(|&j| j <= i) } else { 0 };
@@ -268,7 +285,7 @@ impl RuntimeCore {
         });
         for i in matched {
             let point = self.pointer_event(i, x, y);
-            self.frame.queue.push(Action::PointerMove(self.tree.nodes[i].path.clone(), point));
+            self.frame.queue.push(Action::PointerMove(self.tree.nodes[i].path.to_string(), point));
         }
     }
 
@@ -283,7 +300,7 @@ impl RuntimeCore {
             if self.subtree_exiting(index) || !self.allowed(index) { return false; }
             if n.handlers.control_click_presses { return true; }
             if n.handlers.modal.is_some() { return false; }
-            let Some(p) = n.parent else { return false };
+            let Some(p) = n.parent() else { return false };
             index = p;
         }
     }
@@ -320,6 +337,7 @@ impl RuntimeCore {
                 in_own(j)
                     && !self.subtree_exiting(j)
                     && (j == layer.index || self.tree.nodes[j].above.is_some()
+                        || self.tree.nodes[j].is_portal_surface()
                         || self.tree.nodes[j].handlers.get().is_some_and(crate::el::Handlers::takes_hit)
                         || self.tree.nodes[j].focus.get().is_some_and(|f| f.enabled))
                     && self.authored_opaque(j)
@@ -495,14 +513,14 @@ impl RuntimeCore {
     fn authored_opaque(&self, mut j: usize) -> bool {
         loop {
             if self.tree.nodes[j].vis.opacity <= 0.001 { return false; }
-            let Some(p) = self.tree.nodes[j].parent else { return true };
+            let Some(p) = self.tree.nodes[j].parent() else { return true };
             j = p;
         }
     }
 
     /// Whether node `i` is `target` or an ancestor of it.
     pub(in crate::runtime) fn node_holds(&self, i: usize, target: usize) -> bool {
-        std::iter::successors(Some(target), |&p| self.tree.nodes[p].parent).any(|p| p == i)
+        std::iter::successors(Some(target), |&p| self.tree.nodes[p].parent()).any(|p| p == i)
     }
 
     /// Whether node `i` is a direct [`El::line_widget`] child of a text field: presses in the
@@ -510,8 +528,8 @@ impl RuntimeCore {
     /// the enclosing text field's caret.
     #[inline]
     pub(super) fn is_line_widget_child(&self, i: usize) -> bool {
-        self.tree.nodes[i].parent.is_some_and(|p| {
-            self.tree.nodes[p].text.as_ref().is_some_and(|t| !t.cold.line_widgets.is_empty())
+        self.tree.nodes[i].parent().is_some_and(|p| {
+            self.tree.nodes[p].text().is_some_and(|t| !t.cold.line_widgets.is_empty())
         })
     }
 
@@ -519,11 +537,11 @@ impl RuntimeCore {
     fn is_primary_target(&self, i: usize) -> bool {
         let n = &self.tree.nodes[i];
         // A secondary-only child must not obscure primary input or background blur.
-        !self.subtree_exiting(i) && self.allowed(i) && (n.has_primary_handler() || n.input.is_some() || n.role == "textbox"
-            || (n.role == "button" && n.vis_flags.hit()) || n.window_drag != crate::el::WindowDrag::None || n.focus.enabled || n.handlers.modal.is_some()
+        !self.subtree_exiting(i) && self.allowed(i) && (n.has_primary_handler() || n.input.is_some() || n.role() == "textbox"
+            || (n.role() == "button" && n.vis_flags.hit()) || n.window_drag() != crate::el::WindowDrag::None || n.focus.enabled || n.handlers.modal.is_some()
             || self.is_selectable(i)
             || self.is_line_widget_child(i)
-            || (n.text.as_ref().is_some_and(|t| !t.cold.links.is_empty()) && !self.node_disabled(i)))
+            || (n.text().is_some_and(|t| !t.cold.links.is_empty()) && !self.node_disabled(i)))
     }
 
     #[inline]
@@ -561,7 +579,7 @@ impl RuntimeCore {
                 hit_target = primary;
                 return ControlFlow::Break(());
             }
-            if std::iter::successors(Some(i), |&k| self.tree.nodes[k].parent)
+            if std::iter::successors(Some(i), |&k| self.tree.nodes[k].parent())
                 .take_while(|&k| !shared_ancestor(k))
                 .any(|k| self.explicit_cursor(k).is_some())
             {
@@ -597,9 +615,15 @@ impl RuntimeCore {
                 if self.tree.has_disabled && self.is_disabled_control(i) {
                     let wants_default = has_default && !self.disabled_cursor_suppressed(i);
                     let has_cursor = !wants_default
-                        && std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent)
+                        && std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
                             .filter(|&p| p == i || self.is_disabled_control(p))
-                            .any(|p| self.tree.nodes[p].handlers.cursor.is_some());
+                            .any(|p| {
+                                let n = &self.tree.nodes[p];
+                                n.handlers.cursor.is_some()
+                                    || n.text().is_some_and(|t| {
+                                        t.selectable && !t.redacted && t.flags.has(crate::el::TextFlags::SELECTABLE_CURSOR)
+                                    })
+                            });
                     if wants_default || has_cursor {
                         cache.entries.push((k as u32, i as u32, true));
                     }
@@ -686,7 +710,7 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         if !self.is_selectable(i) || n.has_primary_handler() || self.link_at(i, x, y).is_some() { return i; }
         let handles = |n: &Node| n.has_primary_handler() || n.focus.enabled;
-        let mut p = n.parent;
+        let mut p = n.parent();
         while let Some(a) = p {
             if self.subtree_exiting(a) || !self.allowed(a) || self.tree.nodes[a].handlers.modal.is_some() { break; }
             if handles(&self.tree.nodes[a]) {
@@ -699,7 +723,7 @@ impl RuntimeCore {
                 }
                 return a;
             }
-            p = self.tree.nodes[a].parent;
+            p = self.tree.nodes[a].parent();
         }
         i
     }
@@ -736,13 +760,13 @@ impl RuntimeCore {
     /// (`El::press_focuses_below`): the topmost element there outside the layer, or the nearest
     /// region holding it.
     pub(in crate::runtime) fn scroll_region_below(&self, layer: usize, x: f32, y: f32) -> Option<usize> {
-        let in_layer = |i: usize| std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent).any(|p| p == layer);
+        let in_layer = |i: usize| std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent()).any(|p| p == layer);
         let under = self.find_hit_at(x, y, |id, r| {
             if !self.hit_contains(id, r, x, y) { return None; }
             let i = *self.tree.node_index.get(&id)?;
             (!in_layer(i) && !self.subtree_exiting(i) && self.allowed(i)).then_some(i)
         })?;
-        std::iter::successors(Some(under), |&p| self.tree.nodes[p].parent).find(|&p| self.focuses_on_click(p) && self.can_focus(p))
+        std::iter::successors(Some(under), |&p| self.tree.nodes[p].parent()).find(|&p| self.focuses_on_click(p) && self.can_focus(p))
     }
 
     /// The selectable text under (x, y), if it's the topmost thing there that takes input.

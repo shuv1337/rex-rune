@@ -18,7 +18,7 @@ use crate::runtime::selection::touch_ui::{Handle, TouchSelectionSnapshot};
 use crate::window::WindowHandle;
 #[cfg(target_os = "android")]
 use crate::Haptic;
-#[cfg(any(target_os = "android", test))]
+#[cfg(test)]
 use crate::KeyEvent;
 use crate::{ColorScheme, TouchPhase};
 
@@ -31,7 +31,7 @@ use super::host::ViewBridge;
 #[cfg(target_os = "android")]
 use super::ime_window::{self, ImeEdit, ImeWindow, WindowSync};
 #[cfg(target_os = "android")]
-use super::input::{self, TextInputAction};
+use super::input::{self, MappedKey, TextInputAction};
 #[cfg(target_os = "android")]
 use super::picker::{self, PickAnswer, PickStep};
 #[cfg(target_os = "android")]
@@ -86,9 +86,12 @@ pub(super) trait AndroidPage {
         x: f32,
         y: f32,
         time_secs: f64,
+        telemetry: crate::el::PointerTelemetry,
         env: StackEnv,
         wake: &Waker,
     );
+    fn pointer_hover(&mut self, x: f32, y: f32, telemetry: crate::el::PointerTelemetry, env: StackEnv, wake: &Waker);
+    fn pointer_leave(&mut self);
     #[cfg(target_os = "android")]
     fn take_haptics(&mut self) -> Vec<Haptic>;
     #[cfg(target_os = "android")]
@@ -115,7 +118,7 @@ pub(super) trait AndroidPage {
     #[cfg(target_os = "android")]
     fn ime_window(&self) -> &ImeWindow;
     #[cfg(target_os = "android")]
-    fn key_up(&mut self, ev: KeyEvent, env: StackEnv, wake: &Waker) -> bool;
+    fn key_up(&mut self, mapped: MappedKey, env: StackEnv, wake: &Waker) -> bool;
     #[cfg(target_os = "android")]
     fn finish_composition(&mut self);
     #[cfg(target_os = "android")]
@@ -266,7 +269,7 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
             || rt.core().frame.compositor_redraw_requested();
         let mut consumed = false;
         rt.with_driver(&mut |core, app| {
-            if core.commit.commits == 0 {
+            if core.commit_generation() == 0 {
                 core.frame(app, 0.0);
             }
             consumed = super::machine::dispatch_back_escape_core(core, app);
@@ -321,14 +324,30 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         x: f32,
         y: f32,
         time_secs: f64,
+        telemetry: crate::el::PointerTelemetry,
         env: StackEnv,
         wake: &Waker,
     ) {
         self.ensure_runtime(env, wake);
         if let Some(rt) = &mut self.rt {
             rt.with_driver(&mut |core, app| {
-                core.touch(app, id, phase, x, y, time_secs);
+                core.dispatch_platform_pointer(app, id, phase, x, y, time_secs, telemetry);
             });
+        }
+    }
+
+    fn pointer_hover(&mut self, x: f32, y: f32, telemetry: crate::el::PointerTelemetry, env: StackEnv, wake: &Waker) {
+        self.ensure_runtime(env, wake);
+        if let Some(rt) = &mut self.rt {
+            rt.with_driver(&mut |core, app| {
+                let _ = core.dispatch_platform_hover(app, x, y, telemetry);
+            });
+        }
+    }
+
+    fn pointer_leave(&mut self) {
+        if let Some(rt) = &mut self.rt {
+            rt.core_mut().pointer_leave();
         }
     }
 
@@ -403,7 +422,14 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         let Some(rt) = &mut self.rt else {
             return false;
         };
-        input::apply_text_input(rt.core_mut(), action)
+        let mut action = Some(action);
+        let mut accepted = false;
+        rt.with_driver(&mut |core, app| {
+            if let Some(action) = action.take() {
+                accepted = input::apply_text_input_with_driver(core, app, action);
+            }
+        });
+        accepted
     }
 
     #[cfg(target_os = "android")]
@@ -421,16 +447,16 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
     }
 
     #[cfg(target_os = "android")]
-    fn key_up(&mut self, ev: KeyEvent, env: StackEnv, wake: &Waker) -> bool {
+    fn key_up(&mut self, mapped: MappedKey, env: StackEnv, wake: &Waker) -> bool {
         self.ensure_runtime(env, wake);
         let Some(rt) = &mut self.rt else {
             return false;
         };
-        let mut ev = Some(ev);
+        let mut mapped = Some(mapped);
         let mut took = false;
         rt.with_driver(&mut |core, app| {
-            if let Some(ev) = ev.take() {
-                took = core.key_up(app, ev);
+            if let Some(mapped) = mapped.take() {
+                took = input::apply_key_up(core, app, mapped);
             }
         });
         took
@@ -619,7 +645,7 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         };
         let mut tapped = false;
         rt.with_driver(&mut |core, app| {
-            if core.commit.commits == 0 {
+            if core.commit_generation() == 0 {
                 core.frame(app, 0.0);
             }
             if let Some((x, y)) = core.find(element_key) {
@@ -638,7 +664,7 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         if let Some(rt) = &mut self.rt {
             let mut ev = Some(ev);
             rt.with_driver(&mut |core, app| {
-                if core.commit.commits == 0 {
+                if core.commit_generation() == 0 {
                     core.frame(app, 0.0);
                 }
                 if let Some(ev) = ev.take() {

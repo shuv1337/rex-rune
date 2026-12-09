@@ -4,7 +4,7 @@ use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene as CpuScene, Target as
 use crate::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
 use crate::runtime::AnimSource;
 use crate::window::damage::{Damage, GlyphAtlas, Plan};
-use crate::{Color, Cx, El, ElementShader, Env, Live, Runtime, ShaderSpec, ShaderUniforms, el};
+use crate::{Color, Cx, El, ElementShader, Env, Live, Runtime, ShaderSpec, ShaderUniforms, Tx, el};
 
 const INVERT_WGSL: &str = r#"
 @fragment
@@ -111,7 +111,7 @@ fn live_uniforms_update_without_view_rebuild() {
         el().size(40.0, 30.0)
             .fill(Color::WHITE)
             .shader(shader)
-            .on_press_tx(|s: &mut State, tx| {
+            .on_press(|s: &mut State, tx: &mut Tx| {
                 s.mix.set(0.8);
                 s.tint.set([0.2, 0.6, 0.9, 1.0]);
                 tx.live_only();
@@ -155,14 +155,14 @@ fn clock_is_opt_in_and_sleeps_when_static_or_hidden() {
     let mut rt_static = Runtime::new((), view_static, (64.0, 64.0), Env::new(true, 1.0));
     assert!(!rt_static.frame(0.1), "static shader must let the window go idle");
     assert_eq!(rt_static.core().element_shaders()[0].time, 0.0);
-    assert_eq!(rt_static.core().motion.anim_sources() & AnimSource::SHADER_CLOCK, 0);
+    assert_eq!(rt_static.core().anim_sources() & AnimSource::SHADER_CLOCK, 0);
 
     fn view_clock(_: &(), _: &mut Cx<()>) -> El {
         el().size(32.0, 32.0).fill(Color::WHITE).shader(ElementShader::new(CLOCK_RED_WGSL).with_clock())
     }
     let mut rt_clock = Runtime::new((), view_clock, (64.0, 64.0), Env::new(true, 1.0));
     assert!(rt_clock.frame(0.25), "opt-in clock shader keeps animating while visible");
-    assert_ne!(rt_clock.core().motion.anim_sources() & AnimSource::SHADER_CLOCK, 0);
+    assert_ne!(rt_clock.core().anim_sources() & AnimSource::SHADER_CLOCK, 0);
     let t0 = rt_clock.core().element_shaders()[0].time;
     assert!((t0 - 0.25).abs() < 1e-4, "expected time ~0.25, got {t0}");
     assert!(rt_clock.frame(0.5));
@@ -192,21 +192,23 @@ fn damage_plan_tracks_shader_uniform_changes_within_bounds() {
 
     rt.frame(0.0);
     let atlas = GlyphAtlas::of(&rt.text.atlas);
-    let _ = damage.plan_with(&rt.instances, size, clear, 1, atlas, true, false);
+    let _ = damage.plan_with(None, &rt.instances, size, clear, 1, atlas, true, false);
+    let prev = rt.instances.clone();
 
     // Unchanged frame -> zero damage (minimal 1x1 keepalive rect).
     rt.frame(0.0);
     let atlas = GlyphAtlas::of(&rt.text.atlas);
     assert_eq!(
-        damage.plan_with(&rt.instances, size, clear, 1, atlas, true, false),
+        damage.plan_with(Some(&prev), &rt.instances, size, clear, 1, atlas, true, false),
         Plan::Part { draw: vec![[0, 0, 1, 1]], present: vec![[0, 0, 1, 1]] }
     );
+    let prev = rt.instances.clone();
 
     // Mutating Live uniform -> partial damage covering the 20x20 shaded rect at (10, 10).
     rt.state.set(0.5);
     rt.frame(1.0 / 60.0);
     let atlas = GlyphAtlas::of(&rt.text.atlas);
-    match damage.plan_with(&rt.instances, size, clear, 1, atlas, true, false) {
+    match damage.plan_with(Some(&prev), &rt.instances, size, clear, 1, atlas, true, false) {
         Plan::Part { draw, .. } => {
             // Damage::plan pads instance bounds by 2 px for antialiasing.
             assert_eq!(draw, vec![[8, 8, 24, 24]], "expected partial damage on shaded element only");
@@ -503,9 +505,10 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
     // Frame 1: left child is red, so the shifted right half at (48, 16) renders red.
     rt.frame(0.0);
     assert!(matches!(
-        damage.plan_with(&rt.instances, size, clear, 1, GlyphAtlas::of(&rt.text.atlas), true, false),
+        damage.plan_with(renderer.last_instances(), &rt.instances, size, clear, 1, GlyphAtlas::of(&rt.text.atlas), true, false),
         Plan::All(_),
     ));
+    let prev = rt.instances.clone();
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
     assert!(!renderer.layers.in_place(), "active El::shader layer must not report in_place");
     assert_eq!(renderer.redraws_in_place(false), Err("layer"));
@@ -523,7 +526,7 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
     rt.settle_all();
     rt.frame(1.0 / 60.0);
     let Plan::Part { draw, .. } =
-        damage.plan_with(&rt.instances, size, clear, 1, GlyphAtlas::of(&rt.text.atlas), true, false)
+        damage.plan_with(Some(&prev), &rt.instances, size, clear, 1, GlyphAtlas::of(&rt.text.atlas), true, false)
     else {
         panic!("expected Damage::plan to isolate the small child update");
     };

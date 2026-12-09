@@ -18,9 +18,9 @@ pub(crate) mod promotion;
 pub mod android;
 #[cfg(all(test, not(target_os = "android")))]
 pub(crate) mod android;
-#[cfg(any(target_vendor = "apple", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", target_os = "android", desktop_embed))]
 pub mod embed;
-#[cfg(any(test, target_vendor = "apple", target_os = "android"))]
+#[cfg(any(test, target_vendor = "apple", target_os = "android", desktop_embed))]
 pub(crate) mod embed_frame;
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) mod gl_links;
@@ -78,6 +78,9 @@ pub(crate) mod win32_backdrop;
 #[cfg(all(test, not(target_os = "windows")))]
 #[path = "platform/win32/clicks.rs"]
 pub(crate) mod win32_clicks;
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "platform/win32/direct_manipulation.rs"]
+pub(crate) mod win32_direct_manipulation;
 #[cfg(all(test, not(target_os = "windows")))]
 #[path = "platform/win32/drop_target/session.rs"]
 pub(crate) mod win32_drop_target_session;

@@ -140,6 +140,11 @@ define_flags! {
         value: FlagValue::Required("OUT.png"),
         description: "render offscreen (no window) to a PNG at --at seconds",
     },
+    Plan => {
+        name: "--plan",
+        value: FlagValue::Required("FILE.json|-"),
+        description: "capture a JSON batch plan of playground snapshots in one process (- for stdin)",
+    },
     Scene => {
         name: "--scene",
         value: FlagValue::Required("NAME"),
@@ -248,6 +253,16 @@ define_flags! {
         name: "--theme",
         value: FlagValue::Required("dark|light"),
         description: "system appearance",
+    },
+    Prefer => {
+        name: "--prefer",
+        value: FlagValue::Required("LIST"),
+        description: "accessibility preferences: comma-separated reduce-motion, reduce-transparency, increase-contrast",
+    },
+    TextScale => {
+        name: "--text-scale",
+        value: FlagValue::Required("N"),
+        description: "system text-size scale factor (default 1.0, clamped to 0.25..=5.0)",
     },
     ScrollBars => {
         name: "--scroll-bars",

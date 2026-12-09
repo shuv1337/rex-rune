@@ -48,7 +48,7 @@ fn host_header(s: &Workspace, index: usize) -> El {
             .cursor(Cursor::Pointer)
             .preserve_focus_on_press(true)
             .tab_index(-1)
-            .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
+            .on_press(move |s: &mut Workspace, tx: &mut Tx| {
                 s.create_session(index, None, tx);
                 tx.blur();
             })
@@ -85,7 +85,7 @@ fn host_header(s: &Workspace, index: usize) -> El {
                 } else {
                     "Collapse host"
                 })
-                .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
+                .on_press(move |s: &mut Workspace, tx: &mut Tx| {
                     s.clear_focus_history_walk();
                     s.settings.hosts[index].collapsed = !s.settings.hosts[index].collapsed;
                     s.save();
@@ -109,7 +109,7 @@ fn host_header(s: &Workspace, index: usize) -> El {
                 .center_y()
                 .cursor(Cursor::Pointer)
                 .preserve_focus_on_press(true)
-                .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
+                .on_press(move |s: &mut Workspace, tx: &mut Tx| {
                     s.activate_host(index, tx);
                     tx.blur();
                 })
@@ -167,7 +167,7 @@ fn session_row(s: &Workspace, index: usize, id: &str, label: &str) -> El {
         .continuous_corners()
         .cursor(Cursor::Pointer)
         .preserve_focus_on_press(true)
-        .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
+        .on_press(move |s: &mut Workspace, tx: &mut Tx| {
             s.select(index, target.clone(), tx);
             tx.blur();
         })
@@ -322,7 +322,7 @@ fn window_row(
         .preserve_focus_on_press(true)
         .help_when_truncated(label.clone())
         .pointer_buttons([PointerButton::Middle])
-        .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
+        .on_press(move |s: &mut Workspace, tx: &mut Tx| {
             // Middle-click closes, behind the same confirmation as Close tab.
             if tx.button() == PointerButton::Middle {
                 if let Some(target) = s.tab_target(index, &target_session, &target_window) {
@@ -333,7 +333,7 @@ fn window_row(
                 tx.blur();
             }
         })
-        .on_double_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
+        .on_double_press(move |s: &mut Workspace, tx: &mut Tx| {
             if let Some(target) = s.tab_target(index, &rename_session, &rename_window) {
                 s.perform(Intent::Window(target, TabAction::Rename), tx);
             }
@@ -433,7 +433,7 @@ fn new_session(s: &Workspace, index: usize) -> El {
         .cursor(Cursor::Pointer)
         .preserve_focus_on_press(true)
         .tab_index(-1)
-        .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
+        .on_press(move |s: &mut Workspace, tx: &mut Tx| {
             s.perform(Intent::CreateOn(index, None), tx);
             tx.blur();
         })
@@ -466,7 +466,7 @@ fn session_search(s: &Workspace, width: f32) -> El {
             .hover(tint(0.08))
             .cursor(Cursor::Pointer)
             .preserve_focus_on_press(true)
-            .on_press_tx(|s: &mut Workspace, tx: &mut Tx| {
+            .on_press(|s: &mut Workspace, tx: &mut Tx| {
                 s.picker(true);
                 tx.blur();
             })
@@ -513,7 +513,7 @@ fn host_filter_button(s: &Workspace) -> El {
             .cursor(Cursor::Pointer)
             .preserve_focus_on_press(true)
             .tab_index(-1)
-            .on_press_tx(|s: &mut Workspace, tx: &mut Tx| s.open_host_filter(tx))
+            .on_press(|s: &mut Workspace, tx: &mut Tx| s.open_host_filter(tx))
             .child(glyph(
                 &FILTER,
                 16.,
@@ -610,7 +610,7 @@ pub fn sidebar(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
                         .cursor(Cursor::Pointer)
                         .preserve_focus_on_press(true)
                         .help(status)
-                        .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
+                        .on_press(move |s: &mut Workspace, tx: &mut Tx| {
                             s.clear_focus_history_walk();
                             s.send(index, HostCommand::Reconnect);
                             tx.blur();
@@ -735,7 +735,7 @@ pub fn sidebar(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
                     .hover(tint(0.06))
                     .cursor(Cursor::Pointer)
                     .preserve_focus_on_press(true)
-                    .on_press_tx(|s: &mut Workspace, tx: &mut Tx| s.perform(Intent::AddHost, tx))
+                    .on_press(|s: &mut Workspace, tx: &mut Tx| s.perform(Intent::AddHost, tx))
                     .child(glyph(&PLUS, 14., rgb(muted_on_rail())))
                     .child(text("Add host").font(ui(12.)).color(rgb(muted_on_rail()))),
             )

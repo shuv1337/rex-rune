@@ -77,7 +77,6 @@ pub(super) struct ScrollStep {
     next_drawn_y: f32,
     next_hold: PixelHold,
     next_drawn_x: f32,
-    next_snap_phase: SnapPhase,
     next_held: bool,
     moved_hand: bool,
     source_y: Option<crate::ScrollSource>,
@@ -123,15 +122,16 @@ fn bounds_outside_safe(b: [f32; 4], safe: [f32; 4], axes_x: bool, axes_y: bool) 
 #[inline]
 fn node_pointer_interactive(m: &Node) -> bool {
     m.vis.tracks_hover_paint()
+        || m.vis.tracks_hover_scale()
         || m.vis.tracks_press()
         || m.vis_flags.hit()
         || m.vis_flags.hover_group()
-        || m.window_drag != crate::el::WindowDrag::None
+        || m.window_drag() != crate::el::WindowDrag::None
         || m.focus.get().is_some_and(|f| f.enabled)
         || m.help.is_some()
         || m.vis.cold.get().is_some_and(|c| c.image_menu.is_some())
         || m.handlers.get().is_some_and(|h| h.cursor.is_some() || h.takes_hit())
-        || m.text.as_deref().is_some_and(|t| t.selectable || !t.cold.links.is_empty() || !t.cold.helps.is_empty())
+        || m.text_spec().is_some_and(|t| t.selectable || !t.cold.links.is_empty() || !t.cold.helps.is_empty())
 }
 
 impl ScrollSlot {
@@ -183,11 +183,11 @@ impl RuntimeCore {
         for &v in &lists.scrolls {
             let vn = &self.tree.nodes[v];
             let Some(sp) = vn.scroll else { continue };
-            if sp.stick_bottom || vn.virtual_list || vn.scroll_edges.fade != 0.0
+            if sp.stick_bottom || vn.virtual_list() || vn.scroll_edges.fade != 0.0
                 || vn.vis.clip.is_some_and(|f| f != [0.0; 4])
                 || !vn.vis.cutouts.is_empty() || vn.vis.effect.is_some()
                 || vn.vis.backdrop_blur > 0.0 || vn.vis_flags.cache()
-                || vn.vis.cold.get().is_some_and(|c| c.shader.is_some())
+                || vn.vis.cold.get().is_some_and(|c| c.shader.is_some() || c.mask.is_some() || c.motion_blur.is_some())
             {
                 continue;
             }
@@ -212,16 +212,18 @@ impl RuntimeCore {
             if vinh.scale != 1.0 || vinh.turn != 0 || vinh.in_cache() || vinh.skip_paint() || vinh.anchor_hidden()
                 || vcold.anchor != vcold.anchor_to || vcold.rounded.is_some() || vcold.blur != 0.0
                 || vcold.snap_layer != 0 || vcold.cover != [0.0; 2] || vcold.press_off_by != [0.0; 2]
+                || vcold.scroll_dy_err != 0.0 || vcold.scroll_rigid_err != 0.0 || vcold.snap_phase_err != 0.0
                 || vcold.snap_parent.is_some_and(|p| p.left_moving())
                 || vinh.paint_clip.iter().any(|e| e.abs() >= 1e6)
             {
                 continue;
             }
-            let (drawn_x, drawn_y) = (st.drawn_x, st.drawn.y());
+            let (drawn_x, drawn_y) = (st.drawn_x, st.drawn.y() as f32);
             if grid(drawn_y, s) != drawn_y || grid(drawn_x, s) != drawn_x { continue; }
             let max_mag = if pow2 { 65536.0 } else { 8192.0 };
             if vinh.dx.abs() >= max_mag || vinh.dy.abs() >= max_mag
                 || vinh.rigid[0].abs() >= max_mag || vinh.rigid[1].abs() >= max_mag
+                || st.offset.abs() >= f64::from(max_mag) || st.x.offset.abs() >= f64::from(max_mag)
             {
                 continue;
             }
@@ -260,10 +262,10 @@ impl RuntimeCore {
             let mut agg_flags = 0u16;
             for j in v + 1..end {
                 let (m, rec, sr) = (&self.tree.nodes[j], k.recs[j], k.shift[j]);
-                if m.scroll.is_some() || m.virtual_list || m.looping.is_some() || m.sticky.is_some()
+                if m.scroll.is_some() || m.virtual_list() || m.looping.is_some() || m.sticky.is_some()
                     || m.above.is_some() || m.matched.is_some() || m.vis_flags.raise() || m.input.is_some()
                     || !m.live.is_empty() || m.handlers.get().is_some_and(|h| h.drawn_rect.is_some())
-                    || (axes_x && m.text.as_deref().is_some_and(|t| t.cold.has_nowrap_line_layout()))
+                    || (axes_x && m.text_spec().is_some_and(|t| t.cold.has_nowrap_line_layout()))
                     || (has_active_tracks && store.is_animating(m.id, rune_motion::prop::OPACITY))
                     || self.paint.inh_scratch[j].snap_off() || !rec.keep
                 {
@@ -291,7 +293,7 @@ impl RuntimeCore {
                     } else {
                         rec.hits[1] > rec.hits[0] || rec.wheel[1] > rec.wheel[0] || rec.overlay[1] > rec.overlay[0] || rec.help[1] > rec.help[0] || rec.drop[1] > rec.drop[0]
                     };
-                    let transparent = !own_inst && !own_hit && m.text.is_none()
+                    let transparent = !own_inst && !own_hit && m.text().is_none()
                         && m.vis.clip.is_none() && m.vis.clip_radius.is_none() && m.vis.clip_corners.is_none()
                         && m.vis.opacity >= 1.0 && m.vis.layer_opacity >= 1.0
                         && !m.vis.tracks_hover_paint() && !m.vis_flags.hover_group()
@@ -302,7 +304,7 @@ impl RuntimeCore {
                         span_max_lo = [span_max_lo[0].max(d[0] * s), span_max_lo[1].max(d[1] * s)];
                         has_span = true;
                     } else {
-                        let b = if has_kids && m.text.is_none() { [d[0] * s - 2.0, d[1] * s - 2.0, (d[0] + d[2]) * s + 2.0, (d[1] + d[3]) * s + 2.0] } else { sr.bounds };
+                        let b = if has_kids && m.text().is_none() { [d[0] * s - 2.0, d[1] * s - 2.0, (d[0] + d[2]) * s + 2.0, (d[1] + d[3]) * s + 2.0] } else { sr.bounds };
                         vis_bounds = shift::union_bounds(vis_bounds, b);
                         has_vis_bounds = true;
                         if bounds_outside_safe(vis_bounds, safe, axes_x, axes_y) { ok = false; break; }
@@ -349,7 +351,7 @@ impl RuntimeCore {
             let check_inst = self.instances[inst_range.clone()].iter().enumerate()
                 .find(|(_, q)| q.params[1] != KIND_LAYER_END)
                 .map(|(off, q)| (inst_range.start + off, q.params[1], q.rect));
-            let parent_phase = vn.parent.map_or(0.0, |p| self.paint.inh_cold_of(&self.paint.inh_scratch[p]).snap_phase);
+            let parent_phase = vn.parent().map_or(0.0, |p| self.paint.inh_cold_of(&self.paint.inh_scratch[p]).snap_phase);
             recorded.push(ScrollSlot {
                 node: v, node_id: vn.id, end, inst: inst_range,
                 hits: hits_r, wheel: wheel_r, overlay: overlay_r, help: help_r, drop: drop_r,
@@ -416,7 +418,7 @@ impl RuntimeCore {
                         next_mode = next_mode.to_glide_with(nv, aim, direct);
                         moved_hand |= direct;
                         if (next_offset - before).abs() > 1e-6 {
-                            source_y = Some(if direct { crate::ScrollSource::Direct } else { crate::ScrollSource::Programmatic });
+                            source_y = Some(if direct { crate::ScrollSource::Direct } else if matches!(aim, GlideTo::Snap(_)) { crate::ScrollSource::Momentum } else { crate::ScrollSource::Programmatic });
                         }
                         y_moving = true;
                     }
@@ -448,11 +450,11 @@ impl RuntimeCore {
             }
             if !x_moving && !y_moving { return Err("motion: a scroll"); }
             let s = sl.s;
-            let (next_drawn_y, next_hold) = if axes_y { st.drawn.draw(next_offset as f32, next_offset as f32, false, s) } else { (st.drawn.y(), st.drawn) };
+            let (next_drawn_y64, next_hold) = if axes_y { st.drawn.draw(next_offset, next_offset, false, s) } else { (st.drawn.y(), st.drawn) };
+            let next_drawn_y = next_drawn_y64 as f32;
             let next_drawn_x = if axes_x { grid(next_x.shift() as f32, s) } else { st.drawn_x };
-            let mut next_snap_phase = st.snap_phase;
-            if next_snap_phase.needs_sample(commit_gen, false, s) { return Err("motion: a scroll"); }
-            let phase_px = next_snap_phase.step(SnapEvent::Still { drawn: next_drawn_y, exact: next_offset });
+            if st.snap_phase.needs_sample(commit_gen, false, s) { return Err("motion: a scroll"); }
+            let phase_px = st.snap_phase.current_phase();
             if crate::runtime::scroll::drawn::wrap_phase_px(f64::from(sl.parent_phase) + f64::from(phase_px)).to_bits() != sl.snap_phase.to_bits() {
                 return Err("motion: a scroll");
             }
@@ -489,7 +491,7 @@ impl RuntimeCore {
                 || (sl.off_min_hi[0].is_finite() && sl.off_min_hi[0] + tdpx <= sl.vis_vp[2] + SAFE_PAD)) { return Err("motion: a scroll"); }
             steps.push(ScrollStep {
                 slot_idx, next_offset, next_mode, next_x, next_drawn_y, next_hold, next_drawn_x,
-                next_snap_phase, next_held, moved_hand, source_y, source_x, ddx, ddy, total_ddx, total_ddy,
+                next_held, moved_hand, source_y, source_x, ddx, ddy, total_ddx, total_ddy,
                 step_x: target_snap[0] - sl.applied_snap[0], step_y: target_snap[1] - sl.applied_snap[1], target_snap,
             });
         }
@@ -524,10 +526,11 @@ impl RuntimeCore {
                     sl.viewport_paint_clip, sl.flags, sl.s, inval, sl.painted_base.take())
             };
             if let Some(st) = self.scroll.scrolls.get_mut(&node_id) {
-                (st.offset, st.mode, st.x, st.held, st.drawn, st.drawn_x, st.snap_phase) = (
+                (st.offset, st.mode, st.x, st.held, st.drawn, st.drawn_x) = (
                     step.next_offset, step.next_mode, step.next_x, step.next_held,
-                    step.next_hold, step.next_drawn_x, step.next_snap_phase,
+                    step.next_hold, step.next_drawn_x,
                 );
+                st.snap_phase.note_still(f64::from(step.next_drawn_y), step.next_offset);
                 if step.moved_hand { st.moved(); }
                 if let Some(src) = step.source_x { st.note_source(src); }
                 if let Some(src) = step.source_y { st.note_source(src); }
@@ -591,7 +594,7 @@ impl RuntimeCore {
                     }
                     if has_round || has_hover {
                         let m = &self.tree.nodes[j];
-                        let parent_cold = m.parent.map_or(0, |p| self.paint.inh_scratch[p].cold);
+                        let parent_cold = m.parent().map_or(0, |p| self.paint.inh_scratch[p].cold);
                         let mut cold = if h.cold == 0 { InhCold::DEFAULT } else { self.paint.inh_cold[h.cold as usize - 1] };
                         if has_hover {
                             if m.vis.tracks_hover_paint() || m.vis_flags.hover_group() {

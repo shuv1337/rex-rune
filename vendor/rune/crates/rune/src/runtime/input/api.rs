@@ -163,7 +163,7 @@ impl<S: 'static> Runtime<S> {
     pub fn wheel(&mut self, x: f32, y: f32, dy: f32) { self.core_mut().wheel(x, y, dy); }
     /// Whether whole mouse-wheel notches ease smoothly rather than jumping immediately
     /// (default `true`, configured by [`App::wheel_glide`](crate::App::wheel_glide) or
-    /// [`ConfiguredOverlay::wheel_glide`](crate::ConfiguredOverlay::wheel_glide)).
+    /// [`OverlaySpec::wheel_glide`](crate::OverlaySpec::wheel_glide)).
     #[inline(always)]
     pub fn wheel_glide(&self) -> bool { self.core().wheel_glide() }
     /// Turns mouse-wheel notch easing on or off for this runtime (default `true`).
@@ -171,7 +171,7 @@ impl<S: 'static> Runtime<S> {
     pub fn set_wheel_glide(&mut self, on: bool) { self.core_mut().set_wheel_glide(on); }
     /// Whether phased trackpad scroll gestures synthesize elastic edge rubber-band and release
     /// momentum coasting (configured by [`App::trackpad_momentum`](crate::App::trackpad_momentum),
-    /// [`ConfiguredOverlay::trackpad_momentum`](crate::ConfiguredOverlay::trackpad_momentum), or
+    /// [`OverlaySpec::trackpad_momentum`](crate::OverlaySpec::trackpad_momentum), or
     /// [`Tx::set_trackpad_momentum`](crate::Tx::set_trackpad_momentum); defaults to `true` on
     /// native Linux/BSD windows and overlays and `false` on macOS, Windows, web, and headless
     /// runtimes).
@@ -183,7 +183,7 @@ impl<S: 'static> Runtime<S> {
     /// Easing curve used for whole mouse-wheel notches when wheel glide is enabled
     /// (default [`WheelCurve::Chromium`], configured by
     /// [`App::wheel_curve`](crate::App::wheel_curve) or
-    /// [`ConfiguredOverlay::wheel_curve`](crate::ConfiguredOverlay::wheel_curve)).
+    /// [`OverlaySpec::wheel_curve`](crate::OverlaySpec::wheel_curve)).
     #[inline(always)]
     pub fn wheel_curve(&self) -> crate::WheelCurve { self.core().wheel_curve() }
     /// Sets the easing curve used for whole mouse-wheel notches on this runtime.
@@ -294,6 +294,14 @@ impl<S: 'static> Runtime<S> {
     /// currently following its content's bottom (`stick_bottom` pinned), as of the last frame.
     #[inline(always)]
     pub fn scroll_pinned(&self, key: &str) -> Option<bool> { self.core().scroll_pinned(key) }
+    /// Authoritative wide `f64` `(x, y)` scroll offset of the viewport keyed `key` (or the
+    /// nearest scroll viewport containing it), preserving precision past `2^24` points.
+    #[inline(always)]
+    pub fn scroll_offset_f64(&self, key: &str) -> Option<(f64, f64)> { self.core().scroll_offset_f64(key) }
+    /// Authoritative wide `f64` `(max_x, max_y)` scroll range of the viewport keyed `key` (or the
+    /// nearest scroll viewport containing it), preserving precision past `2^24` points.
+    #[inline(always)]
+    pub fn scroll_max_f64(&self, key: &str) -> Option<(f64, f64)> { self.core().scroll_max_f64(key) }
     /// Scrolls the focused element's enclosing vertical scroll container (or, when no focused
     /// ancestor is scrolled down, the largest visible scrolled-down vertical scroll container)
     /// back to `y = 0`, gliding smoothly unless reduced motion is active (such as an iOS

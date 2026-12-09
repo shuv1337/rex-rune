@@ -5,6 +5,7 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.PixelFormat
 import android.graphics.Rect
@@ -17,6 +18,7 @@ import android.provider.OpenableColumns
 import android.text.InputType
 import android.util.SparseArray
 import android.view.Choreographer
+import android.view.Display
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
@@ -54,6 +56,7 @@ open class RuneView(
     private val mainHandler = Handler(Looper.getMainLooper())
     private var frameScheduled = false
     private var surfaceTranslucent = false
+    private var votedRefreshHz: Float = 0f
     private var imeEnabled = false
     private var imeInputType: Int = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
     private var imeOptions: Int = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
@@ -156,6 +159,7 @@ open class RuneView(
             dispatchInsets(insets)
         }
         nativeInit()
+        syncTouchControls()
         syncLongPressTimeout()
         syncSystemAppearance()
     }
@@ -176,6 +180,7 @@ open class RuneView(
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        syncTouchControls(newConfig)
         syncSystemAppearance()
     }
 
@@ -609,6 +614,17 @@ open class RuneView(
         return mask == Configuration.UI_MODE_NIGHT_YES
     }
 
+    private fun hasTouchControls(config: Configuration = resources.configuration): Boolean {
+        val isTv = (config.uiMode and Configuration.UI_MODE_TYPE_MASK) == Configuration.UI_MODE_TYPE_TELEVISION
+        if (isTv) return false
+        return context.packageManager.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
+            || config.touchscreen != Configuration.TOUCHSCREEN_NOTOUCH
+    }
+
+    private fun syncTouchControls(config: Configuration = resources.configuration) {
+        nativeTouchControls(hasTouchControls(config))
+    }
+
     private fun syncLongPressTimeout() {
         nativeLongPressTimeout(ViewConfiguration.getLongPressTimeout())
     }
@@ -700,6 +716,58 @@ open class RuneView(
         return true
     }
 
+    private fun emitPointerSample(
+        action: Int,
+        flags: Int,
+        event: MotionEvent,
+        pointerIndex: Int,
+        x: Float,
+        y: Float,
+        timeMs: Long,
+        historyIndex: Int = -1,
+    ) {
+        val pressure = if (historyIndex >= 0) {
+            event.getHistoricalPressure(pointerIndex, historyIndex)
+        } else {
+            event.getPressure(pointerIndex)
+        }
+        val tilt = if (historyIndex >= 0) {
+            event.getHistoricalAxisValue(MotionEvent.AXIS_TILT, pointerIndex, historyIndex)
+        } else {
+            event.getAxisValue(MotionEvent.AXIS_TILT, pointerIndex)
+        }
+        val orientation = if (historyIndex >= 0) {
+            event.getHistoricalOrientation(pointerIndex, historyIndex)
+        } else {
+            event.getOrientation(pointerIndex)
+        }
+        val major = if (historyIndex >= 0) {
+            event.getHistoricalTouchMajor(pointerIndex, historyIndex)
+        } else {
+            event.getTouchMajor(pointerIndex)
+        }
+        val minor = if (historyIndex >= 0) {
+            event.getHistoricalTouchMinor(pointerIndex, historyIndex)
+        } else {
+            event.getTouchMinor(pointerIndex)
+        }
+        nativeTouch(
+            action,
+            flags,
+            event.getPointerId(pointerIndex),
+            event.getToolType(pointerIndex),
+            event.buttonState,
+            x,
+            y,
+            pressure,
+            tilt,
+            orientation,
+            major,
+            minor,
+            timeMs,
+        )
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val action = event.actionMasked
         val flags = event.flags
@@ -707,27 +775,13 @@ open class RuneView(
         when (action) {
             MotionEvent.ACTION_DOWN -> {
                 if (count <= 0) return false
-                nativeTouch(
-                    action,
-                    flags,
-                    event.getPointerId(0),
-                    event.getX(0),
-                    event.getY(0),
-                    event.eventTime,
-                )
+                emitPointerSample(action, flags, event, 0, event.getX(0), event.getY(0), event.eventTime)
                 return true
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
                 val idx = event.actionIndex
                 if (idx !in 0 until count) return false
-                nativeTouch(
-                    action,
-                    flags,
-                    event.getPointerId(idx),
-                    event.getX(idx),
-                    event.getY(idx),
-                    event.eventTime,
-                )
+                emitPointerSample(action, flags, event, idx, event.getX(idx), event.getY(idx), event.eventTime)
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
@@ -735,52 +789,33 @@ open class RuneView(
                 for (h in 0 until history) {
                     val t = event.getHistoricalEventTime(h)
                     for (p in 0 until count) {
-                        nativeTouch(
+                        emitPointerSample(
                             MotionEvent.ACTION_MOVE,
                             flags,
-                            event.getPointerId(p),
+                            event,
+                            p,
                             event.getHistoricalX(p, h),
                             event.getHistoricalY(p, h),
                             t,
+                            h,
                         )
                     }
                 }
                 val t = event.eventTime
                 for (p in 0 until count) {
-                    nativeTouch(
-                        MotionEvent.ACTION_MOVE,
-                        flags,
-                        event.getPointerId(p),
-                        event.getX(p),
-                        event.getY(p),
-                        t,
-                    )
+                    emitPointerSample(MotionEvent.ACTION_MOVE, flags, event, p, event.getX(p), event.getY(p), t)
                 }
                 return true
             }
             MotionEvent.ACTION_POINTER_UP -> {
                 val idx = event.actionIndex
                 if (idx !in 0 until count) return false
-                nativeTouch(
-                    action,
-                    flags,
-                    event.getPointerId(idx),
-                    event.getX(idx),
-                    event.getY(idx),
-                    event.eventTime,
-                )
+                emitPointerSample(action, flags, event, idx, event.getX(idx), event.getY(idx), event.eventTime)
                 return true
             }
             MotionEvent.ACTION_UP -> {
                 if (count <= 0) return false
-                nativeTouch(
-                    action,
-                    flags,
-                    event.getPointerId(0),
-                    event.getX(0),
-                    event.getY(0),
-                    event.eventTime,
-                )
+                emitPointerSample(action, flags, event, 0, event.getX(0), event.getY(0), event.eventTime)
                 if ((flags and FLAG_CANCELED) == 0) {
                     performClick()
                 }
@@ -789,14 +824,7 @@ open class RuneView(
             MotionEvent.ACTION_CANCEL -> {
                 val t = event.eventTime
                 for (p in 0 until count) {
-                    nativeTouch(
-                        MotionEvent.ACTION_CANCEL,
-                        flags,
-                        event.getPointerId(p),
-                        event.getX(p),
-                        event.getY(p),
-                        t,
-                    )
+                    emitPointerSample(MotionEvent.ACTION_CANCEL, flags, event, p, event.getX(p), event.getY(p), t)
                 }
                 return true
             }
@@ -804,7 +832,103 @@ open class RuneView(
         }
     }
 
+    override fun onHoverEvent(event: MotionEvent): Boolean {
+        val action = event.actionMasked
+        if (event.pointerCount <= 0) return super.onHoverEvent(event)
+        val tool = event.getToolType(0)
+        if (tool != MotionEvent.TOOL_TYPE_STYLUS &&
+            tool != MotionEvent.TOOL_TYPE_ERASER &&
+            tool != MotionEvent.TOOL_TYPE_MOUSE
+        ) {
+            return super.onHoverEvent(event)
+        }
+        return when (action) {
+            MotionEvent.ACTION_HOVER_ENTER,
+            MotionEvent.ACTION_HOVER_MOVE,
+            MotionEvent.ACTION_HOVER_EXIT -> {
+                emitPointerSample(action, event.flags, event, 0, event.getX(0), event.getY(0), event.eventTime)
+                true
+            }
+            else -> super.onHoverEvent(event)
+        }
+    }
+
+    private fun activeDisplay(): Display? {
+        val viewDisplay = display
+        if (viewDisplay != null) return viewDisplay
+        if (Build.VERSION.SDK_INT >= 30) {
+            return try {
+                context.display
+            } catch (_: Throwable) {
+                null
+            }
+        }
+        return null
+    }
+
+    private fun maxDisplayRefreshHz(): Float {
+        val d = activeDisplay() ?: return 0f
+        val fallback = d.refreshRate
+        var best = if (fallback.isFinite() && fallback > 0f) fallback else 0f
+        try {
+            val current = d.mode
+            val w = current.physicalWidth
+            val h = current.physicalHeight
+            for (mode in d.supportedModes) {
+                if (mode.physicalWidth == w && mode.physicalHeight == h) {
+                    val hz = mode.refreshRate
+                    if (hz.isFinite() && hz > best) {
+                        best = hz
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            // Fall back to Display.getRefreshRate() when a virtual display omits mode lists.
+        }
+        return best
+    }
+
+    private fun applySurfaceFrameRate(surface: Surface?, hz: Float) {
+        if (Build.VERSION.SDK_INT < 30) return
+        if (surface == null || !surface.isValid) {
+            if (hz == 0f) votedRefreshHz = 0f
+            return
+        }
+        if (votedRefreshHz == hz) return
+        try {
+            if (Build.VERSION.SDK_INT >= 31) {
+                surface.setFrameRate(
+                    hz,
+                    Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                    Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
+                )
+            } else {
+                surface.setFrameRate(hz, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+            }
+            votedRefreshHz = hz
+        } catch (_: Throwable) {
+            // Ignore environments or mock surfaces that refuse frame-rate votes.
+        }
+    }
+
+    private fun voteHighRefreshRate(surface: Surface?) {
+        if (Build.VERSION.SDK_INT < 30) return
+        val targetHz = maxDisplayRefreshHz()
+        if (targetHz > BASE_REFRESH_HZ) {
+            applySurfaceFrameRate(surface, targetHz)
+        } else {
+            clearRefreshRateVote(surface)
+        }
+    }
+
+    private fun clearRefreshRateVote(surface: Surface?) {
+        if (votedRefreshHz <= 0f) return
+        applySurfaceFrameRate(surface, 0f)
+    }
+
     override fun surfaceCreated(holder: SurfaceHolder) {
+        votedRefreshHz = 0f
+        voteHighRefreshRate(holder.surface)
         val frame = holder.surfaceFrame
         val w = if (frame.width() > 0) frame.width() else width
         val h = if (frame.height() > 0) frame.height() else height
@@ -812,10 +936,12 @@ open class RuneView(
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        voteHighRefreshRate(holder.surface)
         nativeSurfaceChanged(width, height, density())
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
+        votedRefreshHz = 0f
         selectionOverlay.dismissAll()
         cancelFrame()
         nativeSurfaceDestroyed()
@@ -887,7 +1013,7 @@ open class RuneView(
 
     /**
      * Called by Rust (UI thread) when the active window requests a translucent surface
-     * (`WindowOptions { transparent: true, .. }`) or returns to an opaque one.
+     * (`WindowOptions::default().transparent(true)`) or returns to an opaque one.
      *
      * Sets the [SurfaceHolder] buffer format to [PixelFormat.TRANSLUCENT] (or back to
      * [PixelFormat.OPAQUE]) so SurfaceFlinger composites per-pixel alpha from the GPU swapchain.
@@ -1144,12 +1270,14 @@ open class RuneView(
     }
 
     fun onResume() {
+        voteHighRefreshRate(holder.surface)
         syncLongPressTimeout()
         syncSystemAppearance()
         nativeResume()
     }
 
     fun onPause() {
+        clearRefreshRateVote(holder.surface)
         selectionOverlay.dismissAll()
         cancelFrame()
         nativePause()
@@ -1243,10 +1371,18 @@ open class RuneView(
         action: Int,
         flags: Int,
         pointerId: Int,
+        toolType: Int,
+        buttonState: Int,
         xPx: Float,
         yPx: Float,
+        pressure: Float,
+        tiltRad: Float,
+        orientationRad: Float,
+        touchMajorPx: Float,
+        touchMinorPx: Float,
         timeMs: Long,
     )
+    private external fun nativeTouchControls(touch: Boolean)
     private external fun nativeLongPressTimeout(timeoutMs: Int)
     private external fun nativeWake()
     private external fun nativeDestroy()
@@ -1314,6 +1450,8 @@ open class RuneView(
     private external fun nativeSelectionToolbarAction(action: Int)
 
     private companion object {
+        /** Refresh-rate floor above standard 60 Hz panels (accounts for 60.02 Hz reports). */
+        private const val BASE_REFRESH_HZ: Float = 60.5f
         /** API 33+ MotionEvent.FLAG_CANCELED, safe to mask on API 26+. */
         private const val FLAG_CANCELED: Int = 0x20
         private const val FLAG_SCREEN_READER_FOCUSABLE = 1 shl 0

@@ -161,19 +161,17 @@ impl FrameHost for WindowFrame<'_> {
         let app_wake_pending = self.host.app_woken.is_pending();
         if untouched && app_wake_pending { self.state.profile.set_loop_why_if_none("an app wake on its way"); }
         #[cfg(target_os = "macos")]
-        let native_blocking = macos_native_blocking(self.state.shown.is_some(), l.native.materials.requires_sync());
+        let native_blocking = macos_native_blocking(self.state.shown.is_some(), l.native.materials.requires_sync() || l.native.native_views.requires_sync());
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         let native_blocking = l.native.materials.native();
         #[cfg(not(any(target_os = "macos", all(target_os = "windows", feature = "windows-system-material"))))]
         let native_blocking = false;
+        let window_frame_pending = super::super::opacity::motion_pending(self.host.app.rt(), &self.host.opacity);
+        let frame_moving = super::super::opacity::motion_moving(&self.host.frame_move, &self.host.opacity);
         self.state.only_loops = crate::window::surface::LoopGate {
-            untouched,
-            app_wake_pending,
-            hidden,
-            live_resize,
+            untouched, app_wake_pending, hidden, live_resize,
             tracing: self.host.trace.is_some() || self.host.args.trace.is_some(),
-            window_frame_pending: self.host.app.rt().host.window_frame.is_some(),
-            frame_moving: FrameMove::moving(&self.host.frame_move),
+            window_frame_pending, frame_moving,
             compositor_animating: self.host.app.compositor_animating(),
             native_blocking,
         }
@@ -184,7 +182,7 @@ impl FrameHost for WindowFrame<'_> {
             && !self.host.app.compositor_draws_own()
             && self.host.trace.is_none() && self.host.args.trace.is_none()
             && self.host.app.rt().live_visible()
-            && self.host.app.rt().host.window_frame.is_none() && !FrameMove::moving(&self.host.frame_move)
+            && !window_frame_pending && !frame_moving
             && !self.host.app.rt().has_pending_frame_captures()
             && !self.host.app.rt().has_pending_after_presented()
             && renderer.srgb_blend() == self.host.app.rt().srgb_blend();
@@ -275,6 +273,8 @@ impl FrameHost for WindowFrame<'_> {
 
     fn is_unchanged(&mut self, info: &StepInfo) -> bool {
         let (Some(l), Some((_, renderer))) = (self.host.win.as_ref(), self.host.gpu.as_ref()) else { return false };
+        #[cfg(x11)]
+        if l.has_pending_surface_resize() { return false; }
         #[cfg(target_os = "windows")]
         if l.native.video_layers.needs_frame() { return false; }
         let now = self.state.now.unwrap_or_else(crate::time::now);
@@ -335,29 +335,8 @@ impl FrameHost for WindowFrame<'_> {
     fn acquire(&mut self) -> Acquire<wgpu::SurfaceTexture> {
         if self.host.poll_gpu_loss() { return Acquire::Missed(Missed::Unconfigured); }
         self.state.profile.mark_start();
-        let (Some(l), Some((gpu, _))) = (self.host.win.as_mut(), self.host.gpu.as_ref()) else {
-            return Acquire::Missed(Missed::Unconfigured);
-        };
-        let inner = l.window.inner_size();
-        match prepare_window_acquire(
-            l.minimized(),
-            (inner.width, inner.height),
-            (l.config.width, l.config.height),
-            l.surface_ok,
-            crate::window::surface::max_surface_dim(Some(gpu)),
-        ) {
-            AcquirePrep::SkipOccluded => {
-                self.host.meter.skipped();
-                return Acquire::Missed(Missed::Occluded);
-            }
-            AcquirePrep::Reconfigure(width, height) => {
-                let _ = l.resize_surface(Some(gpu), winit::dpi::PhysicalSize::new(width, height), &mut self.host.meter);
-                if !l.surface_ok {
-                    self.host.meter.failed(Missed::Unconfigured);
-                    return Acquire::Missed(Missed::Unconfigured);
-                }
-            }
-            AcquirePrep::Ready => {}
+        if let Err(missed) = self.prepare_surface_for_acquire() {
+            return Acquire::Missed(missed);
         }
         #[cfg(target_os = "macos")]
         if !self.prepare_macos_acquire() { return Acquire::Missed(Missed::Unconfigured); }
@@ -411,11 +390,12 @@ impl FrameHost for WindowFrame<'_> {
         let frame_time = self.state.target.unwrap_or(now);
         #[cfg(target_os = "macos")]
         { self.state.frame_time = Some(frame_time); }
-        self.host.app.rt_mut().host.window_resting = !FrameMove::moving(&self.host.frame_move) && self.host.app.rt().host.window_frame.is_none();
+        let resting = !self.host.window_motion_moving() && !self.host.window_motion_pending(); self.host.app.rt_mut().host.window_resting = resting;
         crate::marks::mark_once(&FIRST_BUILD, "frame.first.build");
         if self.state.hidden && self.host.win.as_ref().is_some_and(|l| l.first_frame.settles()) {
             self.host.app.rt_mut().settle_reveal();
         }
+        if self.host.flush_edr_for_frame() { self.state.only_loops = false; }
         let stepped = if self.state.only_loops && !self.host.inspect.virtual_clock_enabled() { loop_step(&mut self.host.clock, self.host.app.rt_mut(), frame_time) } else { Err("") };
         if let Err(why) = stepped && !why.is_empty() { self.state.profile.set_loop_why(why); }
         let (animating, dt) = if self.state.hidden {
@@ -438,6 +418,7 @@ impl FrameHost for WindowFrame<'_> {
         self.state.profile.take_loop_check(self.host.app.rt_mut());
         let _ = self.host.app.rt_mut().take_urgent_frame();
         let _ = self.host.app.rt_mut().take_hold_frame();
+        self.host.ensure_edr_observer();
         let _ = self.host.poll_gpu_loss();
         StepInfo { runtime_animating: animating, animating, dt, update_ms: 0.0, presents_at: self.state.target }
     }
@@ -459,9 +440,13 @@ impl FrameHost for WindowFrame<'_> {
         if !self.state.materials_checked {
             self.state.materials_checked = true;
             let (draws, scale) = crate::system_material::present_draws(self.host.app.rt());
+            let (nv_draws, _) = crate::native_view::present_draws(self.host.app.rt());
             let transparent = self.host.app.rt().transparent;
             if let Some(l) = self.host.win.as_mut()
-                && l.surface.as_ref().is_some_and(|surface| l.native.materials.update_draws(transparent, draws, scale, &l.window, surface))
+                && l.surface.as_ref().is_some_and(|surface| {
+                    l.native.materials.update_draws(transparent, draws, scale, &l.window, surface)
+                        | l.native.native_views.update_draws(nv_draws, scale, &l.window, surface)
+                })
             {
                 return PostStepCheck::Reacquire(ReacquireReason::NativeMaterials);
             }
@@ -732,6 +717,7 @@ impl FrameHost for WindowFrame<'_> {
         if record_trace_frame(self.host, now, submitted, self.state.target, trace_drawable) {
             return;
         }
+        let window_moving = self.host.window_motion_moving();
         let Some(l) = self.host.win.as_mut() else { return };
         // A poll asking for the next frame (`wake_after(Duration::ZERO)`) keeps a running display
         // link going; without one its timer waits a frame in `wake_deadline`.
@@ -742,7 +728,7 @@ impl FrameHost for WindowFrame<'_> {
             &mut l.presented,
             self.host.app.rt(),
             &l.config,
-            info.animating || FrameMove::moving(&self.host.frame_move),
+            info.animating || window_moving,
             next_tick,
             rests,
             self.host.app.compositor_draws_own(),
@@ -771,12 +757,10 @@ impl FrameHost for WindowFrame<'_> {
         // A frame change this frame's commit asked for starts with the layout springs it
         // started, which have shown a step unless they held for the window; the next frame
         // moves it. While the user drags the edge, it waits until they let go.
-        #[cfg(target_os = "macos")]
-        if !self.state.hidden && !self.state.live_resize && self.host.app.rt().host.window_frame.is_some() {
-            let frame_time = self.state.frame_time.unwrap_or(now);
-            let shown = if self.host.app.rt_mut().host.fit.take_held() { 0.0 } else { crate::frame::clock::RESUME_STEP };
-            let start = self.host.frame_secs(frame_time) - shown;
-            self.host.take_frame_request(start, true);
+        if !self.state.hidden && !self.state.live_resize {
+            #[cfg(target_os = "macos")] let frame_time = self.state.frame_time.unwrap_or(now);
+            #[cfg(not(target_os = "macos"))] let frame_time = self.state.target.unwrap_or(now);
+            self.host.latch_post_frame_requests(frame_time);
         }
     }
 }

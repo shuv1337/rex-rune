@@ -412,13 +412,15 @@ impl AnyHost for OverlayHost {
                 core.native_mouse_wheel(app, delta, phase);
             }
             WindowEvent::PinchGesture { delta, phase, .. } if input_enabled => {
-                if host_events::magnify(app.rt_mut(), delta, host_events::gesture_phase(phase)) {
+                let (phase, cancelled) = host_events::gesture_step(phase);
+                if host_events::magnify(app.rt_mut(), delta, phase, cancelled) {
                     core.dirty = true;
                     core.release_frame_hold();
                 }
             }
             WindowEvent::RotationGesture { delta, phase, .. } if input_enabled => {
-                if host_events::rotate(app.rt_mut(), delta, host_events::gesture_phase(phase)) {
+                let (phase, cancelled) = host_events::gesture_step(phase);
+                if host_events::rotate(app.rt_mut(), delta, phase, cancelled) {
                     core.dirty = true;
                     core.release_frame_hold();
                 }
@@ -444,6 +446,7 @@ impl AnyHost for OverlayHost {
                 );
                 app.touch(&touch);
                 core.take_titlebar_action(app);
+                core.begin_drag_out(app.rt_mut());
                 if matches!(touch.phase, winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled) {
                     core.position_owner.step(input::PositionEvent::LeftReleased);
                 }
@@ -478,8 +481,8 @@ impl AnyHost for OverlayHost {
                     && let Some(window) = core.live_window().cloned()
                     && let Some(text) = crate::platform::ime::take_direct_commit(&window)
                 {
-                    host_events::ime(app.rt_mut(), &window, &mut core.ime, winit::event::Ime::Commit(text));
-                    true
+                    let has_on_ime = app.has_on_ime();
+                    host_events::ime(app.rt_mut(), has_on_ime, &window, &mut core.ime, winit::event::Ime::Commit(text)).redraw
                 } else {
                     let suppress = core.ime.step_dead_key(&event);
                     app.keyboard(&event, core.mods, None, suppress)
@@ -494,10 +497,15 @@ impl AnyHost for OverlayHost {
             WindowEvent::Ime(ime) if core.options.keys.takes_keys() => {
                 let is_commit = matches!(ime, winit::event::Ime::Commit(_));
                 if let Some(window) = core.live_window().cloned() {
-                    host_events::ime(app.rt_mut(), &window, &mut core.ime, ime);
-                    core.dirty = true;
-                    if !(is_commit && core.dispatch_immediate_keyboard(app)) {
-                        core.release_frame_hold();
+                    let has_on_ime = app.has_on_ime();
+                    let outcome = host_events::ime(app.rt_mut(), has_on_ime, &window, &mut core.ime, ime);
+                    if outcome.redraw {
+                        core.dirty = true;
+                        if !(is_commit && core.dispatch_immediate_keyboard(app)) {
+                            core.release_frame_hold();
+                        }
+                    } else if outcome.sync_area && window.has_focus() {
+                        host_events::sync_ime(&window, app.rt_mut(), &mut core.ime, true);
                     }
                 }
             }
@@ -740,6 +748,7 @@ impl PendingOverlay for OverlayHost {
     fn set_gpu_loss_latch(&mut self, latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>) {
         OverlayHost::set_gpu_loss_latch(self, latch);
     }
+    fn into_overlay_host(self: Box<Self>) -> OverlayHost { *self }
     #[cfg(test)]
     fn font_smoothing(&self) -> crate::FontSmoothing {
         self.app.rt().font_smoothing()

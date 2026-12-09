@@ -15,16 +15,17 @@ pub(super) struct NativeWindow {
     pub(super) non_winit: AtomicBool,
     /// Logical scale bits published by non-winit hosts while shown (0 = unset/closed).
     pub(super) scale_bits: std::sync::atomic::AtomicU64,
+    pub(super) non_winit_placement: Mutex<Option<(crate::windows::WindowPlacement, (f32, f32))>>,
     /// Requested keep-awake state (`0` = unset, `1` = false, `2` = true).
     pub(super) keep_awake: std::sync::atomic::AtomicU8,
-    /// Whether pointer hit-testing is currently disabled (`WindowOptions::click_through` /
-    /// `WindowHandle::set_click_through`).
+    /// Whether pointer hit-testing is disabled (`set_click_through`).
     pub(super) click_through: AtomicBool,
-    /// Whether the window is currently concealed (`WindowHandle::set_concealed`): invisible and
-    /// transparent to pointer hit-testing while staying open, shown, and key.
+    /// Whether the window is concealed (`set_concealed`): invisible, click-through, still key.
     pub(super) concealed: AtomicBool,
-    #[cfg(target_os = "windows")]
-    pub(super) no_activate: AtomicBool,
+    /// Current window opacity XOR `1.0_f32.to_bits()` (`0` == `1.0`).
+    pub(super) opacity_xor: AtomicU32,
+    #[cfg(target_os = "windows")] pub(super) opacity_layered: AtomicBool,
+    #[cfg(target_os = "windows")] pub(super) no_activate: AtomicBool,
     #[cfg(target_os = "windows")]
     pub(super) tool_window: AtomicBool,
     #[cfg(target_os = "windows")]
@@ -67,8 +68,7 @@ pub(super) enum Route {
     /// `WindowHandle::activate` requests for a window that opens visibly at launch.
     #[cfg(not(target_arch = "wasm32"))]
     Bound { proxy: BoundSink, slot: usize, startup_token: Option<String> },
-    /// Non-winit host callback (Android page stack and host-side tests).
-    #[cfg(not(target_arch = "wasm32"))]
+    /// Non-winit host callback (Android page stack, web in-canvas windows, and host tests).
     Callback { send: Arc<dyn Fn(WakeEvent) + Send + Sync>, slot: usize },
     /// The window host finished or was rejected before starting; further requests are dropped.
     Closed,
@@ -139,33 +139,28 @@ impl WindowHandle {
 
     /// Routes requests to a non-winit host callback (Android page stack and host-side tests),
     /// draining requests queued before binding in order outside the route lock.
-    #[cfg(not(target_arch = "wasm32"))]
-    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "android", target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn bind_callback(&self, send: Arc<dyn Fn(WakeEvent) + Send + Sync>, slot: usize) {
         self.native.non_winit.store(true, Ordering::Release);
         let queued = {
             let mut route = crate::sync::lock_unpoisoned(&self.native.route);
             let queued = match &mut *route {
                 Route::Unbound { queued } => std::mem::take(queued),
-                Route::Bound { .. } | Route::Callback { .. } => Vec::new(),
+                #[cfg(not(target_arch = "wasm32"))]
+                Route::Bound { .. } => Vec::new(),
+                Route::Callback { .. } => Vec::new(),
                 Route::Closed => return,
             };
             *route = Route::Callback { send: Arc::clone(&send), slot };
             queued
         };
-        for request in queued {
-            send(request(slot));
-        }
+        for request in queued { send(request(slot)); }
     }
 
-    /// Publishes readiness for non-winit hosts (Android page stack).
-    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
-    pub(crate) fn set_ready(&self, ready: bool) {
-        self.native.ready.store(ready, Ordering::Release);
-    }
+    #[cfg_attr(not(any(target_os = "android", target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn set_ready(&self, ready: bool) { self.native.ready.store(ready, Ordering::Release); }
 
-    /// Publishes or clears the display scale for non-winit hosts (Android page stack).
-    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "android", target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn set_non_winit_scale(&self, scale: Option<f64>) {
         let bits = scale
             .filter(|s| s.is_finite() && *s > 0.0)
@@ -178,8 +173,8 @@ impl WindowHandle {
         let queued = match &mut *crate::sync::lock_unpoisoned(&self.native.route) {
             Route::Unbound { queued } => std::mem::take(queued),
             #[cfg(not(target_arch = "wasm32"))]
-            Route::Bound { .. } | Route::Callback { .. } => Vec::new(),
-            Route::Closed => Vec::new(),
+            Route::Bound { .. } => Vec::new(),
+            Route::Callback { .. } | Route::Closed => Vec::new(),
         };
         queued.into_iter().map(|request| request(0)).collect()
     }
@@ -215,10 +210,15 @@ impl WindowHandle {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let mut route = crate::sync::lock_unpoisoned(&self.native.route);
-            if let Route::Unbound { queued } = &mut *route {
-                queued.push(Box::new(request));
-            }
+            let (send, slot) = {
+                let mut route = crate::sync::lock_unpoisoned(&self.native.route);
+                match &mut *route {
+                    Route::Callback { send, slot } => (Arc::clone(send), *slot),
+                    Route::Unbound { queued } => { queued.push(Box::new(request)); return; }
+                    Route::Closed => return,
+                }
+            };
+            send(request(slot));
         }
     }
 
@@ -265,6 +265,10 @@ impl WindowHandle {
     #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
     pub(crate) fn native_window(&self) -> Option<Arc<Window>> {
         self.window().ok()
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(crate) fn wake_app(&self) {
+        self.send(WakeEvent::App);
     }
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_transient_outcome(&self, outcome: Option<crate::TransientOutcome>) {
@@ -322,7 +326,9 @@ impl WindowHandle {
     /// positions (use [`Self::display`] when you only need the window's current monitor). Call it
     /// on the UI thread.
     pub fn placement(&self) -> Option<crate::windows::WindowPlacement> {
-        let window = self.window().ok()?;
+        let Ok(window) = self.window() else {
+            return crate::sync::lock_unpoisoned(&self.native.non_winit_placement).as_ref().map(|(p, _)| *p);
+        };
         #[cfg(target_os = "macos")]
         let panel = crate::platform::macos::is_panel(&window);
         #[cfg(not(target_os = "macos"))]
@@ -352,15 +358,13 @@ impl WindowHandle {
             None
         }
     }
-    /// Shows `state` on the window's taskbar button: a progress bar and a count badge (see
-    /// [`crate::Taskbar`]). macOS shows the count on the Dock icon, summed over the app's windows
-    /// (the Dock has no progress bar of its own). Call it on the UI thread.
+    /// Shows `state` on the window's taskbar button or launcher icon (see [`crate::Taskbar`]):
+    /// Windows draws progress and badge per window, macOS sums counts on the Dock icon, and Linux
+    /// aggregates counts, progress, and urgency via `com.canonical.Unity.LauncherEntry`. UI thread.
     pub fn set_taskbar(&self, state: crate::Taskbar) {
-        #[cfg(target_os = "windows")]
-        if let Ok(window) = self.window() { crate::platform::win32::taskbar::set(&window, state); }
-        #[cfg(target_os = "macos")]
-        if let Ok(window) = self.window() { crate::platform::macos::dock_badge(&window, state.count()); }
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+        if let Ok(window) = self.window() { crate::taskbar::apply_to_window(&window, state); }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         let _ = state;
     }
     /// Requests (`true`) or clears (`false`) non-focus-stealing user attention without raising or
@@ -376,8 +380,12 @@ impl WindowHandle {
         let _ = on;
     }
     pub fn set_click_through(&self, click_through: bool) -> Result<(), String> {
+        if self.native.non_winit.load(Ordering::Acquire) && !self.is_closed() {
+            self.native.click_through.store(click_through, Ordering::Release);
+            return Ok(());
+        }
         let window = self.window()?;
-        let hittest = accepts_pointer_hittest(click_through, self.native.concealed.load(Ordering::Acquire));
+        let hittest = appearance::accepts_pointer_hittest_for(click_through, self.native.concealed.load(Ordering::Acquire), self.opacity());
         window.set_cursor_hittest(hittest).map_err(|e| e.to_string())?;
         self.native.click_through.store(click_through, Ordering::Release);
         self.reapply_win32_styles(&window);
@@ -401,20 +409,20 @@ impl WindowHandle {
         window.set_cursor_position(pos).map_err(|e| e.to_string())
     }
     #[cfg(target_os = "windows")]
-    fn reapply_win32_styles(&self, window: &Window) {
+    pub(super) fn reapply_win32_styles_base(&self, window: &Window) {
         if let Some(hwnd) = crate::platform::win32::hwnd(window) {
-            crate::platform::win32::apply_hwnd_styles(
-                hwnd,
-                self.native.no_activate.load(Ordering::Acquire),
-                self.native.tool_window.load(Ordering::Acquire),
-            );
+            crate::platform::win32::apply_hwnd_styles(hwnd, self.native.no_activate.load(Ordering::Acquire), self.native.tool_window.load(Ordering::Acquire));
             if self.native.skip_taskbar.load(Ordering::Acquire) {
                 let _ = crate::platform::win32::apply_hwnd_skip_taskbar(hwnd, true);
             }
         }
     }
     #[cfg(not(target_os = "windows"))]
-    fn reapply_win32_styles(&self, _: &Window) {}
+    pub(super) fn reapply_win32_styles_base(&self, _: &Window) {}
+    fn reapply_win32_styles(&self, window: &Window) {
+        self.reapply_win32_styles_base(window);
+        #[cfg(target_os = "windows")] self.reapply_win32_opacity(window);
+    }
     /// Conceals (`true`) or reveals (`false`) this window visually and makes it transparent to
     /// pointer hit-testing while keeping it open, shown, and key, so any press or drag it holds
     /// continues uninterrupted. Revealing restores full opacity and [`Self::set_click_through`].
@@ -459,12 +467,7 @@ impl WindowHandle {
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         { false }
     }
-    pub fn set_always_on_top(&self, on: bool) {
-        #[cfg(not(target_arch = "wasm32"))]
-        self.send(move |slot| WakeEvent::Level(slot, on));
-        #[cfg(target_arch = "wasm32")]
-        let _ = on;
-    }
+    pub fn set_always_on_top(&self, on: bool) { self.send(move |slot| WakeEvent::Level(slot, on)); }
     /// Sets whether this window is excluded from screen captures, retained across native
     /// recreation and overriding any creation-time `exclude_from_capture` option.
     ///
@@ -753,7 +756,7 @@ pub(super) fn apply_conceal_with(native: &NativeWindow, concealed: bool, require
     let was = native.concealed.load(Ordering::Acquire);
     if require_visible && !seam.is_visible() && !(was && !concealed) { return false; }
     if was == concealed { return true; }
-    let hittest = accepts_pointer_hittest(native.click_through.load(Ordering::Acquire), concealed);
+    let hittest = appearance::accepts_pointer_hittest_for(native.click_through.load(Ordering::Acquire), concealed, appearance::load_opacity(native));
     if !seam.set_visually_concealed(concealed) { return false; }
     if !seam.set_cursor_hittest(hittest) { let _ = seam.set_visually_concealed(was); return false; }
     native.concealed.store(concealed, Ordering::Release);
@@ -770,7 +773,7 @@ impl ConcealSeam for NativeConcealSeam<'_> {
         #[cfg(target_os = "windows")] { crate::platform::win32::is_visible(self.window) }
     }
     fn set_visually_concealed(&mut self, concealed: bool) -> bool {
-        #[cfg(target_os = "macos")] { crate::platform::macos::set_alpha(self.window, if concealed { 0.0 } else { 1.0 }) }
+        #[cfg(target_os = "macos")] { crate::platform::macos::set_alpha(self.window, if concealed { 0.0 } else { f64::from(self.handle.opacity()) }) }
         #[cfg(target_os = "windows")] { crate::platform::win32::set_cloaked(self.window, concealed) }
     }
     fn set_cursor_hittest(&mut self, hittest: bool) -> bool {

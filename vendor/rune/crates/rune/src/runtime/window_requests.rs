@@ -35,6 +35,7 @@ pub(crate) struct HostState {
     /// What [`Cx::system_reduced_transparency`] reports.
     pub(in crate::runtime) system_reduced_transparency: bool,
     pub(in crate::runtime) scroll_bars: system_settings::ScrollBarHost,
+    pub(in crate::runtime) companion: rest::CompanionStore,
     /// Preferred languages set via `Runtime::set_languages`, browser `languagechange`, or Windows `WM_SETTINGCHANGE` (`None`: lazy OS query).
     pub(in crate::runtime) system_languages: Option<Rc<[String]>>,
     /// True when `Runtime::set_languages` explicitly overrode OS language detection.
@@ -68,6 +69,8 @@ pub(crate) struct HostState {
     pub(crate) window_resting: bool,
     /// A frame change for the window (`Tx::resize_window`), with its spring resolved.
     pub(crate) window_frame: Option<crate::window::frame::FrameRequest>,
+    /// A whole-window opacity change (`Tx::set_window_opacity` / `WindowHandle::set_opacity`).
+    pub(crate) window_opacity: Option<crate::window::opacity::OpacityRequest>,
     /// Key of the window hosting this runtime (`Cx::window_key`, `Tx::window_key`).
     pub(in crate::runtime) window_key: Option<Rc<str>>,
     /// The window's title (`Tx::set_title`), from `AppSpec`'s.
@@ -100,13 +103,15 @@ pub(crate) struct HostState {
     pub(crate) keep_awake: bool,
     /// Per-window keep-awake update requested via `Tx::set_keep_awake`, taken by the host.
     pub(crate) window_keep_awake: Option<bool>,
+    /// Whether an `on_frame_landed` hook is installed (gates zero-cost queueing).
+    pub(crate) has_on_frame_landed: bool,
 
     /// macOS document path (`MacWindowOptions::represented_file`, `Tx::set_represented_file`).
     pub(crate) represented_file: Latched<Option<std::path::PathBuf>>,
     /// macOS document edited dot (`MacWindowOptions::document_edited`, `Tx::set_document_edited`).
     pub(crate) document_edited: Latched<bool>,
     /// How the root fits its content (`App::fit_content_height` sets `ContentSizing::FitHeight`;
-    /// `ConfiguredOverlay::sizing` / `fit_content_height` sets any `ContentSizing` mode).
+    /// `OverlaySpec::sizing` / `fit_content_height` sets any `ContentSizing` mode).
     pub(crate) content_sizing: crate::ContentSizing,
     /// Optional root `(min_size, max_size)` bounds in window points for content-sized overlays.
     pub(crate) content_limits: crate::overlay::sizing::SizeLimits,
@@ -154,6 +159,14 @@ pub(crate) struct HostState {
     pub(in crate::runtime) popup_fallback: popup_fallback::PopupFallbackState,
     /// Monotonic token tagging each opened fallback pop-up menu.
     pub(in crate::runtime) popup_fallback_seq: u64,
+    /// Live flag mirroring `popup_fallback.is_open()` for `Cx::popup_menu_fallback_open`.
+    pub(in crate::runtime) popup_fallback_open: Rc<std::cell::Cell<bool>>,
+    /// Hosting display EDR headroom (`Cx::edr_headroom`, `Frame::edr_headroom`, `Runtime::edr_headroom`).
+    pub(crate) edr_headroom: Rc<std::cell::Cell<crate::EdrHeadroom>>,
+    /// Whether the last committed view (or a reused `memo` / `region`) read `Cx::edr_headroom`.
+    pub(crate) edr_headroom_read: bool,
+    /// Shared `PopupMenuRequest::is_open` flag for the currently open fallback pop-up menu.
+    pub(in crate::runtime) popup_fallback_request_open: Option<Rc<std::cell::Cell<bool>>>,
     /// Test-only seam forcing `App::on_popup_menu` even where `popup_menu_supported()` is true.
     #[cfg(test)]
     pub(crate) force_popup_menu_fallback: bool,
@@ -200,6 +213,8 @@ pub(crate) struct HostState {
     pub(crate) haptics: crate::haptics::Haptics,
     /// The accessibility tree, while an assistive client listens (`a11y/tree.rs`).
     pub(in crate::runtime) a11y: Option<Box<crate::a11y::tree::A11yTree>>,
+    /// Monotonic counter feeding `SemanticRevision` across deactivate/reactivate cycles.
+    pub(in crate::runtime) a11y_revision: u64,
     /// The band of a taller document the window draws (`App::web_document`).
     pub(in crate::runtime) page: Option<web_page::Page>,
     pub(in crate::runtime) wm_state: crate::WindowManagerState,
@@ -229,6 +244,9 @@ pub(crate) struct HostState {
     /// smaller than the layout viewport (e.g. an on-screen keyboard under `resizes-visual`), or
     /// `None` when the full layout viewport is visible.
     pub(in crate::runtime) visual_viewport_y: Option<(f32, f32)>,
+    /// Host overrides for `Cx::visible_viewport`, `Cx::unoccluded_viewport_size`, and
+    /// `Cx::keyboard_resizes_viewport`, in logical window points.
+    pub(in crate::runtime) viewport_state: cx::viewport::HostViewportState,
     /// Shared secondary windows queued via [`Tx::open_shared_window`] waiting for the host to
     /// promote state and launch them.
     pub(crate) pending_shared_windows: Vec<crate::el::SharedWindowRequest>,
@@ -242,6 +260,8 @@ impl HostState {
     // codegen unit instead of shifting partitioning and dropping inlining in the paint walk.
     #[inline]
     pub(in crate::runtime) fn new(viewport: (f32, f32), env: &Env) -> Self {
+        let scroll_bars = system_settings::ScrollBarHost::default();
+        let companion = rest::CompanionStore::new(scroll_bars.runtime_id);
         Self {
             zoom: zoom::Zoom { k: 1.0, window: viewport, window_scale: env.scale },
             titlebar: Default::default(),
@@ -259,7 +279,8 @@ impl HostState {
             system_increased_contrast: false,
             system_text_scale: crate::platform::text_scale::DEFAULT,
             system_reduced_transparency: false,
-            scroll_bars: Default::default(),
+            scroll_bars,
+            companion,
             system_languages: None,
             system_languages_override: false,
             languages_gen: 0,
@@ -277,6 +298,7 @@ impl HostState {
             press_activation: crate::input::press_activation::WindowFocusActivation::Unfocused,
             window_resting: false,
             window_frame: None,
+            window_opacity: None,
             window_key: None,
             window_title: Default::default(),
             window_color_scheme: None,
@@ -291,6 +313,7 @@ impl HostState {
             window_aspect_ratio: None,
             keep_awake: false,
             window_keep_awake: None,
+            has_on_frame_landed: false,
 
             represented_file: Default::default(),
             document_edited: Default::default(),
@@ -315,6 +338,10 @@ impl HostState {
             in_window_popup_menus: false,
             popup_fallback: Default::default(),
             popup_fallback_seq: 0,
+            popup_fallback_open: Rc::new(std::cell::Cell::new(false)),
+            edr_headroom: Rc::new(std::cell::Cell::new(crate::EdrHeadroom::SDR)),
+            edr_headroom_read: false,
+            popup_fallback_request_open: None,
             #[cfg(test)]
             force_popup_menu_fallback: false,
             field_menu_fallback: None,
@@ -337,6 +364,7 @@ impl HostState {
             announcement: Default::default(),
             haptics: Default::default(),
             a11y: None,
+            a11y_revision: 0,
             page: None,
             wm_state: crate::WindowManagerState::default(),
             wm_state_read: false,
@@ -350,6 +378,7 @@ impl HostState {
             keyboard_inset: 0.0,
             display_features: None,
             visual_viewport_y: None,
+            viewport_state: cx::viewport::HostViewportState::default(),
             pending_shared_windows: Vec::new(),
             pending_focus_window: None,
         }
@@ -364,7 +393,7 @@ impl HostState {
     }
 
     #[inline]
-    pub(super) fn window_origin(&self) -> (f32, f32) {
+    pub(crate) fn window_origin(&self) -> (f32, f32) {
         self.window_origin
     }
 
@@ -461,6 +490,18 @@ impl HostState {
 
     #[cfg(test)]
     #[inline]
+    pub(crate) fn a11y_revision(&self) -> crate::a11y::SemanticRevision {
+        crate::a11y::SemanticRevision::new(self.a11y_revision)
+    }
+
+    #[inline]
+    pub(crate) fn next_a11y_revision(&mut self) -> crate::a11y::SemanticRevision {
+        self.a11y_revision = self.a11y_revision.saturating_add(1);
+        crate::a11y::SemanticRevision::new(self.a11y_revision)
+    }
+
+    #[cfg(test)]
+    #[inline]
     pub(crate) fn popup_is_open(&self) -> bool {
         self.popups.is_open()
     }
@@ -506,10 +547,12 @@ impl HostState {
         // Only a macOS window and headless runs move the frame on a spring.
         if !jump && self.window_resting && (cfg!(target_os = "macos") || headless) { self.fit.hold = FitHold::Asked; }
         let request = crate::window::frame::FrameRequest {
+            origin: None,
             size: Some((viewport.0, height)), animate: !jump,
             spring: (!jump).then(|| tx.motion.map_or(crate::tok::motion::DEFAULT, MotionSource::spring)),
             center,
             resize_drag: None,
+            automatic: true,
         };
         self.window_frame = Some(self.window_frame.unwrap_or_default().merge(request));
     }

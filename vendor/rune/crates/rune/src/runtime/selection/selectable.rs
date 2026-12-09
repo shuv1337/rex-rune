@@ -211,8 +211,52 @@ pub(in crate::runtime) fn range_in(ranges: &[(usize, usize, usize)], i: usize) -
     ranges.iter().find(|r| r.0 == i).map(|r| (r.1, r.2))
 }
 
-/// How far `x` is outside box `r` (x0, y0, x1, y1) horizontally.
-fn dist_x(r: [f32; 4], x: f32) -> f32 { (r[0] - x).max(x - r[2]).max(0.0) }
+/// Subpixel vertical overlap ignored when merging `selection_group` texts into a shared horizontal
+/// band (covers the 1/64 px layout rounding grid plus float slack from separate `top` + `height`).
+const BAND_OVERLAP_EPS: f32 = 1.0 / 64.0 + 1e-4;
+
+/// How far `v` is outside `[lo, hi]`.
+fn dist_axis(lo: f32, hi: f32, v: f32) -> f32 { (lo - v).max(v - hi).max(0.0) }
+
+/// Groups top-sorted `(node, [x0, y0, x1, y1])` boxes into horizontal bands `(top, bottom, from, to)`.
+/// Hairline overlaps (`<= BAND_OVERLAP_EPS`) stay in separate bands so stacked texts don't merge.
+fn group_bands(boxes: &[(usize, [f32; 4])]) -> Vec<(f32, f32, usize, usize)> {
+    let mut bands: Vec<(f32, f32, usize, usize)> = Vec::new();
+    for (k, &(_, r)) in boxes.iter().enumerate() {
+        match bands.last_mut() {
+            Some(b) if b.1 - r[1] > BAND_OVERLAP_EPS => { b.1 = b.1.max(r[3]); b.3 = k + 1; }
+            _ => bands.push((r[1], r[3], k, k + 1)),
+        }
+    }
+    bands
+}
+
+/// Picks the best candidate across bands covering `y`: prefers a box containing `(x, y)`, then
+/// nearest in `x` (keeping table-row drags below a short cell in that cell), then nearest in `y`,
+/// then `anchor` on exact overlap ties.
+fn pick_band_text(
+    boxes: &[(usize, [f32; 4])],
+    bands: &[(f32, f32, usize, usize)],
+    anchor: Option<usize>,
+    x: f32,
+    y: f32,
+) -> Option<usize> {
+    let rank = |&(j, r): &(usize, [f32; 4])| {
+        let inside = x >= r[0] && x < r[2] && y >= r[1] && y < r[3];
+        (!inside, dist_axis(r[0], r[2], x), dist_axis(r[1], r[3], y), Some(j) != anchor)
+    };
+    bands.iter()
+        .filter(|b| y >= b.0 && y < b.1)
+        .flat_map(|b| boxes[b.2..b.3].iter().copied())
+        .min_by(|p, q| {
+            let (a, b) = (rank(p), rank(q));
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.total_cmp(&b.1))
+                .then_with(|| a.2.total_cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+        })
+        .map(|(j, _)| j)
+}
 
 /// Whether `a` and `b` have the same keyed segments and the same unkeyed tail after their last
 /// key, so a keyed text keeps its selection when a sibling shifts an unkeyed ancestor's index.
@@ -237,7 +281,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn is_selectable(&self, i: usize) -> bool {
         let n = &self.tree.nodes[i];
         n.input.is_none()
-            && n.text.as_ref().is_some_and(|t| t.selectable && !t.redacted)
+            && n.text().is_some_and(|t| t.selectable && !t.redacted)
             && !self.is_text_hidden(i)
     }
 
@@ -246,12 +290,12 @@ impl RuntimeCore {
     }
 
     pub(in crate::runtime) fn content_of(&self, i: usize) -> &str {
-        self.tree.nodes[i].text.as_ref().map_or("", |t| t.content_str())
+        self.tree.nodes[i].text().map_or("", |t| t.content_str())
     }
 
     /// The selection group node `i` is in: its nearest `El::selection_group` ancestor.
     pub(in crate::runtime) fn group_of(&self, i: usize) -> Option<usize> {
-        std::iter::successors(self.tree.nodes[i].parent, |&p| self.tree.nodes[p].parent).find(|&p| self.tree.nodes[p].selection_group)
+        std::iter::successors(self.tree.nodes[i].parent(), |&p| self.tree.nodes[p].parent()).find(|&p| self.tree.nodes[p].selection_group())
     }
 
     /// Node `j` is a selectable text of group `g` (not of a group inside it).
@@ -262,14 +306,14 @@ impl RuntimeCore {
     /// Group `g`'s selectable texts, in tree order.
     pub(crate) fn group_texts(&self, g: usize) -> Vec<usize> {
         // Nodes are in tree order, so a subtree is the run after its root.
-        let inside = |j: usize| std::iter::successors(self.tree.nodes[j].parent, |&p| self.tree.nodes[p].parent).any(|p| p == g);
+        let inside = |j: usize| std::iter::successors(self.tree.nodes[j].parent(), |&p| self.tree.nodes[p].parent()).any(|p| p == g);
         (g + 1..self.tree.nodes.len()).take_while(|&j| inside(j)).filter(|&j| self.member(j, g)).collect()
     }
 
     /// The range of `unit` at byte `at` of node `i`'s text, a word without uncopied ends.
     pub(in crate::runtime) fn unit_in(&self, i: usize, at: usize, unit: Unit) -> (usize, usize) {
         let r = unit_at(self.content_of(i), at, unit);
-        match (unit, &self.tree.nodes[i].text) {
+        match (unit, &self.tree.nodes[i].text()) {
             (Unit::Word, Some(t)) if !t.cold.uncopied.is_empty() => trim_uncopied(&t.cold.uncopied, r),
             _ => r,
         }
@@ -400,16 +444,16 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let path = match base {
             Some(b) if b == i => String::new(),
-            Some(b) => n.path.strip_prefix(&self.tree.nodes[b].path).and_then(|p| p.strip_prefix('/')).unwrap_or(&n.path).to_owned(),
-            None => n.path.clone(),
+            Some(b) => n.path.strip_prefix(self.tree.nodes[b].path.as_str()).and_then(|p| p.strip_prefix('/')).unwrap_or(&n.path).to_owned(),
+            None => n.path.to_string(),
         };
         let len = self.content_of(i).len();
-        let (full_a, full_b) = n.text.as_ref().filter(|t| !t.cold.uncopied.is_empty())
+        let (full_a, full_b) = n.text().filter(|t| !t.cold.uncopied.is_empty())
             .map_or((0, len), |t| trim_uncopied(&t.cold.uncopied, (0, len)));
         let whole = !range.is_empty() && len > 0 && range.start <= full_a && range.end >= full_b;
-        let text = n.text.as_ref().and_then(|t| t.copy_slice(range.start as u32, range.end as u32)).unwrap_or_default();
+        let text = n.text().and_then(|t| t.copy_slice(range.start as u32, range.end as u32)).unwrap_or_default();
         let content = self.content_of(i).get(range.clone()).unwrap_or_default().to_owned();
-        SelectedText { path, key: n.key.clone(), range, len, whole, text, content }
+        SelectedText { path, key: n.key.as_deref().map(str::to_owned), range, len, whole, text, content }
     }
 
     /// What copying the selection puts on the clipboard: the nearest [`El::selection_copy`]
@@ -435,8 +479,8 @@ impl RuntimeCore {
         let ranges = self.selection_ranges();
         let (&(first, ..), &(last, ..)) = (ranges.first()?, ranges.last()?);
         let drawn = self.joined(&ranges);
-        let around = |a: usize, j: usize| std::iter::successors(Some(j), |&p| self.tree.nodes[p].parent).any(|p| p == a);
-        let provider = std::iter::successors(Some(first), |&p| self.tree.nodes[p].parent)
+        let around = |a: usize, j: usize| std::iter::successors(Some(j), |&p| self.tree.nodes[p].parent()).any(|p| p == a);
+        let provider = std::iter::successors(Some(first), |&p| self.tree.nodes[p].parent())
             .find(|&p| self.tree.nodes[p].handlers.selection_copy.is_some() && around(p, last));
         if let Some(p) = provider && let Some(f) = self.tree.nodes[p].handlers.selection_copy.clone() {
             let g = self.group_of(first);
@@ -463,7 +507,7 @@ impl RuntimeCore {
         let mut out = CopyJoin::default();
         let mut prev: Option<usize> = None;
         for &(i, a, b) in ranges {
-            let Some(spec) = self.tree.nodes[i].text.as_ref() else { continue };
+            let Some(spec) = self.tree.nodes[i].text() else { continue };
             let Some(piece) = spec.copy_slice(a as u32, b as u32) else { continue };
             out.push(spec, a..b, &piece, prev.is_some_and(|p| self.beside(p, i)), usize::MAX);
             prev = Some(i);
@@ -531,7 +575,7 @@ impl RuntimeCore {
     /// Byte offset of node `i`'s text under window point (x, y), where it was drawn this frame.
     pub(in crate::runtime) fn text_index_at(&self, i: usize, x: f32, y: f32) -> Option<usize> {
         let n = &self.tree.nodes[i];
-        let spec = n.text.as_ref()?;
+        let spec = n.text()?;
         let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
         let (rect, x, y) = self.unturned_box_and_point(i, x, y);
         if let Some(pt) = spec.positioned() {
@@ -539,7 +583,7 @@ impl RuntimeCore {
             let [sx, sy] = tf.to_source(x, y)?;
             return Some(pt.hit(sx, sy).0);
         }
-        let flow = n.text_layout.as_ref()?.view();
+        let flow = n.text_layout()?.view();
         let s = self.env.scale;
         let [ox, oy] = links::origin(n, spec, flow, rect, s, z);
         let px = s / z;
@@ -548,27 +592,21 @@ impl RuntimeCore {
     }
 
     /// The text of group `g` a drag from `anchor` reaches at (x, y), and the byte there. Texts
-    /// whose boxes overlap vertically (a table row's cells) form a band; in a band the point
-    /// takes the text nearest it across. Between bands a drag down stops at the end of the band
+    /// whose boxes overlap vertically past rounding (a table row's cells) form a band; in a band
+    /// the point prefers a box containing it, then nearest across, then nearest vertically, then
+    /// `anchor` on exact overlap ties. Between bands a drag down stops at the end of the band
     /// above, and a drag up at the start of the band below, so it reaches no further than the
     /// pointer has.
     pub(in crate::runtime) fn group_point(&self, g: usize, anchor: virtual_selection::EndRef, x: f32, y: f32) -> Option<(usize, usize)> {
         use virtual_selection::EndRef;
         let mut boxes: Vec<_> = self.group_texts(g).into_iter().filter_map(|j| Some((j, self.shown_box(j)?))).collect();
         boxes.sort_by(|a, b| a.1[1].total_cmp(&b.1[1]));
-        // Bands as (top, bottom, first text, last text), with their texts in `boxes[from..to]`.
-        let mut bands: Vec<(f32, f32, usize, usize)> = Vec::new();
-        for (k, &(_, r)) in boxes.iter().enumerate() {
-            match bands.last_mut() {
-                Some(b) if r[1] < b.1 => { b.1 = b.1.max(r[3]); b.3 = k + 1; }
-                _ => bands.push((r[1], r[3], k, k + 1)),
-            }
-        }
-        let texts = |b: &(f32, f32, usize, usize)| boxes[b.2..b.3].iter().map(|t| t.0);
-        if let Some(b) = bands.iter().find(|b| y >= b.0 && y < b.1) {
-            let &(j, _) = boxes[b.2..b.3].iter().min_by(|p, q| dist_x(p.1, x).total_cmp(&dist_x(q.1, x)))?;
+        let bands = group_bands(&boxes);
+        let anchor_node = match anchor { EndRef::Mounted(i) => Some(i), EndRef::Offscreen(..) => None };
+        if let Some(j) = pick_band_text(&boxes, &bands, anchor_node, x, y) {
             return Some((j, self.text_index_at(j, x, y)?));
         }
+        let texts = |b: &(f32, f32, usize, usize)| boxes[b.2..b.3].iter().map(|t| t.0);
         let above = bands.iter().rev().find(|b| b.1 <= y);
         let below = bands.iter().find(|b| b.0 > y);
         match (above, below) {
@@ -641,7 +679,7 @@ impl RuntimeCore {
             phase::Reach::Anchor
         } else {
             let n = &self.tree.nodes[j];
-            phase::Reach::Far { path: &n.path, content: n.text.as_ref().map_or("", |t| t.content_str()) }
+            phase::Reach::Far { path: &n.path, content: n.text().map_or("", |t| t.content_str()) }
         };
         let effects = phase::step(&mut self.edit.selectable.phase, phase::Event::Drag { anchor, focus, reach });
         if !effects.is_empty() { self.edit.selectable.bump_revision(); }
@@ -794,5 +832,62 @@ mod tests {
         assert_eq!(extend((8, 12), (0, 4)), (12, 0));
         assert_eq!(extend((8, 12), (9, 10)), (8, 12));
         assert_eq!(extend((5, 5), (2, 2)), (5, 2));
+    }
+
+    #[test]
+    fn group_bands_keep_rounding_hair_overlaps_separate() {
+        // Exact #4595 drawn bounds at 3x: bottom 288.32294 vs next top 288.3229.
+        let boxes = [
+            (1, [0.0, 97.921875, 390.0, 288.32294]),
+            (2, [0.0, 288.3229, 390.0, 355.5208]),
+        ];
+        let bands = super::group_bands(&boxes);
+        assert_eq!(bands.len(), 2, "subpixel rounding overlap must not merge bands");
+        assert_eq!(super::pick_band_text(&boxes, &bands, Some(2), 100.0, 298.3229), Some(2));
+        assert_eq!(super::pick_band_text(&boxes, &bands, Some(1), 100.0, 150.0), Some(1));
+        // Inside the 1-ULP overlap sliver [288.3229, 288.32294), both bands contain y; anchor wins.
+        assert_eq!(super::pick_band_text(&boxes, &bands, Some(2), 100.0, 288.3229), Some(2));
+        assert_eq!(super::pick_band_text(&boxes, &bands, Some(1), 100.0, 288.3229), Some(1));
+
+        // Exact 1/64 pt grid overlap stays split, keeping right-margin hits on the narrower lower line.
+        let grid = [
+            (1, [0.0, 100.0, 390.0, 200.0 + 1.0 / 64.0]),
+            (2, [0.0, 200.0, 150.0, 240.0]),
+        ];
+        let grid_bands = super::group_bands(&grid);
+        assert_eq!(grid_bands.len(), 2);
+        assert_eq!(super::pick_band_text(&grid, &grid_bands, Some(2), 250.0, 220.0), Some(2));
+
+        // Real overlap past the grid merges into one band, and in-band ranking still prefers
+        // containment, then x distance, then y distance, then the anchor node.
+        let stacked = [
+            (1, [0.0, 100.0, 390.0, 200.0]),
+            (2, [0.0, 196.0, 390.0, 260.0]),
+        ];
+        let stacked_bands = super::group_bands(&stacked);
+        assert_eq!(stacked_bands.len(), 1);
+        assert_eq!(super::pick_band_text(&stacked, &stacked_bands, Some(2), 100.0, 220.0), Some(2));
+        assert_eq!(super::pick_band_text(&stacked, &stacked_bands, Some(2), 420.0, 220.0), Some(2));
+        assert_eq!(super::pick_band_text(&stacked, &stacked_bands, Some(2), 100.0, 198.0), Some(2));
+        assert_eq!(super::pick_band_text(&stacked, &stacked_bands, Some(1), 100.0, 198.0), Some(1));
+
+        // Table rows keep pointing below a short cell beside a tall cell in the short cell.
+        let row = [
+            (1, [16.0, 38.0, 104.0, 58.0]),
+            (2, [116.0, 38.0, 204.0, 98.0]),
+        ];
+        let row_bands = super::group_bands(&row);
+        assert_eq!(row_bands.len(), 1);
+        assert_eq!(super::pick_band_text(&row, &row_bands, Some(1), 103.0, 94.0), Some(1));
+        assert_eq!(super::pick_band_text(&row, &row_bands, Some(1), 150.0, 94.0), Some(2));
+
+        // Touching side-by-side cells follow half-open containment on their shared edge.
+        let touching = [
+            (1, [0.0, 100.0, 120.0, 120.0]),
+            (2, [120.0, 100.0, 240.0, 120.0]),
+        ];
+        let touching_bands = super::group_bands(&touching);
+        assert_eq!(touching_bands.len(), 1);
+        assert_eq!(super::pick_band_text(&touching, &touching_bands, Some(2), 120.0, 110.0), Some(2));
     }
 }

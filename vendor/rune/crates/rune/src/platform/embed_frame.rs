@@ -10,8 +10,9 @@ use crate::runtime::{AppDriver, RuntimeCore};
 use crate::time::Instant;
 use crate::window::Missed;
 
-/// Consecutive lost/outdated drawable frames an embedded layer retries before stopping its
-/// display-link `animating` signal until a resize or a drawn frame clears the run.
+/// Consecutive transient (`Missed::Outdated` or `Missed::Timeout`) drawable frames an embedded
+/// layer retries before stopping its display-link `animating` signal until a resize or a drawn
+/// frame clears the run.
 pub(crate) const EMBED_MAX_LOST_RETRIES: u8 = 5;
 
 /// Health of an embedded layer's drawable acquisition across frames.
@@ -39,11 +40,14 @@ impl EmbedSurfaceHealth {
                 *self = Self::Ready;
                 false
             }
-            (Self::Ready, EmbedSurfaceEvent::Missed(Missed::Outdated)) => {
+            (Self::Ready, EmbedSurfaceEvent::Missed(Missed::Outdated | Missed::Timeout)) => {
                 *self = Self::Retrying { failures: 1 };
                 true
             }
-            (Self::Retrying { failures }, EmbedSurfaceEvent::Missed(Missed::Outdated)) => {
+            (
+                Self::Retrying { failures },
+                EmbedSurfaceEvent::Missed(Missed::Outdated | Missed::Timeout),
+            ) => {
                 let next = failures.saturating_add(1);
                 if next >= EMBED_MAX_LOST_RETRIES {
                     *self = Self::GaveUp;
@@ -57,7 +61,8 @@ impl EmbedSurfaceHealth {
                 *self = Self::GaveUp;
                 false
             }
-            (_, EmbedSurfaceEvent::Missed(_)) => false,
+            (Self::GaveUp, EmbedSurfaceEvent::Missed(Missed::Outdated | Missed::Timeout))
+            | (_, EmbedSurfaceEvent::Missed(Missed::Occluded)) => false,
         }
     }
 }
@@ -294,6 +299,7 @@ pub(crate) fn flush_requests_with(rt: &mut RuntimeCore, app: &mut dyn AppDriver,
     }
     rt.ignore_minimize("an embedded layer");
     rt.host.window_frame = None;
+    rt.host.window_opacity = None;
 }
 
 /// Advances the runtime on `clock` for a frame whose drawable has already been acquired, passing
@@ -407,8 +413,32 @@ pub(crate) fn wake_after_secs(rt: &RuntimeCore) -> Option<f64> {
     })
 }
 
+/// Sanitized embedded swapchain dimensions and display scale.
+#[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple", target_os = "android", desktop_embed))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct EmbedViewport {
+    pub(crate) px: (u32, u32),
+    pub(crate) logical: (f32, f32),
+    pub(crate) scale: f32,
+    pub(crate) suspended: bool,
+}
+
+/// Sanitizes `(viewport, scale)` against zero, negative, and non-finite inputs while clamping
+/// device pixels to `1..=max_dim.max(1)` so `wgpu::SurfaceConfiguration` never receives zero.
+#[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple", target_os = "android", desktop_embed))]
+pub(crate) fn sanitize_embed_viewport(viewport: (f32, f32), scale: f32, max_dim: u32) -> EmbedViewport {
+    let suspended = !viewport.0.is_finite() || !viewport.1.is_finite() || viewport.0 <= 0.0 || viewport.1 <= 0.0;
+    let scale = if scale.is_finite() { scale.max(1.0) } else { 1.0 };
+    let max_dim = max_dim.max(1);
+    let safe_w = if viewport.0.is_finite() { viewport.0.max(0.0) } else { 0.0 };
+    let safe_h = if viewport.1.is_finite() { viewport.1.max(0.0) } else { 0.0 };
+    let px_w = ((safe_w * scale).round() as u32).clamp(1, max_dim);
+    let px_h = ((safe_h * scale).round() as u32).clamp(1, max_dim);
+    EmbedViewport { px: (px_w, px_h), logical: (px_w as f32 / scale, px_h as f32 / scale), scale, suspended }
+}
+
 /// Target metadata used by [`EmbedDamage::prepare`] to plan and arm retained partial redraw.
-#[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple", target_os = "android"))]
+#[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple", target_os = "android", desktop_embed))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct EmbedDamageTarget {
     pub(crate) size: (u32, u32),
@@ -419,7 +449,7 @@ pub(crate) struct EmbedDamageTarget {
     pub(crate) has_alpha: bool,
 }
 
-#[cfg(any(target_vendor = "apple", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", target_os = "android", desktop_embed))]
 impl EmbedDamageTarget {
     /// Builds target metadata directly from an attached swapchain `surface` and `config`.
     #[inline]
@@ -442,7 +472,7 @@ impl EmbedDamageTarget {
 
 /// Per-renderer partial-damage tracker shared by embedded [`super::embed::LayerHost`] surfaces
 /// (iOS, macOS, Android embedders) and stacked Android `AndroidSurface` pages.
-#[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple", target_os = "android"))]
+#[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple", target_os = "android", desktop_embed))]
 #[derive(Default)]
 pub(crate) struct EmbedDamage {
     damage: crate::window::damage::Damage,
@@ -452,7 +482,7 @@ pub(crate) struct EmbedDamage {
     last_drawn: Option<Result<crate::render::KeptDraw, &'static str>>,
 }
 
-#[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple", target_os = "android"))]
+#[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple", target_os = "android", desktop_embed))]
 impl EmbedDamage {
     /// Drops the tracked baseline so the next frame draws whole. Leaves `pending` set if a prior
     /// frame panicked before [`Self::finish`] so the next [`Self::prepare`] still drains
@@ -485,13 +515,13 @@ impl EmbedDamage {
         self.pending = true;
         let images_changed = rt.images.pages.iter().any(|p| p.dirty.is_some());
         host_step::prepare_gpu_resources(renderer, gpu, rt, target.size, true);
-        renderer.next_instances(rt.paint_count(), None);
+        renderer.next_instances(rt.paint_count(), None, &rt.instances);
         renderer.arm_for_compositor(false);
-        let in_place = !target.has_alpha && !images_changed && !target.has_compositor;
+        let in_place = !target.has_alpha && !images_changed && !target.has_compositor && !gpu.forces_whole_frames();
         let clear = rt.clear_color();
         let atlas = crate::window::damage::GlyphAtlas::of(&rt.text.atlas);
         let copy_dst = crate::render::damage_restore_via_copy(target.usage, gpu.backend());
-        self.armed = match self.damage.plan(&rt.instances, target.size, clear, target.swap, atlas, in_place) {
+        self.armed = match self.damage.plan(renderer.last_instances(), &rt.instances, target.size, clear, target.swap, atlas, in_place) {
             crate::window::damage::Plan::All(_) => false,
             crate::window::damage::Plan::Part { draw, .. } => {
                 renderer.arm_damage_culled(
@@ -629,3 +659,7 @@ pub(super) fn settle_embed_copy_src(
 #[cfg(test)]
 #[path = "embed_frame_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "embed_frame_timeout_tests.rs"]
+mod timeout_tests;

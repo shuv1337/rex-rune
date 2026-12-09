@@ -297,7 +297,7 @@ pub fn extra_args() -> &'static [String] {
     EXTRA.get().map_or(&[], |v| v.as_slice())
 }
 
-#[cfg_attr(not(any(target_os = "macos", target_os = "ios", test)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios", desktop_embed, test)), allow(dead_code))]
 pub(crate) fn runtime_for<S: 'static>(spec: &AppSpec<S>, state: S, size: (f32, f32), env: Env, waker: Waker) -> Runtime<S> {
     *runtime_for_configured(spec, Box::new(state), size, env, waker, None)
 }
@@ -320,7 +320,7 @@ pub(crate) fn runtime_for_configured<S: 'static>(
     let mut rt = Runtime::boxed(state, spec.view, size, env, text);
     rt.poll = spec.poll;
     rt.on_key = spec.on_key;
-    rt.motion.enable_motion_needs_cause();
+    rt.core_mut().enable_motion_needs_cause();
     rt.host.window_title.start(spec.title);
     // The capture presets (`RUNE_CONTRAST`, `RUNE_INCREASE_CONTRAST`,
     // `RUNE_REDUCE_TRANSPARENCY`, `RUNE_TEXT_SCALE`), never the machine's own settings, so a
@@ -407,7 +407,7 @@ mod trace;
 pub use args::{Args, is_headless};
 pub use args::{RELAUNCH_DROPS, without_relaunch_drops};
 pub use flags::{FlagSpec, FlagValue, flags};
-pub use frame_sink::{CapturedFrame, FnFrameSink, FrameSink, frame_sink_fn};
+pub use frame_sink::{CapturedFrame, CapturedGpuFrame, FnFrameSink, FrameSink, GpuFrameRequest, GpuFrameSink, capture_color_info, frame_sink_fn};
 pub(crate) use args::*;
 pub(crate) use events::*;
 pub use headless::headless;
@@ -625,8 +625,7 @@ fn run_window_factory(options: crate::RunOptions, args: Args, scope: RunScope, f
 /// own state. Windows that apps added with `App::window` or opened with `open_window` are
 /// selectable too.
 fn headless_window(windows: Vec<crate::AnyWindowSpec>, displays: &[crate::Display], args: Args, options: crate::RunOptions) -> Result<(), StartError> {
-    let mut windows = crate::windows::flatten(windows);
-    windows.extend(crate::windows::flatten(crate::windows::take_opened()));
+    let mut windows = crate::windows::flatten_with_overlays(windows.into_iter().chain(crate::windows::take_opened()));
     crate::windows::validate(&windows).map_err(StartError::Headless)?;
     let scale = displays.iter().find(|d| d.primary).unwrap_or(&displays[0]).scale as f32;
     if args.list_windows {
@@ -651,10 +650,11 @@ fn headless_window(windows: Vec<crate::AnyWindowSpec>, displays: &[crate::Displa
         return run_headless_windows(windows, args, scale);
     };
     if windows.len() > 1
-        && windows.iter().any(crate::AnyWindowSpec::is_shared)
+        && windows.iter().any(|w| w.is_shared() || w.is_overlay())
         && args.html.is_none()
         && !args.list_scenes
         && args.list_stories.is_none()
+        && args.plan.is_none()
     {
         return run_headless_windows_selected(windows, index, args, scale);
     }
@@ -738,6 +738,7 @@ pub(crate) mod headless_run;
 pub(crate) mod inspect_socket;
 pub(crate) mod interaction;
 pub(crate) mod perf_warn;
+pub mod preview;
 pub(crate) mod record;
 // Only headless runs use it; a release build without `tooling` keeps the module but not its callers.
 #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code, unused_imports))]
@@ -766,6 +767,9 @@ mod strip_tests;
 #[cfg(test)]
 #[path = "tooling/scene_setup_tests.rs"]
 mod scene_setup_tests;
+#[cfg(test)]
+#[path = "tooling/prefer_tests.rs"]
+mod prefer_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "tooling/frame_sink_tests.rs"]
 mod frame_sink_tests;

@@ -116,6 +116,8 @@ impl Renderer {
         }
         self.set_fade_stops(scaled.fade_stops);
         self.set_element_shaders(&scaled.element_shaders);
+        self.set_layer_masks(&scaled.layer_masks);
+        self.set_layer_motion_blurs(&scaled.layer_motion_blurs);
         self.prepare(device, queue, atlas, &scaled.instances, scaled.size);
         if scaled.grayscale_text {
             self.lcd_frame = false;
@@ -125,8 +127,8 @@ impl Renderer {
     /// Uploads `scaled`, encodes its isolated layers, and draws `range` into `view` (registering
     /// `format` automatically) using grayscale text blending when `scaled.grayscale_text` is true.
     ///
-    /// Restores the renderer's prior `srgb_blend`, `fade_stops`, pending element shaders, spring
-    /// bindings, and `lcd_frame`, and invalidates the cached instance diff so a subsequent
+    /// Restores the renderer's prior `srgb_blend`, `fade_stops`, pending element shaders, and
+    /// `lcd_frame`, and invalidates the cached instance diff so a subsequent
     /// window-scale draw (such as [`Frame::draw_ui`](crate::Frame::draw_ui)) on the same `encoder`
     /// stays unaffected.
     #[allow(clippy::too_many_arguments)]
@@ -148,13 +150,15 @@ impl Renderer {
         let prev_srgb = self.srgb_blend;
         let prev_fade_stops = self.fade_stops;
         let prev_shaders = std::mem::take(&mut self.layers.pending_shaders);
-        let prev_springs = self.springs.take();
-        let prev_spring_instances = self.spring_instances;
+        let prev_masks = std::mem::take(&mut self.layers.pending_masks);
+        let prev_motion_blurs = std::mem::take(&mut self.layers.pending_motion_blurs);
         let prev_lcd = self.lcd_frame;
 
         self.set_srgb_blend(scaled.srgb_blend);
         self.set_fade_stops(scaled.fade_stops);
         self.set_element_shaders(&scaled.element_shaders);
+        self.set_layer_masks(&scaled.layer_masks);
+        self.set_layer_motion_blurs(&scaled.layer_motion_blurs);
         self.uploads.forget_instances();
         self.upload_images(device, queue, images);
         if !scaled.surfaces.is_empty() || self.surfaces.is_some() {
@@ -175,8 +179,8 @@ impl Renderer {
         self.set_srgb_blend(prev_srgb);
         self.set_fade_stops(prev_fade_stops);
         self.layers.pending_shaders = prev_shaders;
-        self.springs = prev_springs;
-        self.spring_instances = prev_spring_instances;
+        self.layers.pending_masks = prev_masks;
+        self.layers.pending_motion_blurs = prev_motion_blurs;
         self.lcd_frame = prev_lcd;
         self.uploads.forget_instances();
     }
@@ -186,7 +190,7 @@ impl Renderer {
         let first = self.effects.partition_point(|(at, _)| *at < range.start);
         let mut cursor = range.start;
         for (at, instance) in self.effects[first..].iter().take_while(|(at, _)| *at < range.end) {
-            self.draw_instances(pass, format, cursor..*at + 1, target);
+            self.draw_instances(pass, format, cursor..*at + 1, target, range.end);
             cursor = *at + 1;
             if instance.kind() == Some(Kind::BackdropBlur) {
                 self.draw_backdrop_blur(pass, format, *at, instance, target);
@@ -227,13 +231,16 @@ impl Renderer {
             pass.set_viewport(0.0, 0.0, size[0] as f32, size[1] as f32, 0.0, 1.0);
             pass.set_scissor(outer, size);
         }
-        self.draw_instances(pass, format, cursor..range.end, target);
+        self.draw_instances(pass, format, cursor..range.end, target, range.end);
     }
 
-    fn draw_instances(&self, pass: &mut wgpu::RenderPass<'_>, format: wgpu::TextureFormat, range: std::ops::Range<u32>, target: Option<usize>) {
+    fn draw_instances(&self, pass: &mut wgpu::RenderPass<'_>, format: wgpu::TextureFormat, range: std::ops::Range<u32>, target: Option<usize>, cull_end: u32) {
         if range.is_empty() {
             return;
         }
+        let cull_active = self.layer_blend(target) != Blend::PlusLighter
+            && !self.layer_has_shader(target)
+            && !self.uploads.occlusion.is_empty();
         let frame_pipeline = self.draw_pipeline(format, target);
         let lcd_pipeline = match &self.lcd {
             variant::Lcd::Built(lcd) => Some(lcd),
@@ -265,51 +272,65 @@ impl Renderer {
         #[cfg(feature = "frame-profile")]
         let force_split = pinned_forced() == Some(true);
         let mut bound: Option<&wgpu::RenderPipeline> = None;
-        if let Some(properties) = &self.springs { pass.set_bind_group(1, &properties.group, &[]); }
-        pass.set_vertex_buffer(0, self.instances.slice(..));
+        let mut bound_group: Option<BatchBind> = None;
+        let mut vertex_bound = false;
         let start = self.image_batches.partition_point(|(batch, _)| batch.end <= range.start);
         for (batch, bind_kind) in self.image_batches[start..].iter().take_while(|(batch, _)| batch.start < range.end) {
-            let bind = match (*bind_kind, target) {
-                (BatchBind::Image(page), Some(index)) => {
-                    let t = self.layers.targets[index].as_ref().unwrap();
-                    t.images.get(page).and_then(Option::as_ref).unwrap_or(&t.base)
-                }
-                (BatchBind::Image(page), None) => {
-                    self.images.get(page).and_then(Option::as_ref).map_or(&self.bind_group, |(_, bind)| bind)
-                }
-                (BatchBind::Glyph(page), Some(index)) => {
-                    let t = self.layers.targets[index].as_ref().unwrap();
-                    t.glyphs.get(page).and_then(Option::as_ref).unwrap_or(&t.base)
-                }
-                (BatchBind::Glyph(page), None) => {
-                    self.atlas_pages.get(page).map_or(&self.bind_group, |(_, bind)| bind)
-                }
-            };
-            pass.set_bind_group(0, bind, &[]);
             let span = batch.start.max(range.start)..batch.end.min(range.end);
-            #[cfg(feature = "frame-profile")]
-            let span_len = span.end - span.start;
-            // A span whose pipelines alternate (a chip behind each token, a terminal's cell backgrounds
-            // between its glyphs) draws in one call with `frame_pipeline`: a draw and a pipeline switch
-            // per run cost more than the smaller shader saves.
-            #[cfg_attr(not(feature = "frame-profile"), allow(unused_variables))]
-            let is_split = emit_span_draws(&self.kinds, span, pinned_ready, is_lcd_pass, force_split, |run, slot| {
-                let pipeline = match (pinned_slice, slot) {
-                    (None, _) => frame_pipeline,
-                    (Some(p), RunPipeline::PinnedRect) => p.first().and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                    (Some(p), RunPipeline::PinnedShadow) => p.get(1).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                    (Some(p), RunPipeline::PinnedGlyph) => p.get(2).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                    (Some(_), RunPipeline::General) => &self.pipeline,
-                    (Some(_), RunPipeline::Lcd) => lcd_pipeline.unwrap_or(frame_pipeline),
-                };
-                if !bound.is_some_and(|b| std::ptr::eq(b, pipeline)) {
-                    pass.set_pipeline(pipeline);
-                    bound = Some(pipeline);
+            let mut draw_vis = |vis: std::ops::Range<u32>| {
+                if !vertex_bound {
+                    pass.set_vertex_buffer(0, self.instances.slice(..));
+                    vertex_bound = true;
                 }
-                pass.draw(0..4, run);
-            });
-            #[cfg(feature = "frame-profile")]
-            PINNED_DRAWN[usize::from(is_split)].fetch_add(u64::from(span_len), std::sync::atomic::Ordering::Relaxed);
+                if bound_group != Some(*bind_kind) {
+                    let bind = match (*bind_kind, target) {
+                        (BatchBind::Image(page), Some(index)) => {
+                            let t = self.layers.targets[index].as_ref().unwrap();
+                            t.images.get(page).and_then(Option::as_ref).unwrap_or(&t.base)
+                        }
+                        (BatchBind::Image(page), None) => {
+                            self.images.get(page).and_then(Option::as_ref).map_or(&self.bind_group, |(_, bind)| bind)
+                        }
+                        (BatchBind::Glyph(page), Some(index)) => {
+                            let t = self.layers.targets[index].as_ref().unwrap();
+                            t.glyphs.get(page).and_then(Option::as_ref).unwrap_or(&t.base)
+                        }
+                        (BatchBind::Glyph(page), None) => {
+                            self.atlas_pages.get(page).map_or(&self.bind_group, |(_, bind)| bind)
+                        }
+                    };
+                    pass.set_bind_group(0, bind, &[]);
+                    bound_group = Some(*bind_kind);
+                }
+                #[cfg(feature = "frame-profile")]
+                let span_len = vis.end - vis.start;
+                // A span whose pipelines alternate (a chip behind each token, a terminal's cell backgrounds
+                // between its glyphs) draws in one call with `frame_pipeline`: a draw and a pipeline switch
+                // per run cost more than the smaller shader saves.
+                #[cfg_attr(not(feature = "frame-profile"), allow(unused_variables))]
+                let is_split = emit_span_draws(&self.kinds, vis, pinned_ready, is_lcd_pass, force_split, |run, slot| {
+                    let pipeline = match (pinned_slice, slot) {
+                        (None, _) => frame_pipeline,
+                        (Some(p), RunPipeline::PinnedRect) => p.first().and_then(Option::as_ref).unwrap_or(&self.pipeline),
+                        (Some(p), RunPipeline::PinnedShadow) => p.get(1).and_then(Option::as_ref).unwrap_or(&self.pipeline),
+                        (Some(p), RunPipeline::PinnedGlyph) => p.get(2).and_then(Option::as_ref).unwrap_or(&self.pipeline),
+                        (Some(_), RunPipeline::General) => &self.pipeline,
+                        (Some(_), RunPipeline::Lcd) => lcd_pipeline.unwrap_or(frame_pipeline),
+                    };
+                    if !bound.is_some_and(|b| std::ptr::eq(b, pipeline)) {
+                        pass.set_pipeline(pipeline);
+                        bound = Some(pipeline);
+                    }
+                    pass.draw(0..4, run);
+                });
+                #[cfg(feature = "frame-profile")]
+                PINNED_DRAWN[usize::from(is_split)].fetch_add(u64::from(span_len), std::sync::atomic::Ordering::Relaxed);
+            };
+            if cull_active {
+                self.uploads.occlusion.for_each_visible(span, cull_end, draw_vis);
+            } else {
+                draw_vis(span);
+            }
         }
     }
 
@@ -356,12 +377,6 @@ impl Renderer {
     pub fn draw(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, clear: [f32; 4]) {
         if self.armed() && self.draw_armed(encoder, view) { return; }
         self.draw_timed(encoder, view, clear, None);
-    }
-
-    /// Constant-time scheduler check. Present the terminal frame, then stop the display link.
-    /// Deadlines are recomputed only on commits, so no per-node CPU sampling occurs on ticks.
-    pub fn springs_animating(&self, time: f64) -> bool {
-        self.springs.as_ref().is_some_and(|p| time < p.settle_at)
     }
 
     /// Draws over what `view` already holds instead of clearing it (headless overlays).

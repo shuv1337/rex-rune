@@ -131,7 +131,7 @@ fn header(
         } else {
             h
         };
-        h.on_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
+        h.on_press(move |s: &mut Workspace, tx: &mut Tx| {
             s.clear_focus_history_walk();
             if s.focused_block().as_deref() != Some(id.as_str()) {
                 s.exit_copy_mode();

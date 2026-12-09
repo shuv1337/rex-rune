@@ -122,10 +122,8 @@ fn webgpu_device_id(device: &wgpu::Device) -> u64 {
 /// Which built-in uber shader variant a renderer uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum UberKey {
-    /// Classic `shader.wgsl` (`vs`, 4 bind-group entries, no springs).
+    /// Classic `shader.wgsl` (`vs`, 4 bind-group entries).
     Classic { precompiled: bool },
-    /// Classic `shader.wgsl` + `springs.wgsl` (`vs_springs`, group 0 + group 1 springs).
-    ClassicSprings,
     /// Windfoil `shader.wgsl` + `outline.wgsl` (`vs`, 5 bind-group entries).
     Windfoil { precompiled: bool },
 }
@@ -178,9 +176,10 @@ fn is_bypassed() -> bool {
     { false }
 }
 
-/// Runs `f` with the per-device pipeline cache bypassed on the current thread so throwaway or
-/// diverted renderers (such as web WebGPU async pipeline warming in `platform::web::pipelines`)
-/// neither read from nor populate the shared device cache.
+/// Runs `f` with the per-device pipeline cache bypassed on the current thread so throwaway,
+/// diverted, or link-deferred renderers (such as WebGPU async pipeline warming and WebGL2
+/// deferred `KHR_parallel_shader_compile` linking in `platform::web::pipelines`) neither read
+/// from nor populate the shared device cache.
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) fn without_cache<R>(f: impl FnOnce() -> R) -> R {
     struct Restore(usize);
@@ -203,8 +202,7 @@ pub(crate) fn without_cache<R>(f: impl FnOnce() -> R) -> R {
 pub(crate) struct CachedUber {
     pub bind_layout: wgpu::BindGroupLayout,
     pub layout: wgpu::PipelineLayout,
-    pub spring_layout: Option<wgpu::BindGroupLayout>,
-    pub shader: dxbc::Shaders,
+    pub shader: Option<dxbc::Shaders>,
     pub source: variant::Source,
 }
 
@@ -241,7 +239,8 @@ pub(crate) struct BackdropBlurBase {
 #[derive(Clone)]
 pub(crate) struct BackdropCompositeBase {
     pub composite_layout: wgpu::PipelineLayout,
-    pub composite: dxbc::Shaders,
+    pub composite: Option<dxbc::Shaders>,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub composite_precompiled: bool,
 }
 
@@ -261,14 +260,22 @@ pub(crate) struct BackdropCompositePipelines {
 pub(crate) struct DamageBlitBase {
     pub layout: wgpu::BindGroupLayout,
     pub pipeline_layout: wgpu::PipelineLayout,
-    pub module: wgpu::ShaderModule,
+    pub module: Option<wgpu::ShaderModule>,
+}
+
+/// Immutable bind-group layout, pipeline layout, and shader for `pass::blit::BackdropBlit`.
+#[derive(Clone)]
+pub(crate) struct BackdropBlitBase {
+    pub layout: wgpu::BindGroupLayout,
+    pub pipeline_layout: wgpu::PipelineLayout,
+    pub module: Option<wgpu::ShaderModule>,
 }
 
 /// Immutable pipeline layout and shader for `damaged::Clear`.
 #[derive(Clone)]
 pub(crate) struct DamageClearBase {
     pub pipeline_layout: wgpu::PipelineLayout,
-    pub module: wgpu::ShaderModule,
+    pub module: Option<wgpu::ShaderModule>,
 }
 
 /// Immutable bind-group layout, pipeline layout, and shaders for `surface_alpha::AlphaSurface`.
@@ -293,15 +300,13 @@ impl<K: PartialEq, V: Clone> BoundedList<K, V> {
         self.entries.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
     }
 
-    fn insert(&mut self, key: K, value: V) {
+    fn insert(&mut self, key: K, value: V) -> Option<V> {
         if let Some(slot) = self.entries.iter_mut().find(|(k, _)| *k == key) {
-            slot.1 = value;
-            return;
+            return Some(std::mem::replace(&mut slot.1, value));
         }
-        if self.entries.len() >= MAX_PIPELINES_PER_FAMILY {
-            self.entries.remove(0);
-        }
+        let evicted = (self.entries.len() >= MAX_PIPELINES_PER_FAMILY).then(|| self.entries.remove(0).1);
         self.entries.push((key, value));
+        evicted
     }
 
     #[cfg(test)]
@@ -321,6 +326,8 @@ struct Store {
     backdrop_blur_base: BoundedList<(wgpu::TextureFormat, bool), BackdropBlurBase>,
     backdrop_composite_base: BoundedList<(UberKey, bool), BackdropCompositeBase>,
     backdrop_composite_pipelines: BoundedList<(UberKey, wgpu::TextureFormat, bool), BackdropCompositePipelines>,
+    backdrop_blit_base: Option<BackdropBlitBase>,
+    backdrop_blit: BoundedList<wgpu::TextureFormat, wgpu::RenderPipeline>,
     #[cfg(not(target_arch = "wasm32"))]
     csd_corners_shader: Option<wgpu::ShaderModule>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -361,7 +368,8 @@ macro_rules! cached_pipelines {
                 }
                 $(#[$list_meta])*
                 pub(crate) fn $put(&self, $($arg: $ty),*, value: $value) {
-                    self.write(|s| s.$field.insert(($($arg),*), value));
+                    let displaced = self.write(|s| s.$field.insert(($($arg),*), value));
+                    drop(displaced);
                 }
             )*
             $(
@@ -371,7 +379,8 @@ macro_rules! cached_pipelines {
                 }
                 $(#[$one_meta])*
                 pub(crate) fn $sput(&self, value: $svalue) {
-                    self.write(|s| s.$single = Some(value));
+                    let displaced = self.write(|s| s.$single.replace(value));
+                    drop(displaced);
                 }
             )*
         }
@@ -411,6 +420,7 @@ cached_pipelines! {
     backdrop_blur_base: get_backdrop_blur_base / put_backdrop_blur_base (format: wgpu::TextureFormat, precompiled: bool) -> BackdropBlurBase;
     backdrop_composite_base: get_backdrop_composite_base / put_backdrop_composite_base (uber: UberKey, precompiled: bool) -> BackdropCompositeBase;
     backdrop_composite_pipelines: get_backdrop_composite_pipeline / put_backdrop_composite_pipeline (uber: UberKey, format: wgpu::TextureFormat, precompiled: bool) -> BackdropCompositePipelines;
+    backdrop_blit: get_backdrop_blit / put_backdrop_blit (format: wgpu::TextureFormat) -> wgpu::RenderPipeline;
     #[cfg(not(target_arch = "wasm32"))]
     csd_corners: get_csd_corners / put_csd_corners (format: wgpu::TextureFormat) -> wgpu::RenderPipeline;
     damage_blit: get_damage_blit / put_damage_blit (format: wgpu::TextureFormat) -> wgpu::RenderPipeline;
@@ -420,6 +430,7 @@ cached_pipelines! {
     =>
     #[cfg(not(target_arch = "wasm32"))]
     csd_corners_shader: get_csd_corners_shader / put_csd_corners_shader -> wgpu::ShaderModule;
+    backdrop_blit_base: get_backdrop_blit_base / put_backdrop_blit_base -> BackdropBlitBase;
     damage_blit_base: get_damage_blit_base / put_damage_blit_base -> DamageBlitBase;
     damage_clear_base: get_damage_clear_base / put_damage_clear_base -> DamageClearBase;
 }
@@ -543,6 +554,36 @@ impl DevicePipelineCache {
         drop(dropped);
     }
 
+    /// Refills the cached uber shader on an existing `CachedUber` entry, dropping any displaced
+    /// or uninserted handle outside `store`'s lock.
+    pub(crate) fn set_uber_shader(&self, key: UberKey, shader: dxbc::Shaders) {
+        let mut shader = Some(shader);
+        let displaced = self.write(|s| {
+            let (_, u) = s.ubers.entries.iter_mut().find(|(k, _)| *k == key)?;
+            u.shader.replace(shader.take()?)
+        });
+        drop((displaced, shader));
+    }
+
+    /// Releases retained `wgpu::ShaderModule` handles while keeping compiled `RenderPipeline`s and layouts.
+    /// Drops happen outside `store`'s lock so wgpu drop paths cannot invert lock order.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn drop_shader_modules(&self) {
+        let mut dropped = Vec::new();
+        self.write(|s| {
+            let push = |out: &mut Vec<wgpu::ShaderModule>, sh: dxbc::Shaders| { out.push(sh.vertex); out.push(sh.fragment); };
+            for (_, u) in &mut s.ubers.entries { if let Some(sh) = u.shader.take() { push(&mut dropped, sh); } }
+            for (_, sh) in s.lcd_shaders.entries.drain(..) { push(&mut dropped, sh); }
+            for (_, b) in &mut s.backdrop_composite_base.entries { if let Some(sh) = b.composite.take() { push(&mut dropped, sh); } }
+            for (_, b) in &mut s.surface_alpha_base.entries { if let Some(sh) = b.shaders.take() { push(&mut dropped, sh); } }
+            if let Some(b) = &mut s.backdrop_blit_base && let Some(m) = b.module.take() { dropped.push(m); }
+            if let Some(b) = &mut s.damage_blit_base && let Some(m) = b.module.take() { dropped.push(m); }
+            if let Some(b) = &mut s.damage_clear_base && let Some(m) = b.module.take() { dropped.push(m); }
+            if let Some(m) = s.csd_corners_shader.take() { dropped.push(m); }
+        });
+        drop(dropped);
+    }
+
     fn read<R>(&self, f: impl FnOnce(&Store) -> R) -> Option<R> {
         if self.is_evicted() { return None; }
         #[cfg(not(target_arch = "wasm32"))]
@@ -553,14 +594,14 @@ impl DevicePipelineCache {
         Some(f(&guard))
     }
 
-    fn write(&self, f: impl FnOnce(&mut Store)) {
-        if self.is_evicted() { return; }
+    fn write<R>(&self, f: impl FnOnce(&mut Store) -> R) -> Option<R> {
+        if self.is_evicted() { return None; }
         #[cfg(not(target_arch = "wasm32"))]
         let mut guard = self.store.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(target_arch = "wasm32")]
         let mut guard = self.store.borrow_mut();
-        if self.is_evicted() { return; }
-        f(&mut guard);
+        if self.is_evicted() { return None; }
+        Some(f(&mut guard))
     }
 
     #[cfg(test)]
@@ -621,7 +662,8 @@ impl DevicePipelineGuard {
             let fresh = CacheHandle::new(DevicePipelineCache::new(Some(id)));
             #[cfg(any(target_os = "android", target_os = "linux"))]
             if let Some(dc) = disk_cache.take() {
-                fresh.write(|s| s.disk_cache = Some(dc));
+                let prev = fresh.write(|s| s.disk_cache.replace(dc));
+                drop(prev);
             }
             reg.push((id, CacheHandle::downgrade(&fresh)));
             fresh

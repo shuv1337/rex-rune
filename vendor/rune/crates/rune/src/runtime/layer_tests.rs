@@ -248,8 +248,8 @@ fn dissolve_adds_direct_primitives_and_native_surfaces_then_clamps_before_opacit
     let surface = NativeSurface::new();
     surface.push_bytes(ByteFrame { width: 1, height: 1, format: Format::Bgra, color: ColorInfo::default(),
         planes: [vec![255, 0, 0, 255], vec![]] }, 1).unwrap();
-    renderer.prepare_surfaces(&gpu.device, &gpu.queue, &[SurfaceDraw { surface, fit: SurfaceFit::Fill,
-        before_instance: 3, rect: bounds, radii: [0.0; 4], clip: NO_CLIP, fade: [0; 4], opacity: 1.0 }], (32, 16));
+    renderer.prepare_surfaces(&gpu.device, &gpu.queue, &[SurfaceDraw { fit: SurfaceFit::Fill,
+        before_instance: 3, ..SurfaceDraw::new(surface, bounds) }], (32, 16));
     let out = pixels(&gpu, &renderer, &target);
     // Red + blue saturates alpha to 1, then .5 opacity composites over green with source-over.
     near(&out[(8*32+16)*4..(8*32+17)*4], [128,128,128,255]);
@@ -444,15 +444,13 @@ fn opacity_motion_samples_group_alpha_until_the_terminal_frame() {
 }
 
 #[test]
-fn isolated_layers_preserve_image_video_spring_and_list_order() {
+fn isolated_layers_preserve_image_video_and_list_order() {
     use crate::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface, SurfaceDraw, SurfaceFit};
-    use crate::gpu::springs::{Node, Track};
     use crate::pixels::Pixels;
     let Some(gpu) = Gpu::test_headless() else { return };
     let bounds = [4.0, 4.0, 24.0, 8.0];
     let mut content = group(bounds, 0.5, [1.0, 0.0, 0.0, 1.0]);
-    // A glyph, a vector and a page-1 image inside the nonzero-origin layer. Absolute spring
-    // indices differ from local draw indices, so a shifted subrange would use the wrong node.
+    // A glyph, a vector and a page-1 image inside the nonzero-origin layer.
     let mut atlas = crate::text::TextSystem::default().atlas;
     atlas.data.resize(crate::text::ATLAS_SIZE.pow(2) as usize, 0);
     atlas.data[0] = 255; atlas.dirty = Some((0, 1));
@@ -467,19 +465,14 @@ fn isolated_layers_preserve_image_video_spring_and_list_order() {
     content.insert(4, Instance { rect: [15.0, 6.0, 2.0, 2.0], fill: [0.0, 0.0, 0.0, 1.0],
         params: [image.page as f32, KIND_IMAGE, 0.0, 1.0], uv: image.rect.map(|v| v as f32), clip: NO_CLIP, ..Instance::zeroed() });
     let prefix = [rect([0.0, 0.0, 2.0, 2.0], [1.0; 4])];
-    let zero = Track::constant(0.0);
-    let nodes = [Node { x: zero, y: zero, opacity: Track::constant(1.0) },
-        Node { x: Track::constant(1.0), y: zero, opacity: Track::constant(1.0) }];
-    let mut ids = vec![0; prefix.len() + content.len()];
-    ids[4] = 1; // glyph at absolute index 4, translated from x=9 to x=10
-    let mut renderer = Renderer::with_springs(&gpu.device, OFFSCREEN_FORMAT, &nodes, &ids);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let ranges = renderer.prepare_lists(&gpu.device, &gpu.queue, &mut atlas, &[&prefix, &content], (32, 16));
     renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
     let surface = NativeSurface::new();
     surface.push_bytes(ByteFrame { width: 2, height: 2, format: Format::Bgra, color: ColorInfo::default(),
         planes: [[255, 0, 0, 255].repeat(4), vec![]] }, 1).unwrap();
-    renderer.prepare_surfaces(&gpu.device, &gpu.queue, &[SurfaceDraw { surface, fit: SurfaceFit::Fill,
-        before_instance: 4, rect: [22.0, 6.0, 2.0, 2.0], radii: [0.0; 4], clip: NO_CLIP, fade: [0; 4], opacity: 1.0 }], (32, 16));
+    renderer.prepare_surfaces(&gpu.device, &gpu.queue, &[SurfaceDraw { fit: SurfaceFit::Fill,
+        before_instance: 4, ..SurfaceDraw::new(surface, [22.0, 6.0, 2.0, 2.0]) }], (32, 16));
     let format = wgpu::TextureFormat::Rgba8Unorm;
     renderer.add_format(&gpu.device, format);
     let target = Offscreen::with_format(&gpu.device, 32, 16, format);
@@ -496,7 +489,7 @@ fn isolated_layers_preserve_image_video_spring_and_list_order() {
     }
     target.copy(&mut enc); renderer.submit(&gpu.queue, enc);
     let out = target.read(&gpu.device);
-    for (x, y, want) in [(0,0,[255;4]), (9,6,[128,0,0,128]), (10,6,[128;4]), (15,6,[0,128,0,128]), (22,6,[0,0,128,128])] {
+    for (x, y, want) in [(0,0,[255;4]), (9,6,[128;4]), (10,6,[128,0,0,128]), (15,6,[0,128,0,128]), (22,6,[0,0,128,128])] {
         near(&out[(y*32+x)*4..(y*32+x+1)*4], want);
     }
 }

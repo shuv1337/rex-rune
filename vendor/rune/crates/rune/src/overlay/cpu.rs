@@ -1,5 +1,5 @@
 //! Opt-in permanent CPU presentation path for transparent overlays on Windows
-//! (`ConfiguredOverlay::renderer(RendererKind::Cpu)`).
+//! (`OverlaySpec::renderer(RendererKind::Cpu)`).
 //!
 //! Keeps the default `RendererKind::Gpu` overlay path untouched (`overlay/draw.rs` and
 //! `overlay/surface.rs` take zero new branches for GPU overlays). On Windows, a CPU overlay creates
@@ -166,6 +166,8 @@ const fn needs_gpu_bit(reason: NeedsGpu) -> u16 {
         NeedsGpu::SlugText => 1 << 2,
         NeedsGpu::LayerBlur => 1 << 3,
         NeedsGpu::ElementShader => 1 << 10,
+        NeedsGpu::LayerMask => 1 << 11,
+        NeedsGpu::LayerMotionBlur => 1 << 12,
         NeedsGpu::TurnedLayer => 1 << 4,
         NeedsGpu::BackdropBlur => 1 << 5,
         NeedsGpu::Effect => 1 << 6,

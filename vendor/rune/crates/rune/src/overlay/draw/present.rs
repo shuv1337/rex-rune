@@ -16,6 +16,9 @@ impl OverlayFrame<'_> {
             return false;
         };
         let ok = crate::window::reblend_core(&live.surface, gpu, &mut live.config, renderer, &mut live.alpha, self.app.rt_mut(), Some(&mut self.core.meter));
+        if ok && crate::window::is_wide_color_config(&live.config) {
+            self.core.wide_color_blend = if self.app.rt().srgb_blend() { crate::WideColorBlend::Srgb } else { crate::WideColorBlend::Linear };
+        }
         live.reset_damage();
         #[cfg(target_os = "windows")]
         live.slot.reconfigured(ok);
@@ -344,7 +347,7 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
     }
     let first_surface_frame = !live.presented_once;
     #[cfg(target_os = "macos")]
-    let native_blocking = overlay.presume || live.materials.native();
+    let native_blocking = overlay.presume || live.materials.native() || live.native_views.requires_sync();
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     let native_blocking = live.materials.native();
     #[cfg(not(any(target_os = "macos", all(target_os = "windows", feature = "windows-system-material"))))]

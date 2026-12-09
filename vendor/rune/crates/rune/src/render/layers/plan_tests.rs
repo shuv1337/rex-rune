@@ -23,7 +23,7 @@ struct Spec {
     blur: f32,
     fade: u32,
     clip: [f32; 4],
-    turn: Option<(f32, [f32; 2])>,
+    turn: Option<LayerTransform>,
     hole: [f32; 4],
     /// The ordinary draws its scope opens with, before any child layer's.
     draws: u32,
@@ -70,7 +70,7 @@ fn scenes() -> Vec<Vec<Spec>> {
             Spec { opacity: 0.5, ..Spec::child(0, [8.0, 4.0, 18.0, 7.0], window) }],
         // A turned cache, whose hit writes the same turned composite as its miss, and a fade that
         // isolates without a target of its own.
-        vec![Spec { turn: Some((0.3, [16.0, 8.0])), ..Spec::cached([8.0, 4.0, 16.0, 8.0], window, (31, 4)) },
+        vec![Spec { turn: Some(LayerTransform::Rotate { angle: 0.3, pivot: [16.0, 8.0] }), ..Spec::cached([8.0, 4.0, 16.0, 8.0], window, (31, 4)) },
             Spec { fade: 1200, hole: [16.0, 8.0, 6.0, 8.0], ..Spec::plain([6.0, 2.0, 12.0, 12.0], window) }],
         // A cached card that blurs widely: its target and the scratch's own work target are three
         // 64×64 textures, more than the budget below will keep.
@@ -122,8 +122,8 @@ fn plan_of(scene: &[Spec], held: &[Held]) -> Vec<Layer> {
         Layer {
             begin: begin[index], end: end[index], parent: spec.parent,
             edges: spec.edges, vis: spec.vis, clip: spec.clip, limit: NO_CLIP,
-            fade: [0, 0, 0, spec.fade], opacity: spec.opacity, blend: spec.blend, blur: spec.blur,
-            shader: None, support: 0.0, cache: spec.cache, cached_hit: false, planned: planned[index], turn: spec.turn,
+            fade: [0, 0, 0, spec.fade], opacity: spec.opacity, blend: spec.blend, blend_mode: BlendMode::Normal, blur: spec.blur,
+            shader: None, mask: None, motion_blur: None, motion_blur_reach: [0.0; 2], support: 0.0, cache: spec.cache, cached_hit: false, planned: planned[index], turn: spec.turn,
             free: spec.turn.is_some(), frame: spec.edges, hole: spec.hole,
         }
     }).collect()
@@ -139,7 +139,7 @@ struct OldLayer {
     edges: [f32; 4], vis: [f32; 4], rect: [f32; 4],
     cache: Option<(u64, u64)>, cache_target: Option<(u64, u64)>,
     opacity: f32, blend: Blend, blur: f32, fade: [u32; 4], clip: [f32; 4],
-    turn: Option<(f32, [f32; 2])>, hole: [f32; 4],
+    turn: Option<LayerTransform>, hole: [f32; 4],
     show: OldShow,
 }
 
@@ -179,7 +179,7 @@ struct OldHeld {
     content: [f32; 2],
     blur: Option<OldScratch>,
     /// The turn the composite quad was written with.
-    quad: Option<(f32, [f32; 2])>,
+    quad: Option<LayerTransform>,
 }
 
 impl OldHeld {
@@ -412,7 +412,7 @@ fn finish(pools: &mut Old, plan: &[Layer], dispositions: &[Disposition], stamp: 
                 // The plan dropped a scratch the layer no longer wants (`Move::Unblur`).
                 if plan[index].blur > 0.0 { t.blur(plan[index].blur, [rect[2], rect[3]]); }
             }
-            Disposition::Skip | Disposition::Inline => {}
+            Disposition::Skip | Disposition::Inline | Disposition::Tiled { .. } => {}
         }
     }
 }
@@ -826,4 +826,103 @@ fn oversized_target_drops_without_evicting_smaller_spares() {
     assert!(moves.contains(&Move::DropSlot(0)), "oversized target drops directly: {moves:?}");
     assert!(!moves.iter().any(|m| matches!(m, Move::Park(_) | Move::Drop(_))), "must not park or evict spares: {moves:?}");
     assert_eq!(pools.spare.len(), 2, "smaller warm spares stay intact");
+}
+
+#[test]
+fn bpp_scaled_budgets_match_pixel_capacity_and_target_caps() {
+    // SDR (4 B/px): 16 MiB cache / 8 MiB spare (-24 MiB combined vs 8 B/px HDR baseline).
+    assert_eq!(default_cache_budget_for_bpp(4), 16 * 1024 * 1024);
+    assert_eq!(spare_bytes_for_bpp(4), 8 * 1024 * 1024);
+    // HDR (8 B/px): 32 MiB cache / 16 MiB spare preserved.
+    assert_eq!(default_cache_budget_for_bpp(8), DEFAULT_CACHE_BUDGET);
+    assert_eq!(spare_bytes_for_bpp(8), SPARE_BYTES);
+    // Exact 1:1 64x64 bucket parity with MAX_RETAINED_TARGETS (1,024) and MAX_SPARE_TARGETS (512).
+    for bpp in [4u64, 8] {
+        let bucket = 64 * 64 * bpp;
+        assert_eq!((default_cache_budget_for_bpp(bpp) / bucket) as usize, MAX_RETAINED_TARGETS);
+        assert_eq!((spare_bytes_for_bpp(bpp) / bucket) as usize, MAX_SPARE_TARGETS);
+    }
+    // Full-viewport 2780x1439 (2816x1472 bucket) fits inside SDR cache (15.8125 MiB <= 16 MiB)
+    // but drops directly instead of parking in spares (15.8125 MiB > 8 MiB).
+    let viewport_sdr = 2816u64 * 1472 * 4;
+    assert!(viewport_sdr <= default_cache_budget_for_bpp(4));
+    assert!(viewport_sdr > spare_bytes_for_bpp(4));
+}
+
+#[test]
+fn sdr_spare_cap_drops_oversized_and_bounds_pool_to_8_mib() {
+    #[derive(Clone, Copy)]
+    struct TestHeld(Held);
+    impl Describe for TestHeld {
+        fn held(&self) -> Held { self.0 }
+    }
+    let mk = |size: [u32; 2], bpp: u64, last_used: u64| {
+        TestHeld(Held {
+            size,
+            bytes: u64::from(size[0]) * u64::from(size[1]) * bpp,
+            cache: None,
+            last_used,
+            content: [0.0; 2],
+        })
+    };
+
+    // 1. Closing a full-viewport SDR target (2816x1472 @ 4 B/px = 15.8125 MiB > 8 MiB spare cap)
+    //    drops directly without evicting smaller warm spares.
+    let mut planner = Planner::default();
+    let slots = vec![Some(mk([2816, 1472], 4, 10))];
+    let spare = vec![mk([64, 64], 4, 1), mk([128, 64], 4, 2)];
+    let view = Pools { slots: &slots, retained: &[], spare: &spare, bpp: 4 };
+    let flat = [Spec::plain([0.0, 0.0, 64.0, 64.0], [0.0, 0.0, 64.0, 64.0])];
+    planner.decide(&plan_of(&flat, &[]), &view, default_cache_budget_for_bpp(4), true, 4096, 16384);
+    assert!(planner.moves.contains(&Move::DropSlot(0)), "15.81 MiB SDR target must drop directly: {:?}", planner.moves);
+    assert!(!planner.moves.iter().any(|m| matches!(m, Move::Park(_) | Move::Drop(_))));
+
+    // 2. Closing nine 512x512 layers parks at most 8 on BOTH SDR (8 MiB) and HDR (16 MiB).
+    for bpp in [4u64, 8] {
+        let slots: Vec<Option<TestHeld>> = (0..9).map(|i| Some(mk([512, 512], bpp, i as u64 + 1))).collect();
+        let mut spare: Vec<TestHeld> = Vec::new();
+        let specs: Vec<Spec> = (0..9).map(|_| Spec::plain([0.0, 0.0, 64.0, 64.0], [0.0, 0.0, 64.0, 64.0])).collect();
+        let view = Pools { slots: &slots, retained: &[], spare: &spare, bpp };
+        planner.decide(&plan_of(&specs, &[]), &view, default_cache_budget_for_bpp(bpp), true, 4096, 16384);
+        let mut live = slots;
+        for &m in &planner.moves {
+            match m {
+                Move::Park(s) => { if let Some(t) = live[s].take() { spare.push(t); } }
+                Move::Drop(Kept::Spare(at)) => { spare.swap_remove(at); }
+                Move::DropSlot(s) => { live[s] = None; }
+                _ => {}
+            }
+        }
+        assert_eq!(spare.len(), 8, "bpp={bpp}: nine 512x512 layers must park 8 spares");
+        let kept_bytes: u64 = spare.iter().map(|t| t.0.bytes).sum();
+        assert_eq!(kept_bytes, spare_bytes_for_bpp(bpp));
+        assert!(spare.iter().all(|t| t.0.last_used >= 2), "oldest spare (last_used=1) must be evicted first");
+    }
+}
+
+#[test]
+fn budget_sync_tracks_format_bpp_and_preserves_explicit_override() {
+    let mut sync = BudgetSync::Default(DEFAULT_CACHE_BUDGET);
+    let mut budget = DEFAULT_CACHE_BUDGET;
+    // Initial SDR frame scales 32 MiB -> 16 MiB.
+    assert_eq!(step_budget_sync(&mut sync, budget, 4), Some(16 * 1024 * 1024));
+    budget = 16 * 1024 * 1024;
+    // Switching SDR -> HDR -> SDR follows bpp when no override was set.
+    assert_eq!(step_budget_sync(&mut sync, budget, 8), Some(32 * 1024 * 1024));
+    budget = 32 * 1024 * 1024;
+    assert_eq!(step_budget_sync(&mut sync, budget, 4), Some(16 * 1024 * 1024));
+    // Caller sets explicit 24 MiB override -> preserved across all bpp switches.
+    budget = 24 * 1024 * 1024;
+    assert_eq!(step_budget_sync(&mut sync, budget, 4), None);
+    assert_eq!(sync, BudgetSync::Explicit);
+    assert_eq!(step_budget_sync(&mut sync, budget, 8), None);
+    // Even if caller later picks 32 MiB (the HDR default), stay Explicit on SDR.
+    budget = DEFAULT_CACHE_BUDGET;
+    assert_eq!(step_budget_sync(&mut sync, budget, 4), None);
+
+    // After an SDR sync (16 MiB), explicitly setting DEFAULT_CACHE_BUDGET (32 MiB) locks Explicit.
+    let mut sdr_sync = BudgetSync::Default(DEFAULT_CACHE_BUDGET);
+    let _ = step_budget_sync(&mut sdr_sync, DEFAULT_CACHE_BUDGET, 4);
+    assert_eq!(step_budget_sync(&mut sdr_sync, DEFAULT_CACHE_BUDGET, 4), None);
+    assert_eq!(sdr_sync, BudgetSync::Explicit);
 }

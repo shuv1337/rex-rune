@@ -106,6 +106,7 @@ pub(in crate::runtime) struct NodeCache {
     pub(in crate::runtime) rel_bounds: [f32; 4],
     pub(in crate::runtime) glyphs: usize,
     pub(in crate::runtime) commit_gen: u64,
+    pub(in crate::runtime) has_screen_units: bool,
     /// `El::system_material` draws recorded while painting this cached layer; empty (zero heap
     /// allocation) for cached subtrees with no material elements.
     pub(in crate::runtime) materials: Vec<CachedMaterial>,
@@ -120,6 +121,8 @@ pub(in crate::runtime) struct ActiveCache {
     pub(in crate::runtime) size: [f32; 2],
     /// Rectangular clip outside the cached layer (before isolation cleared `paint_clip`).
     pub(in crate::runtime) outer_clip: [f32; 4],
+    pub(in crate::runtime) outer_vis: [f32; 4],
+    pub(in crate::runtime) allow_tiled: bool,
     pub(in crate::runtime) vp: [f32; 4],
     pub(in crate::runtime) outer_turn: Option<Turn>,
     pub(in crate::runtime) cur_scale: f32,
@@ -133,6 +136,7 @@ pub(in crate::runtime) struct ActiveCache {
     /// hover group and the window-wide state in `build`'s paint hash.
     pub(in crate::runtime) paint_hash: u64,
     pub(in crate::runtime) pass: RasterPass,
+    pub(in crate::runtime) has_screen_units: bool,
 }
 
 impl NodeCache {
@@ -149,14 +153,14 @@ impl NodeCache {
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn open(&self, eff_scale: f32, s: f32, settled: bool, now: f64, commit_gen: u64,
-        is_resident: bool, scale_motion: ScaleMotion, paint_hash: u64, check: impl FnOnce() -> bool,
+        is_resident: bool, scale_motion: ScaleMotion, allow_scale_elide: bool, paint_hash: u64, check: impl FnOnce() -> bool,
         glyph_start: usize) -> (ScaleSettle, RasterPass, Option<AnotherFrame>) {
         let env_same = (s - self.env_scale).abs() <= 1e-4 && !settled;
         let mut scale = self.scale;
         let scale_diff = (eff_scale - self.raster_scale).abs() > 1e-4;
         let same_commit = commit_gen == self.commit_gen;
-        let eligible = same_commit && scale_diff && env_same && is_resident && matches!(self.phase, RasterPhase::Raster { .. });
-        let pending = scale.step(eff_scale, now, !env_same, 1e-4, eligible);
+        let eligible = allow_scale_elide && same_commit && scale_diff && env_same && is_resident && matches!(self.phase, RasterPhase::Raster { .. });
+        let pending = scale.step(eff_scale, now, !env_same || !allow_scale_elide, 1e-4, eligible);
         let scale_settling = eligible && (matches!(pending, Effects::One(_)) || scale_motion == ScaleMotion::Moving);
         // A commit can change any paint property. Never use a partial
         // model hash to skip checking the actual emitted draw output.
@@ -214,7 +218,7 @@ impl RuntimeCore {
             self.paint.cache_inside_scratch.resize(n_nodes, false);
             for i in 0..n_nodes {
                 let n = &self.tree.nodes[i];
-                self.paint.cache_inside_scratch[i] = n.vis_flags.cache() || n.parent.is_some_and(|p| self.paint.cache_inside_scratch[p]);
+                self.paint.cache_inside_scratch[i] = n.vis_flags.cache() || n.parent().is_some_and(|p| self.paint.cache_inside_scratch[p]);
             }
             self.fold_scoped_cache_state(sel_ranges, mark_ranges);
             let focus_frame = self.kbd.focus.path().map(|path| {
@@ -225,7 +229,7 @@ impl RuntimeCore {
                     entered_by_keys: self.kbd.focus.entered_by_keys(),
                     force_rings: self.commit.defaults.force_focus_rings,
                     path,
-                    last_seg: keyboard.then(|| path.rsplit('/').next()).flatten(),
+                    last_seg: path.rsplit('/').next(),
                 }
             });
             let store = self.scene.store();
@@ -238,7 +242,7 @@ impl RuntimeCore {
                     || self.sticky_of(i).is_some()
                     || n.above.is_some()
                     || n.vis.cold.get().is_some_and(|vc| {
-                        let desc = n.parent.is_some_and(|p| self.paint.cache_inside_scratch[p]);
+                        let desc = n.parent().is_some_and(|p| self.paint.cache_inside_scratch[p]);
                         vc.shader.as_ref().is_some_and(|s| s.uses_clock() || s.has_live())
                             || (desc && vc.clip_in_scroll)
                             || (vc.backdrop_blur > 0.0
@@ -254,16 +258,17 @@ impl RuntimeCore {
                                 .get(n.id, P_ICON_PROGRESS)
                                 .map(crate::AnimPlayback::progress)
                                 .unwrap_or(n.vis.icon_playback);
-                            n.vis.icon.is_some_and(|(ic, _)| {
-                                let clock = self.paint.icon_playback_clock(n.id, n.id.0, ic as *const crate::text::Icon as usize);
+                            n.vis.icon.as_ref().is_some_and(|(ic, _)| {
+                                let clock = self.paint.icon_playback_clock(n.id, n.id.0, ic.cache_key());
                                 let input = crate::text::PlaybackInput { playback: el_pb, clock, reduced_motion: false };
-                                self.text.icon_anim_live_with_playback(ic, self.t, input)
-                            }) || n.text.as_ref().is_some_and(|t| {
+                                self.text.icon_anim_live_with_playback_source(ic, self.t, input)
+                            }) || n.text().is_some_and(|t| {
                                 t.cold.pills.iter().any(|p| {
                                     p.icon.is_some_and(|ic| {
                                         let scope = super::content::icon::pill_icon_scope(n.id, p.start);
                                         let pb = p.icon_playback.unwrap_or(el_pb);
-                                        let clock = self.paint.icon_playback_clock(n.id, scope, ic as *const crate::text::Icon as usize);
+                                        let key = crate::text::IconCacheKey::Static(ic as *const crate::text::Icon as usize);
+                                        let clock = self.paint.icon_playback_clock(n.id, scope, key);
                                         let input = crate::text::PlaybackInput { playback: pb, clock, reduced_motion: false };
                                         self.text.icon_anim_live_with_playback(ic, self.t, input)
                                     })
@@ -281,7 +286,8 @@ impl RuntimeCore {
                     // atlas slot, so identical image primitives do not imply identical raster contents.
                     || n.vis.pixels.is_some()
                     || n.vis.web_image.is_some()
-                    || n.text.as_ref().is_some_and(|t| t.cold.pills.iter().any(crate::text::PillChip::has_image))
+                    || n.native_view.is_some()
+                    || n.text().is_some_and(|t| t.cold.pills.iter().any(crate::text::PillChip::has_image))
                     || n.vis.surface.is_some()
                     // Native material views (macOS, opt-in Windows) and Wayland compositor blur
                     // regions alter fills, punch shadow holes, and read live ancestor clips, so
@@ -289,27 +295,27 @@ impl RuntimeCore {
                     // recorded rects on elision.
                     || (n.material.is_some() && self.paint.tracks_native_materials())
                     // Never retain a raster of a secret, even when the field is unfocused.
-                    || n.text.as_ref().is_some_and(|t| t.redacted)
+                    || n.text().is_some_and(|t| t.redacted)
                     || n.input.as_ref().is_some_and(|inp| inp.edit.focused || inp.edit.is_secure())
                     || self.edit.caret_blink.is_target_node(n.id)
-                    || n.text.as_ref().is_some_and(|t| t.cold.advance_in.is_some());
-                let check = n.text.as_ref().is_some_and(|t| t.cold.live.is_some())
+                    || n.text().is_some_and(|t| t.cold.advance_in.is_some());
+                let check = n.text().is_some_and(|t| t.cold.live.is_some())
                     || n.live.iter().any(|b| !n.vis_flags.cache() || !matches!(b.property, crate::live::Property::Offset | crate::live::Property::Scale));
                 self.paint.cache_live_scratch[i] |= live;
                 self.paint.cache_check_scratch[i] |= check;
                 // Hover, press and link paint land without a commit (an instant track or a
                 // pointer move inside one text), so hash what this frame samples.
-                let links = n.text.as_ref().is_some_and(|t| !t.cold.links.is_empty());
+                let links = n.text().is_some_and(|t| !t.cold.links.is_empty());
                 let shape_rev = if self.tree.has_versioned_shapes() {
                     n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref()).filter(|sb| sb.is_versioned()).map(|sb| sb.effective_rev(self.paint.passive_shape_mode))
                 } else {
                     None
                 };
-                if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() || n.vis.tracks_press() || n.vis.cold.get().is_some_and(|c| c.group_motion.is_some()) || n.vis.brightness != 1.0 || self.scene.store().has(n.id, P_BRIGHTNESS) || n.handlers.get().is_some_and(|h| h.press_scale.is_some() || h.press_offset.is_some()) || links || shape_rev.is_some() {
+                if n.vis.tracks_hover_paint() || n.vis.tracks_hover_scale() || n.vis_flags.hover_group() || n.vis.tracks_press() || n.vis.cold.get().is_some_and(|c| c.group_motion.is_some()) || n.vis.brightness != 1.0 || self.scene.store().has(n.id, P_BRIGHTNESS) || n.vis.rotate_y != 0.0 || self.scene.store().has(n.id, P_ROTATE_Y) || n.handlers.get().is_some_and(|h| h.press_scale.is_some() || h.press_offset.is_some()) || links || shape_rev.is_some() {
                     let mut ph = rune_motion::Fx::default();
                     ph.write_u8(CACHE_TAG_NODE);
                     ph.write_u64(n.id.0);
-                    for prop in [P_HOVER, P_GROUP_LIT, P_PRESS, P_PRESS_SCALE, P_PRESS_OX, P_PRESS_OY, P_BRIGHTNESS] {
+                    for prop in [P_HOVER, P_GROUP_LIT, P_HOVER_SCALE, P_GROUP_SCALE, P_PRESS, P_PRESS_SCALE, P_PRESS_OX, P_PRESS_OY, P_BRIGHTNESS, P_ROTATE_Y] {
                         ph.write_u32(self.scene.get(n.id, prop).unwrap_or(0.0).to_bits());
                     }
                     if links { self.link_states(i).hash(&mut ph); }
@@ -329,7 +335,7 @@ impl RuntimeCore {
                         fold_cache_hash(&mut self.paint.cache_paint_scratch, i, fh.finish());
                     }
                 }
-                if let Some(p) = n.parent {
+                if let Some(p) = n.parent() {
                     self.paint.cache_paint_scratch[p] = self.paint.cache_paint_scratch[p].wrapping_add(self.paint.cache_paint_scratch[i]);
                     // A lifted descendant draws outside this raster; don't elide its inputs.
                     self.paint.cache_live_scratch[p] |= self.paint.cache_live_scratch[i] || n.vis_flags.raise();
@@ -427,15 +433,20 @@ impl RuntimeCore {
         if let Some(fc) = n.focus.get() {
             if fc.ring.is_some() {
                 if let Some(key) = fc.ring_for.as_deref() {
-                    if f.last_seg.is_some_and(|seg| element_path::segment_matches_key(seg, key)) {
+                    if (fc.ring_always || f.keyboard)
+                        && f.last_seg.is_some_and(|seg| element_path::segment_matches_key(seg, key))
+                    {
                         mask |= 1 << 1;
                     }
                 } else if fc.within {
-                    if self.focus_within(i) && (!fc.within_keyboard || f.entered_by_keys) {
+                    if self.within_ring_active(i, fc, f.entered_by_keys) {
                         mask |= 1 << 2;
                     }
-                } else if !f.force_rings && f.keyboard && self.focus_ring_visible(i) {
-                    mask |= 1 << 4;
+                } else if !f.force_rings
+                    && (fc.ring_always || f.keyboard)
+                    && self.focus_ring_owner_focused(i)
+                {
+                    mask |= if fc.ring_always { 1 << 7 } else { 1 << 4 };
                 }
             }
             if fc.flat_within && self.focus_within(i) {
@@ -456,7 +467,7 @@ impl RuntimeCore {
         if f.keyboard {
             let vc = n.vis.cold.get();
             let tracks_group = vc.is_none_or(|c| c.group_motion.is_none())
-                && (n.group_fade
+                && (n.group_fade()
                     || vc.is_some_and(|c| {
                         c.group_opacity.is_some()
                             || c.group_fill.is_some()
@@ -497,17 +508,17 @@ pub(in crate::runtime) fn cached_bounds(mut bounds: [f32; 4], insts: &[Instance]
         } else {
             let active_turn = turn_stack.last().copied().flatten();
             let (mut c0, mut c1, mut c2, mut c3) = if inst.params[1] == crate::render::KIND_LAYER {
-                let next = if inst.border[1] != 0.0 {
-                    let own = Turn::about(inst.border[1], [inst.border[2], inst.border[3]], inst.rect, NO_CLIP);
-                    Some(active_turn.map_or(own, |t| t.after(own)))
-                } else {
-                    active_turn
+                let lt = inst.layer_transform();
+                let own_turn = lt.map(|lt| Turn::from_layer(lt, inst.rect, NO_CLIP));
+                let next = match own_turn {
+                    Some(own) => Some(active_turn.map_or(own, |t| t.after(own))),
+                    None => active_turn,
                 };
                 turn_stack.push(next);
                 let g = (3.0 * crate::render::layer_blur::sigma(inst.params[2])).ceil();
                 let mut r = [inst.rect[0] - g, inst.rect[1] - g, inst.rect[0] + inst.rect[2] + g, inst.rect[1] + inst.rect[3] + g];
-                if inst.border[1] != 0.0 {
-                    r = Turn::about(inst.border[1], [inst.border[2], inst.border[3]], inst.rect, NO_CLIP).bbox(r);
+                if let Some(own) = own_turn {
+                    r = own.bbox(r);
                 }
                 (
                     r[0].max(inst.clip[0]),
@@ -624,7 +635,11 @@ impl state::PaintState {
         let b3 = (bounds[3] + layer_grow).ceil();
         let bw = (b2 - b0).max(0.0);
         let bh = (b3 - b1).max(0.0);
-        if bw > crate::render::MAX_CACHE_DIM as f32 || bh > crate::render::MAX_CACHE_DIM as f32 {
+        let fits_mono = bw <= crate::render::MAX_CACHE_DIM as f32 && bh <= crate::render::MAX_CACHE_DIM as f32;
+        let is_additive = instances[start].params[0] == crate::render::shader_consts::LAYER_ADDITIVE_PARAM;
+        let fits_tiled = !fits_mono && ac.allow_tiled && layer_grow == 0.0 && !is_additive
+            && ac.outer_turn.is_none() && crate::render::can_tile_cache_bounds([b0, b1, b2, b3]);
+        if !fits_mono && !fits_tiled {
             self.evict_cache(text, ac.node_id);
             let before = instances.len();
             let opacity = instances[start].fill[3];
@@ -634,11 +649,18 @@ impl state::PaintState {
             }
             return;
         }
+        if fits_tiled {
+            h.write_i64(((ac.origin[0] - b0) * 64.0).round() as i64);
+            h.write_i64(((ac.origin[1] - b1) * 64.0).round() as i64);
+        }
         let mut sig = h.finish();
         if sig == 0 { sig = 1; }
         let rel_bounds = [b0 - ac.origin[0], b1 - ac.origin[1], b2 - ac.origin[0], b3 - ac.origin[1]];
         let glyphs = *glyph_count - glyph_start;
-        let is_resident = text.atlas.resident_caches.get(&ac.node_id.0) == Some(&sig);
+        let is_tiled = fits_tiled || text.atlas.resident_cache_tiles.contains_key(&ac.node_id.0);
+        let is_resident = text.atlas.resident_caches.get(&ac.node_id.0) == Some(&sig)
+            && (!is_tiled || crate::render::tiled_cache_resident(
+                &text.atlas.resident_cache_tiles, ac.node_id.0, sig, [b0, b1, b2, b3], ac.outer_vis));
         if cached_materials.is_empty()
             && let Some(prev) = self.node_caches.get_mut(&ac.node_id)
         {
@@ -654,6 +676,7 @@ impl state::PaintState {
             rel_bounds,
             glyphs,
             commit_gen,
+            has_screen_units: ac.has_screen_units,
             materials: cached_materials,
         });
         if is_resident && surfaces.len() == surface_start {
@@ -779,5 +802,6 @@ impl state::PaintState {
     fn evict_cache(&mut self, text: &mut TextSystem, id: NodeId) {
         self.node_caches.remove(&id);
         text.atlas.resident_caches.remove(&id.0);
+        text.atlas.resident_cache_tiles.remove(&id.0);
     }
 }

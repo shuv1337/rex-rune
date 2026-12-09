@@ -67,6 +67,22 @@ impl Host {
     /// The window shown, or not, so far: the shown one, and nothing while it's hidden.
     pub(in crate::window) fn shown_win(&self) -> Option<&Win> { self.win.as_ref().filter(|_| self.life.shown()) }
 
+    /// Marks the currently shown window active (clearing `idle` and any cached resting snapshot),
+    /// non-quiet and touched, drops any active frame hold, and requests a redraw.
+    pub(super) fn request_active_redraw(&mut self) {
+        if !self.life.shown() || self.win.is_none() {
+            return;
+        }
+        self.reset_frame_hold();
+        self.idle = false;
+        if let Some(w) = self.win.as_mut() {
+            crate::window::Presented::invalidate(&mut w.presented);
+            w.timer_frame.no_longer_quiet();
+            w.loop_frame.touched();
+            w.request_redraw();
+        }
+    }
+
     /// The window as a reveal finds it.
     fn found(&self) -> Found {
         let Some(w) = &self.win else { return Found::Missing };
@@ -129,6 +145,8 @@ impl Host {
                     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
                     let was_shown = self.life.shown();
                     self.life.show();
+                    #[cfg(target_os = "macos")]
+                    self.sync_display_frame_latency();
                     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
                     if !was_shown {
                         self.note_wayland_flash_shown();
@@ -137,6 +155,7 @@ impl Host {
                     self.app.set_live_visible(live);
                     self.placement_watch.mark_dirty();
                     self.sync_keep_awake();
+                    self.sync_window_opacity_on_show();
                 }
                 RevealEffect::KeepSystemCover => {
                     self.life.show_preserving_system_cover();
@@ -144,6 +163,7 @@ impl Host {
                     self.app.set_live_visible(false);
                     self.placement_watch.mark_dirty();
                     self.sync_keep_awake();
+                    self.sync_window_opacity_on_show();
                 }
                 RevealEffect::CancelTimerFrame => self.app.rt_mut().cancel_timer_frame(),
                 RevealEffect::Number => if let Some(w) = &self.win {

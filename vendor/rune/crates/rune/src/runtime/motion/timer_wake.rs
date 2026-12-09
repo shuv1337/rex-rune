@@ -122,9 +122,11 @@ pub(crate) struct FrameState {
     pub(crate) live_text_gen: u64,
     pub(in crate::runtime) live_layout_gen: u64,
     pub(in crate::runtime) live_size_patches: Vec<commit::live_size::LiveSizePatch>,
+    pub(in crate::runtime) live_text_reflows: Vec<commit::live_size::LiveTextReflow>,
     pub(in crate::runtime) live_size_prev: Vec<(MRect, [f32; 4])>,
     pub(in crate::runtime) live_size_springs: bool,
     pub(in crate::runtime) cache_counts: crate::FrameCacheCounts,
+    pub(in crate::runtime) last_damage: crate::runtime::elements::LastDamage,
     last_dt: f64,
     /// Record `events` without a trace: headless runs. Live hosts turn it off.
     record_events: bool,
@@ -161,6 +163,7 @@ impl FrameState {
             poll_capped: false,
             compositor_redraw: false,
             cache_counts: crate::FrameCacheCounts::default(),
+            last_damage: crate::runtime::elements::LastDamage::default(),
             idle_meter: Default::default(),
             last_dt: 0.0,
             scene_setup: None,
@@ -174,6 +177,7 @@ impl FrameState {
             live_text_gen: 0,
             live_layout_gen: 0,
             live_size_patches: Vec::new(),
+            live_text_reflows: Vec::new(),
             live_size_prev: Vec::new(),
             live_size_springs: false,
             #[cfg(debug_assertions)]
@@ -354,6 +358,7 @@ impl FrameState {
     pub(in crate::runtime) fn rest(&mut self) {
         crate::runtime::rest::shrink_map(&mut self.live_subscriptions, 16);
         crate::runtime::rest::shrink_vec(&mut self.live_size_patches, 8);
+        crate::runtime::rest::shrink_vec(&mut self.live_text_reflows, 8);
         crate::runtime::rest::shrink_clear(&mut self.live_size_prev, 64);
     }
 
@@ -725,7 +730,7 @@ impl RuntimeCore {
         let stale = self.poll_alone(app);
         let steps = self.frame.pending.has_immediate_wake(self.clock);
         // A starved fill's wake draws the frame that resumes it; the poll alone never does.
-        Some(stale || self.host.window_frame.is_some() || steps || self.commit.virtual_fill.resuming(self.clock) || self.commit.virtual_items.fill_resuming(self.clock))
+        Some(stale || self.host.window_frame.is_some() || self.host.window_opacity.is_some() || steps || self.commit.virtual_fill.resuming(self.clock) || self.commit.virtual_items.fill_resuming(self.clock))
     }
 
     /// Whether the host asked for a frame after `resting_wake`. That frame doesn't poll again
@@ -775,7 +780,7 @@ impl RuntimeCore {
         #[cfg(feature = "hot")]
         if self.frame.has_hot() { return Some("live edit"); }
         if self.stale() { Some("a commit or input") }
-        else if self.commit.is_settling() || self.host.window_frame.is_some() { Some("a settle or window frame") }
+        else if self.commit.is_settling() || self.host.window_frame.is_some() || self.host.window_opacity.is_some() { Some("a settle or window frame") }
         else if self.pointer.hover_delays.waiting() || self.tooltip_waiting() || self.press_repeat_waiting() || self.drag_ends_pending() || self.pointer.drag_out_request.is_some() { Some("pointer work") }
         else if self.files_held() { Some("files") }
         else if self.live_pending() { Some("a live value") }

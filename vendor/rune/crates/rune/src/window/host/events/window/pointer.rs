@@ -20,15 +20,16 @@ impl Host {
         let Some(l) = self.win.as_mut() else { return };
         let app = &mut *self.app;
         let scale = l.window.scale_factor() as f32;
-        let phase = gesture_phase(phase);
+        let (phase, cancelled) = gesture_step(phase);
         if app.has_pointer_map() && app.rt().pointer_left() {
             match phase {
                 crate::GesturePhase::Began => app.rt_mut().wheel_began(),
+                crate::GesturePhase::Ended if cancelled => app.rt_mut().wheel_cancelled(),
                 crate::GesturePhase::Ended => app.rt_mut().wheel_ended(),
                 crate::GesturePhase::Moved => return,
             }
         } else {
-            host_events::wheel(app.rt_mut(), delta, phase, scale, self.mods);
+            host_events::wheel_step(app.rt_mut(), delta, phase, cancelled, scale, self.mods);
         }
         l.request_redraw();
         let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
@@ -37,7 +38,8 @@ impl Host {
     pub(super) fn on_pinch(&mut self, delta: f64, phase: winit::event::TouchPhase) {
         let Some(l) = self.win.as_mut() else { return };
         let app = &mut *self.app;
-        if host_events::magnify(app.rt_mut(), delta, gesture_phase(phase)) {
+        let (phase, cancelled) = gesture_step(phase);
+        if host_events::magnify(app.rt_mut(), delta, phase, cancelled) {
             l.request_redraw();
             let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
         }
@@ -46,7 +48,8 @@ impl Host {
     pub(super) fn on_rotation(&mut self, delta: f32, phase: winit::event::TouchPhase) {
         let Some(l) = self.win.as_mut() else { return };
         let app = &mut *self.app;
-        if host_events::rotate(app.rt_mut(), delta, gesture_phase(phase)) {
+        let (phase, cancelled) = gesture_step(phase);
+        if host_events::rotate(app.rt_mut(), delta, phase, cancelled) {
             l.request_redraw();
             let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
         }
@@ -61,6 +64,102 @@ impl Host {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    fn dispatch_dm_steps(
+        &mut self,
+        steps: Vec<crate::platform::win32::direct_manipulation::GestureStep>,
+        scale: f32,
+    ) -> bool {
+        use crate::platform::win32::direct_manipulation::GestureStep;
+        let mods = map_mods(self.mods);
+        let app = &mut *self.app;
+        let mut dispatched = false;
+        for step in steps {
+            match step {
+                GestureStep::Wheel { dx_px, dy_px, phase, momentum, cancelled } => {
+                    if app.has_pointer_map() && app.rt().pointer_left() {
+                        match phase {
+                            crate::GesturePhase::Began => { app.rt_mut().wheel_began(); dispatched = true; }
+                            crate::GesturePhase::Ended if cancelled => { app.rt_mut().wheel_cancelled(); dispatched = true; }
+                            crate::GesturePhase::Ended => { app.rt_mut().wheel_ended(); dispatched = true; }
+                            crate::GesturePhase::Moved => {}
+                        }
+                    } else if host_events::wheel_precise_step(
+                        app.rt_mut(), dx_px, dy_px, phase, momentum, cancelled, scale, mods,
+                    ) != host_events::WheelOutcome::Ignored
+                    {
+                        dispatched = true;
+                    }
+                }
+                GestureStep::Pinch { delta, phase, cancelled } => {
+                    if host_events::magnify(app.rt_mut(), delta, phase, cancelled) {
+                        dispatched = true;
+                    }
+                }
+            }
+        }
+        dispatched
+    }
+
+    /// Polls Windows `IDirectManipulation` right before a frame paints and dispatches queued
+    /// scroll/inertia or pinch steps. Returns `true` while another frame-paced poll is needed.
+    #[cfg(target_os = "windows")]
+    pub(in crate::window) fn flush_direct_manipulation(&mut self) -> bool {
+        if self.window_script.is_some() || self.poll_gpu_loss() {
+            return false;
+        }
+        let (steps, scale, keep_polling) = {
+            let Some(l) = self.win.as_ref() else { return false };
+            let Some(dm) = l.native.direct_manipulation.as_ref() else { return false };
+            if !dm.should_poll() {
+                return false;
+            }
+            let (steps, keep_polling) = dm.poll();
+            (steps, l.window.scale_factor() as f32, keep_polling)
+        };
+        if !steps.is_empty() {
+            self.sighted();
+            if let Some(l) = self.win.as_mut() {
+                l.timer_frame.no_longer_quiet();
+                l.loop_frame.touched();
+            }
+            if self.dispatch_dm_steps(steps, scale) {
+                self.reset_frame_hold();
+            }
+        }
+        keep_polling
+    }
+
+    /// Requests a redraw on `about_to_wait` when `DM_POINTERHITTEST` claimed a touchpad contact.
+    #[cfg(target_os = "windows")]
+    pub(in crate::window) fn wake_direct_manipulation_if_pending(&mut self) {
+        if self.window_script.is_some() || self.poll_gpu_loss() {
+            return;
+        }
+        if let Some(l) = self.win.as_ref()
+            && let Some(dm) = l.native.direct_manipulation.as_ref()
+            && dm.take_wake()
+        {
+            l.request_redraw();
+        }
+    }
+
+    /// Stops any active Windows `IDirectManipulation` gesture (e.g. focus loss or minimize) and
+    /// delivers cancelled `Ended` phase markers so handlers never see a dangling `Began`.
+    #[cfg(target_os = "windows")]
+    pub(in crate::window) fn cancel_direct_manipulation(&mut self) {
+        let (steps, scale) = {
+            let Some(l) = self.win.as_ref() else { return };
+            let Some(dm) = l.native.direct_manipulation.as_ref() else { return };
+            (dm.cancel(), l.window.scale_factor() as f32)
+        };
+        if !steps.is_empty() && self.dispatch_dm_steps(steps, scale)
+            && let Some(l) = self.win.as_ref()
+        {
+            l.request_redraw();
+        }
+    }
+
     pub(super) fn on_cursor_moved(&mut self, position: winit::dpi::PhysicalPosition<f64>) {
         let Some(l) = self.win.as_mut() else { return };
                 let app = &mut *self.app;
@@ -72,6 +171,10 @@ impl Host {
                 crate::platform::wayland::serial::wire::drain_window(&l.window);
             }
         }
+        #[cfg(target_os = "windows")]
+        let prev_telemetry = app.rt_mut().replace_pointer_telemetry(
+            crate::platform::win32::touch_input::current_promoted_telemetry(),
+        );
         let (redraw, drag_out) = cursor_moved_physical_core(
             app,
             &mut l.timer_frame,
@@ -79,6 +182,8 @@ impl Host {
             position.x,
             position.y,
         );
+        #[cfg(target_os = "windows")]
+        let _ = app.rt_mut().replace_pointer_telemetry(prev_telemetry);
         // Deferred mouse drags on Linux cross the drag threshold during motion while the
         // original press serial is still current on Wayland.
         if let Some(action) = app.rt_mut().take_titlebar_action() {
@@ -184,6 +289,10 @@ impl Host {
         }
         let _activation = (state == ElementState::Pressed)
             .then(|| crate::input::press_activation::scope(crate::input::press_activation::for_window(&l.window)));
+        #[cfg(target_os = "windows")]
+        let prev_telemetry = app.rt_mut().replace_pointer_telemetry(
+            crate::platform::win32::touch_input::current_promoted_telemetry(),
+        );
         let pressed = state == ElementState::Pressed;
         let mut dispatched = false;
         match button_at(app, &l.window, pressed) {
@@ -229,6 +338,8 @@ impl Host {
             }
             ButtonTarget::OffPlane => {}
         }
+        #[cfg(target_os = "windows")]
+        let _ = app.rt_mut().replace_pointer_telemetry(prev_telemetry);
         if state == ElementState::Released { self.control_click = false; }
         if !(dispatched && self.dispatch_immediate_pointer(event_loop)) {
             self.reset_frame_hold();
@@ -245,6 +356,10 @@ impl Host {
         }
         let _activation = (state == ElementState::Pressed)
             .then(|| crate::input::press_activation::scope(crate::input::press_activation::for_window(&l.window)));
+        #[cfg(target_os = "windows")]
+        let prev_telemetry = app.rt_mut().replace_pointer_telemetry(
+            crate::platform::win32::touch_input::current_promoted_telemetry(),
+        );
         let pressed = state == ElementState::Pressed;
         let mut dispatched = false;
         match button_at(app, &l.window, pressed) {
@@ -270,6 +385,8 @@ impl Host {
             }
             ButtonTarget::OffPlane => {}
         }
+        #[cfg(target_os = "windows")]
+        let _ = app.rt_mut().replace_pointer_telemetry(prev_telemetry);
         if !(dispatched && self.dispatch_immediate_pointer(event_loop)) {
             self.reset_frame_hold();
             if let Some(l) = &self.win { l.request_redraw(); }
@@ -286,6 +403,10 @@ impl Host {
         let _activation = (state == ElementState::Pressed)
             .then(|| crate::input::press_activation::scope(crate::input::press_activation::for_window(&l.window)));
         let pressed = state == ElementState::Pressed;
+        #[cfg(target_os = "windows")]
+        let prev_telemetry = app.rt_mut().replace_pointer_telemetry(
+            crate::platform::win32::touch_input::current_promoted_telemetry(),
+        );
         let mapped_button = pointer_button(button);
         let mut dispatched = false;
         match button_at(app, &l.window, pressed) {
@@ -307,6 +428,8 @@ impl Host {
             }
             ButtonTarget::OffPlane => {}
         }
+        #[cfg(target_os = "windows")]
+        let _ = app.rt_mut().replace_pointer_telemetry(prev_telemetry);
         if !(dispatched && self.dispatch_immediate_pointer(event_loop)) {
             self.reset_frame_hold();
             if let Some(l) = &self.win { l.request_redraw(); }
@@ -449,6 +572,39 @@ impl Host {
             && let Some(w) = self.shown_win()
         {
             w.request_redraw();
+        }
+    }
+
+    pub(in crate::window) fn host_handoff_app_drag_to_os(
+        &mut self,
+        pos: winit::dpi::PhysicalPosition<f64>,
+    ) -> bool {
+        let s = self.app.rt().input_scale();
+        if !self.app.handoff_app_drag_to_drag_out(pos.x as f32 / s, pos.y as f32 / s) {
+            return false;
+        }
+        self.control_click = false;
+        self.start_pending_drag_out();
+        self.reset_frame_hold();
+        if let Some(w) = self.shown_win() {
+            w.request_redraw();
+        }
+        true
+    }
+
+    pub(in crate::window) fn host_note_app_drag_in_app(&mut self) {
+        self.app.rt_mut().reset_app_drag_outside_handoff();
+    }
+
+    /// Starts any armed OS drag-out session (from threshold crossing, window-exit handoff, or
+    /// explicit [`Tx::handoff_drag_out`](crate::Tx::handoff_drag_out)) on this window.
+    pub(in crate::window::host) fn start_pending_drag_out(&mut self) {
+        let Some(start) = self.app.rt_mut().take_drag_out() else { return };
+        if let Some(l) = self.win.as_mut() {
+            let scale = l.window.scale_factor() as f32;
+            begin_host_drag_out(self.gpu.as_ref(), l, self.app.rt(), &self.native_handle, scale, start);
+        } else {
+            self.app.rt().drag_end_sink().borrow_mut().push((start.path, crate::DragOutcome::Cancelled));
         }
     }
 

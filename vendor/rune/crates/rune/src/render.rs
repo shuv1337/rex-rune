@@ -16,7 +16,7 @@ mod first_use;
 pub(crate) mod loss_latch;
 mod gpu_loss;
 mod instance;
-mod layers;
+pub(crate) mod layers;
 mod metallib;
 mod offscreen;
 mod outlines;
@@ -98,8 +98,9 @@ mod webgl_shader_tests;
 use draw::RunKind;
 use pass::{ActivePass, Backdrop};
 
+pub(crate) use damaged::KeptDraw;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use damaged::{KeptDraw, restore_via_copy as damage_restore_via_copy};
+pub(crate) use damaged::restore_via_copy as damage_restore_via_copy;
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(any(test, target_vendor = "apple")), allow(dead_code))]
 #[inline]
@@ -139,11 +140,20 @@ pub(crate) use instance::effect_mark;
 pub(crate) use instance::end_layer;
 pub(crate) use instance::pack_u64_f32;
 pub(crate) use instance::shader_consts;
-pub(crate) use instance::turned_bounds;
+pub(crate) use instance::{
+    LayerTransform, affine_bounds, homography_bounds_f64, homography_jacobian_2x2,
+    invert_affine_2x3, invert_homography_3x3, mul_homography_3x3, perspective_approx_affine,
+    perspective_bounds, unturn_point_2x3, unturn_point_3x3,
+};
+#[cfg(test)]
+pub(crate) use instance::{LAYER_AFFINE_PARAM, LAYER_PERSPECTIVE_PARAM, translate_homography_3x3};
 pub(crate) use instance::unpack_u64_f32;
 pub(crate) use instance::word;
+pub(crate) use subtree_readback::SubtreeCapture;
 pub(crate) use element_shader::{ElementShaderDraw, LAYER_SHADER_PARAM};
-pub(crate) use layers::MAX_CACHE_DIM;
+pub(crate) use layers::mask::{LAYER_MASK_PARAM, LayerMaskDraw};
+pub(crate) use layers::motion_blur::{LAYER_MOTION_BLUR_PARAM, LayerMotionBlurDraw};
+pub(crate) use layers::{MAX_CACHE_DIM, can_tile_cache_bounds, tiled_cache_resident};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use warmup::park_gpu;
 #[cfg(not(target_arch = "wasm32"))]
@@ -157,6 +167,7 @@ pub use backdrop_blur::MAX_BACKDROP_BLURS;
 pub use device::Gpu;
 pub use device::prewarm_gpu;
 pub use device::prewarm_gpu_on;
+pub use device::set_gpu_experimental_features;
 pub use device::set_gpu_limits;
 pub use device::set_gpu_memory_policy;
 pub use device::set_gpu_power_preference;
@@ -171,6 +182,7 @@ pub use first_use::make_straight_alpha;
 pub use first_use::precompiled_misses;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use gpu_loss::RecoverWake;
+pub use instance::ClipCurve;
 pub use instance::Instance;
 pub use instance::KIND_BACKDROP_BLUR;
 pub use instance::KIND_DASHED;
@@ -187,8 +199,10 @@ pub use instance::KIND_SEGMENT;
 pub use instance::KIND_SHADOW;
 pub use instance::KIND_TRIANGLE;
 pub use instance::Kind;
+pub use instance::LayerSpec;
 pub use instance::NO_CLIP;
 pub(crate) use instance::STOP_FADE_BIAS;
+pub(crate) use instance::f16_bits_to_f32;
 pub use instance::pack_clip_radii;
 pub use instance::pack_fade;
 pub use instance::unpack_clip_radii;
@@ -198,7 +212,18 @@ pub use offscreen::OFFSCREEN_FORMAT;
 pub use offscreen::OFFSCREEN_FORMAT_LINEAR;
 pub use offscreen::Offscreen;
 pub use offscreen::write_png;
+
+/// Native Metal backend interop for wrapping caller-owned textures (such as Apple `IOSurface` /
+/// `CVPixelBuffer` textures from VideoToolbox) and encoding GPU event waits and signals without
+/// depending directly on `rune-gpu`.
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+pub mod metal {
+    pub use crate::gpu::metal::{
+        Obj, Owner, raw_device, signal_event_on_finish, texture_from_raw, wait_for_event,
+    };
+}
 pub use rune_core::Blend;
+pub use rune_core::BlendMode;
 pub use warmup::shutdown_gpu;
 pub use warmup::warm_gpu;
 pub use warmup::warm_gpu_cache;
@@ -226,33 +251,99 @@ pub fn pinned_wgsl_blake3(kind: u32) -> Option<String> {
     variant::pinned_wgsl(kind).map(|wgsl| blake3::hash(wgsl.replace("\r\n", "\n").as_bytes()).to_hex().to_string())
 }
 
-pub(crate) fn blend_state(blend: Blend) -> wgpu::BlendState {
-    match blend {
-        Blend::SourceOver => wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
-        Blend::PlusLighter => {
-            let add = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
+/// Premultiplied alpha-channel source-over (`sa + da * (1 - sa)`), matching
+/// `wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING.alpha`.
+const PREMUL_ALPHA_OVER: wgpu::BlendComponent = wgpu::BlendComponent {
+    src_factor: wgpu::BlendFactor::One,
+    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+    operation: wgpu::BlendOperation::Add,
+};
+
+/// Fixed-function [`wgpu::BlendState`] preset for a premultiplied [`BlendMode`].
+pub(crate) fn blend_mode_state(mode: BlendMode) -> wgpu::BlendState {
+    match mode {
+        BlendMode::Normal => wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+        BlendMode::PlusLighter => {
+            let add = wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            };
             wgpu::BlendState { color: add, alpha: add }
+        }
+        BlendMode::Multiply => wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Dst,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: PREMUL_ALPHA_OVER,
+        },
+        BlendMode::Screen => wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrc,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: PREMUL_ALPHA_OVER,
+        },
+        BlendMode::Darken => wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Min,
+            },
+            alpha: PREMUL_ALPHA_OVER,
+        },
+        BlendMode::Lighten => wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Max,
+            },
+            alpha: PREMUL_ALPHA_OVER,
+        },
+        BlendMode::DstOver => {
+            let c = wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            };
+            wgpu::BlendState { color: c, alpha: c }
+        }
+        BlendMode::SrcAtop => wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::DstAlpha,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        },
+        BlendMode::DstOut => {
+            let c = wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            };
+            wgpu::BlendState { color: c, alpha: c }
+        }
+        BlendMode::Xor => {
+            let c = wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            };
+            wgpu::BlendState { color: c, alpha: c }
         }
     }
 }
 
-/// Composition properties of an isolated subtree. Filters can extend this contract without
-/// changing painter-stream scopes or the target pool.
-#[derive(Clone, Copy, Debug)]
-pub struct LayerSpec {
-    pub opacity: f32,
-    pub blend: Blend,
-    /// Gaussian standard deviation in device pixels, clamped to 64. Zero bypasses filtering.
-    pub blur: f32,
-    /// Radius of the rounded `clip` rectangle, in device pixels; zero is rectangular and a
-    /// negative radius rounds with continuous corners (`El::continuous_corners`). Applied to
-    /// the completed layer after filtering. The caller supplies finite clip edges.
-    pub clip_radius: f32,
-}
-
-impl Default for LayerSpec {
-    fn default() -> Self { Self { opacity: 1.0, blend: Blend::SourceOver, blur: 0.0, clip_radius: 0.0 } }
+pub(crate) fn blend_state(blend: Blend) -> wgpu::BlendState {
+    blend_mode_state(BlendMode::from(blend))
 }
 
 /// WGSL for clipping like Rune does: `sd_rounded`, `sd_slanted`, `ramp` and `clip_alpha(p, clip, fade)`. `p` is
@@ -375,10 +466,15 @@ pub struct Renderer {
     surfaces_building: Option<crate::native_surface::Building>,
     pipeline: wgpu::RenderPipeline,
     format: wgpu::TextureFormat,
-    shader: dxbc::Shaders,
+    /// Retained while compiling during startup/format bursts; cleared when a window rests
+    /// (`give_back`) or parks (`clear_for_park`) and recreated lazily on demand if an uncached
+    /// pipeline (new `TextureFormat` or blend/effect variant) needs to be compiled.
+    shader: Option<dxbc::Shaders>,
     layout: wgpu::PipelineLayout,
     vertex_entry: &'static str,
     uber_key: pipelines::cache::UberKey,
+    #[cfg(not(target_arch = "wasm32"))]
+    pipeline_cache: Option<pipelines::cache::WeakCache>,
     /// Pipelines for other target formats a compositor draws into (`add_format`).
     extra: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     bind_group: wgpu::BindGroup,
@@ -412,8 +508,6 @@ pub struct Renderer {
     image_batches: Vec<(std::ops::Range<u32>, BatchBind)>,
     instances: rune_staging::GrowBuffer,
     count: u32,
-    springs: Option<crate::gpu::springs::Bindings>,
-    spring_instances: usize,
     layers: layers::Layers,
     srgb_blend: bool,
     fade_stops: [f32; 2],
@@ -492,7 +586,7 @@ impl Renderer {
     }
 
     pub(crate) fn try_new_classified(device: &wgpu::Device, format: wgpu::TextureFormat) -> Result<Renderer, ShaderError> {
-        Self::try_create(device, format, None, cfg!(target_os = "macos"))
+        Self::try_create(device, format, cfg!(target_os = "macos"))
     }
 
     /// Overrides whether colours are sRGB-encoded for blending (`true` by default for
@@ -521,10 +615,12 @@ impl Renderer {
 
     /// Texture format used for isolated layer targets (`El::opacity`, `El::blur`, `El::cache`,
     /// `El::shader`, rounded clips, transforms) and `BackdropBlur` pyramids for the renderer's
-    /// current surface format and blend mode: `Rgba8Unorm` on 8-bit SDR surfaces when
-    /// `srgb_blend()` is true, `Rgba8UnormSrgb` on 8-bit SDR surfaces when `srgb_blend()` is false,
-    /// and `Rgba16Float` on HDR, wide-color, 10-bit (`Rgb10a2Unorm`), or whenever a non-8-bit
-    /// secondary format was registered via [`Self::add_format`].
+    /// current surface format and blend mode: matches `self.format` on 8-bit SDR surfaces whose
+    /// transfer agrees with `srgb_blend()` (`Bgra8Unorm` / `Rgba8Unorm` when `srgb_blend()` is
+    /// true, `Bgra8UnormSrgb` / `Rgba8UnormSrgb` when `srgb_blend()` is false) so no extra uber
+    /// pipeline is compiled, falls back to `Rgba8Unorm` / `Rgba8UnormSrgb` on mismatched SDR
+    /// overrides, and uses `Rgba16Float` on HDR, wide-color, 10-bit (`Rgb10a2Unorm`), or whenever
+    /// a non-8-bit secondary format was registered via [`Self::add_format`].
     #[inline]
     pub fn layer_format(&self) -> wgpu::TextureFormat {
         if self.layers.secondary_hdr {
@@ -544,21 +640,20 @@ impl Renderer {
         self.layers.pending_shaders.extend_from_slice(shaders);
     }
 
+    /// Supplies this frame's linear-gradient alpha mask records ahead of `prepare` / `prepare_ui`.
+    pub(crate) fn set_layer_masks(&mut self, masks: &[LayerMaskDraw]) {
+        self.layers.pending_masks.clear();
+        self.layers.pending_masks.extend_from_slice(masks);
+    }
+
+    /// Supplies this frame's shutter motion-blur records ahead of `prepare` / `prepare_ui`.
+    pub(crate) fn set_layer_motion_blurs(&mut self, blurs: &[LayerMotionBlurDraw]) {
+        self.layers.pending_motion_blurs.clear();
+        self.layers.pending_motion_blurs.extend_from_slice(blurs);
+    }
+
     pub fn fade_stops(&self) -> [f32; 2] {
         self.fade_stops
-    }
-
-    /// Opt-in retained geometry. IDs map instances to shared translation/opacity nodes.
-    /// Upload geometry once with `prepare`, then use `present_at` without rebuilding instances.
-    /// Panics if the GPU rejects the spring uber shader or pipeline; use [`Self::try_with_springs`]
-    /// to handle that failure.
-    pub fn with_springs(device: &wgpu::Device, format: wgpu::TextureFormat, nodes: &[crate::gpu::springs::Node], ids: &[u32]) -> Renderer {
-        Self::try_with_springs(device, format, nodes, ids).unwrap_or_else(|error| panic!("{error}"))
-    }
-
-    /// Like [`Self::with_springs`], returning an error if the GPU rejects the shader or pipeline.
-    pub fn try_with_springs(device: &wgpu::Device, format: wgpu::TextureFormat, nodes: &[crate::gpu::springs::Node], ids: &[u32]) -> Result<Renderer, String> {
-        Self::try_create(device, format, Some((nodes, ids)), true).map_err(Into::into)
     }
 
     /// A renderer that starts with the Classic uber shader, as on macOS, and builds Windfoil when
@@ -572,7 +667,7 @@ impl Renderer {
     /// pipeline.
     #[doc(hidden)]
     pub fn try_new_classic(device: &wgpu::Device, format: wgpu::TextureFormat) -> Result<Renderer, String> {
-        Self::try_create(device, format, None, true).map_err(Into::into)
+        Self::try_create(device, format, true).map_err(Into::into)
     }
 }
 

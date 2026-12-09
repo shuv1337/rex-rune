@@ -137,15 +137,19 @@ pub(crate) struct SharedCore {
     /// cloned before or after `.gpu_loss_policy(...)` sees the app's latch.
     #[cfg(not(target_arch = "wasm32"))]
     gpu_loss_latch: Mutex<Option<Arc<crate::render::loss_latch::GpuLossLatch>>>,
-    /// Overlays queued dynamically through `AppHandle::overlay`.
     #[cfg(not(target_arch = "wasm32"))]
     overlays: Mutex<OverlayQueue>,
+    #[cfg(target_arch = "wasm32")]
+    web_overlays: Mutex<Vec<crate::platform::web_math::in_canvas::WebOverlayBuilder>>,
     /// Secondary-instance launch payloads queued for `App::on_open_args`.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     open_args: Mutex<Vec<crate::LaunchArgs>>,
     /// CoreSpotlight item identifiers queued for `App::on_spotlight_open`.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     spotlight_opens: Mutex<Vec<String>>,
+    /// macOS `NSServices` invocations queued for `App::on_service`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    services: Mutex<Vec<super::service::ServiceRequest>>,
 }
 
 impl SharedCore {
@@ -164,9 +168,12 @@ impl SharedCore {
         let dropped_requests = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.requests));
         let dropped_args = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.open_args));
         let dropped_spotlight = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.spotlight_opens));
+        let dropped_services = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.services));
         #[cfg(not(target_arch = "wasm32"))]
         self.close_overlays();
-        drop((dropped_wake, dropped_requests, dropped_args, dropped_spotlight));
+        #[cfg(target_arch = "wasm32")]
+        drop(std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.web_overlays)));
+        drop((dropped_wake, dropped_requests, dropped_args, dropped_spotlight, dropped_services));
     }
 
     /// Installs the event loop's wake-up and wakes it once for requests made before it existed.
@@ -382,6 +389,8 @@ impl SharedCore {
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn take_web_overlays(&self) -> Vec<crate::platform::web_math::in_canvas::WebOverlayBuilder> { std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.web_overlays)) }
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn close_overlays(&self) {
         let dropped = std::mem::replace(
@@ -431,6 +440,27 @@ impl SharedCore {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn has_spotlight_opens(&self) -> bool {
         !self.spotlight_opens.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty()
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn push_service(&self, req: super::service::ServiceRequest) {
+        if self.is_closed() { return; }
+        {
+            let mut queue = crate::sync::lock_unpoisoned(&self.services);
+            if self.is_closed() { return; }
+            queue.push(req);
+        }
+        self.wake();
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn take_services(&self) -> Vec<super::service::ServiceRequest> {
+        std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.services))
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn has_services(&self) -> bool {
+        !crate::sync::lock_unpoisoned(&self.services).is_empty()
     }
 }
 
@@ -499,11 +529,25 @@ impl<S: 'static> Shared<S> {
     /// Drain a native window's updates and any queued `App::on_open_args` or
     /// `App::on_spotlight_open` payloads, running `after` (menu callbacks) after each update.
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(any(test, target_os = "android", target_os = "ios")), allow(dead_code))]
     pub(crate) fn drain_window_with_args(
         &self,
         rt: &mut impl DrainRuntime<S>,
         on_open_args: Option<&crate::open_url::incoming::OnOpenArgs<S>>,
         on_spotlight_open: Option<&crate::spotlight::OnSpotlightOpen<S>>,
+        after: impl FnMut(bool),
+    ) -> WindowRequests
+    where S: 'static {
+        self.drain_window_with_services(rt, on_open_args, on_spotlight_open, None, after)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn drain_window_with_services(
+        &self,
+        rt: &mut impl DrainRuntime<S>,
+        on_open_args: Option<&crate::open_url::incoming::OnOpenArgs<S>>,
+        on_spotlight_open: Option<&crate::spotlight::OnSpotlightOpen<S>>,
+        on_services: Option<&mut super::service::ServiceHandlers<S>>,
         mut after: impl FnMut(bool),
     ) -> WindowRequests
     where S: 'static {
@@ -517,22 +561,25 @@ impl<S: 'static> Shared<S> {
         }
         if let Some(hook) = on_open_args {
             for launch in self.core.take_open_args() {
-                let (changed, ordered) = rt.update_if_ordered_drain(move |s, tx| {
-                    hook(s, launch, tx);
-                    true
-                });
+                let (changed, ordered) = rt.update_if_ordered_drain(move |s, tx| { hook(s, launch, tx); true });
                 minimize = minimize.max(ordered);
                 after(changed);
             }
         }
         if let Some(hook) = on_spotlight_open {
             for id in self.core.take_spotlight_opens() {
-                let (changed, ordered) = rt.update_if_ordered_drain(move |s, tx| {
-                    hook(s, id, tx);
-                    true
-                });
+                let (changed, ordered) = rt.update_if_ordered_drain(move |s, tx| { hook(s, id, tx); true });
                 minimize = minimize.max(ordered);
                 after(changed);
+            }
+        }
+        if let Some(handlers) = on_services && !handlers.is_empty() {
+            for req in self.core.take_services() {
+                if handlers.has(&req.message) {
+                    let (changed, ordered) = rt.update_if_ordered_drain(|s, tx| { handlers.dispatch(&req.message, s, &req.input, tx); true });
+                    minimize = minimize.max(ordered);
+                    after(changed);
+                }
             }
         }
         self.core.finish_drain_window(rt.core_mut_drain(), minimize)
@@ -608,6 +655,7 @@ impl<S: 'static> Shared<S> {
         !self.updates.lock().unwrap().is_empty()
             || self.core.has_open_args()
             || self.core.has_spotlight_opens()
+            || self.core.has_services()
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -693,12 +741,12 @@ impl<S: 'static> AppHandle<S> {
     /// [`App::run`]) and returns the overlay's configuration and initial state. Requests queued on
     /// the returned handle before `build` runs (such as `show`, `update`, or `close`) apply as
     /// soon as the overlay connects. Inherits this app's fonts, font families, font smoothing
-    /// (unless overridden on [`ConfiguredOverlay`](crate::ConfiguredOverlay)), emoji family,
-    /// prewarmed effects, and GPU-loss policy. Headless runs and web (`wasm32`) return a
-    /// disconnected handle.
-    pub fn overlay<T: 'static, C: Into<crate::ConfiguredOverlay<T>>>(
+    /// (unless overridden on [`OverlaySpec`](crate::OverlaySpec)), emoji family,
+    /// prewarmed effects, and GPU-loss policy. Headless runs host queued overlays on the next
+    /// frame turn; web (`wasm32`) returns a disconnected handle.
+    pub fn overlay<T: 'static>(
         &self,
-        build: impl FnOnce() -> (C, T) + Send + 'static,
+        build: impl FnOnce() -> (crate::OverlaySpec<T>, T) + Send + 'static,
     ) -> crate::overlay::OverlayHandle<T> {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -711,8 +759,11 @@ impl<S: 'static> AppHandle<S> {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = build;
-            crate::overlay::OverlayHandle::disconnected()
+            if self.shared.core.is_closed() { return crate::overlay::OverlayHandle::disconnected(); }
+            let (builder, handle) = crate::platform::web_math::in_canvas::overlay::make_pending_web_overlay(build);
+            crate::sync::lock_unpoisoned(&self.shared.core.web_overlays).push(builder);
+            self.shared.core.wake();
+            handle
         }
     }
 }

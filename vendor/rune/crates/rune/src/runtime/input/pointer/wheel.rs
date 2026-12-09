@@ -35,7 +35,7 @@ impl RuntimeCore {
             let hand = (!handed).then(|| self.tree.nodes[i].wheel_scrolls.as_deref()).flatten()
                 .and_then(|key| self.wheel_scroll_viewport(i, key)).filter(|&j| j != i);
             handed |= hand.is_some();
-            at = hand.or_else(|| self.tree.nodes[i].parent);
+            at = hand.or_else(|| self.tree.nodes[i].parent());
         }
         None
     }
@@ -53,7 +53,7 @@ impl RuntimeCore {
             if let Some(i) = self.tree.nodes.iter().position(|n| n.named(key) && within(&n.path, scope)) {
                 return (!self.subtree_exiting(i) && self.allowed(i)).then_some(i);
             }
-            at = self.tree.nodes[a].parent;
+            at = self.tree.nodes[a].parent();
         }
         None
     }
@@ -141,7 +141,7 @@ impl RuntimeCore {
             let hand = (!handed).then(|| n.wheel_scrolls.as_deref()).flatten()
                 .and_then(|key| self.wheel_scroll_viewport(i, key)).filter(|&j| j != i);
             handed |= hand.is_some();
-            at = hand.or(n.parent);
+            at = hand.or(n.parent());
         }
         None
     }
@@ -171,7 +171,7 @@ impl RuntimeCore {
         let phased = self.scroll.wheel_phased();
         let momentum = self.scroll.wheel_momentum();
         if dy != 0.0 {
-            let ev = crate::WheelEvent::new(0.0, dy).at(x, y).momentum(momentum);
+            let ev = crate::WheelEvent::new(0.0, dy).at(x, y).momentum(momentum).time(Some(self.event_time_for(false)));
             if self.dismiss_modal_on_wheel(self.scroll.wheel_gesture(), ev, phased) { return; }
         }
         self.wheel_from(x, y, dy, crate::Mods::default(), phased, momentum, crate::runtime::gesture_dispatch::WheelStart::Unknown);
@@ -196,6 +196,7 @@ impl RuntimeCore {
             st.note_source(if momentum { crate::ScrollSource::Momentum } else { crate::ScrollSource::Direct });
         }
         st.land(stick);
+        self.note_wheel_direct_snap(id, false, before, -f64::from(dy), phased);
         log_event!(self, "wheel {dy:.1}");
         if moved { self.pointer.scroll_cancels_press(&self.tree, id); }
         self.scroll.ran_wheel_vertical(id, now, x, y, dy, mods, phased, moved, held);
@@ -212,10 +213,13 @@ impl RuntimeCore {
         let Some(id) = self.scroll_in_chain(at, false, |st| {
             st.let_down && !st.pinned() && st.offset >= st.max - 0.5
         }) else { return };
-        if self.tree.node_index.get(&id).and_then(|&i| self.tree.nodes[i].scroll).is_some_and(|s| s.stick_bottom)
-            && let Some(st) = self.scroll.scrolls.get_mut(&id)
+        if let Some(&i) = self.tree.node_index.get(&id)
+            && self.tree.nodes[i].scroll.is_some_and(|s| s.stick_bottom)
         {
-            st.pin();
+            if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+                st.pin();
+            }
+            self.disarm_stop_if_past(i);
         }
     }
 
@@ -296,7 +300,13 @@ impl RuntimeCore {
         let easing = st.mode.wheel().is_some();
         let mut curve = st.mode.wheel().unwrap_or_else(|| scroll_wheel::WheelEase::still(st.offset, curve_cfg));
         curve.follow(st.offset);
-        let to = (curve.target() - f64::from(dy)).clamp(0.0, st.max);
+        let base = curve.target();
+        let raw_to = (base - f64::from(dy)).clamp(0.0, st.max);
+        let max = st.max;
+        let to = self.tree.node_index.get(&id).copied().map_or(raw_to, |vi| {
+            self.snap_step_target(vi, false, base, raw_to, max, (-f64::from(dy)).signum(), dy != 0.0)
+        });
+        let Some(st) = self.scroll.scrolls.get_mut(&id) else { self.scroll_input_begins(); return; };
         let moved = curve.retarget_with(to, scale, curve_cfg);
         curve.aimed_at_end(to >= st.max);
         if moved {
@@ -323,10 +333,16 @@ impl RuntimeCore {
         let Some(id) = self.scroll_at(x, y) else { return };
         if let Some(st) = self.scroll.scrolls.get_mut(&id) {
             st.fold_slack();
-            st.mode = st.mode.to_momentum(-velocity);
-            log_event!(self, "fling {velocity:.0}");
-            if velocity != 0.0 { self.pointer.scroll_cancels_press(&self.tree, id); }
+        } else {
+            return;
         }
+        if !self.start_snap_fling(id, false, -velocity)
+            && let Some(st) = self.scroll.scrolls.get_mut(&id)
+        {
+            st.mode = st.mode.to_momentum(-velocity);
+        }
+        log_event!(self, "fling {velocity:.0}");
+        if velocity != 0.0 { self.pointer.scroll_cancels_press(&self.tree, id); }
     }
 
     pub fn has_pending_input(&self) -> bool {

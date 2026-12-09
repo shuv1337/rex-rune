@@ -325,6 +325,8 @@ pub(crate) struct KeyboardState {
     pub(super) modifier_keys: crate::runtime::modifier_keys::ModifierKeys,
     /// Menu access-key underline cues, lone-Alt tap tracking, and saved pre-menubar focus.
     pub(in crate::runtime) access_keys: crate::runtime::focus::access_keys::AccessKeyState,
+    /// Opt-in core keymap engine, pending chord machine, and tracked view-read channel.
+    pub(in crate::runtime) keymap: crate::runtime::input::keymap::KeymapRuntime,
     /// Key releases an input method takes, and the focus where the held non-IME key(s) went
     /// down, so a release after focus moves still reaches that element first.
     pub(super) key_releases: crate::runtime::key_releases::KeyReleases,
@@ -372,6 +374,8 @@ pub(crate) struct KeyboardState {
     focus_returned: bool,
     /// Whether the most recently dispatched key press was consumed by a Rune handler or editor.
     last_key_consumed: bool,
+    /// Platform first-responder handoff state machine for hosted `El::native_view` containers.
+    pub(crate) native_view_focus: crate::native_view::focus::NativeViewFocus,
 }
 
 impl KeyboardState {
@@ -386,6 +390,7 @@ impl KeyboardState {
             held: Default::default(),
             modifier_keys: Default::default(),
             access_keys: Default::default(),
+            keymap: crate::runtime::input::keymap::KeymapRuntime::new(),
             mods_heard: Default::default(),
             held_mods: Default::default(),
             key_modifier_state: Default::default(),
@@ -403,6 +408,7 @@ impl KeyboardState {
             focus_owed: None,
             focus_returned: false,
             last_key_consumed: false,
+            native_view_focus: crate::native_view::focus::NativeViewFocus::default(),
             unmounted_focused: Vec::new(),
             synced_inputs: rustc_hash::FxHashMap::default(),
             synced_inputs_gen: 0,

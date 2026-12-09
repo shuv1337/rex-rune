@@ -207,7 +207,7 @@ fn identity(s: &Workspace) -> El {
                 "{session} · {host} · {}",
                 s.shortcut_help("Switch session", "session.switch")
             ))
-            .on_press_tx(|s: &mut Workspace, tx: &mut Tx| {
+            .on_press(|s: &mut Workspace, tx: &mut Tx| {
                 s.picker(true);
                 tx.blur();
             })
@@ -301,7 +301,7 @@ pub(super) fn tab_track(s: &Workspace, track: f32, pill: f32) -> El {
                 .cursor(Cursor::Pointer)
                 .preserve_focus_on_press(true)
                 .pointer_buttons([PointerButton::Middle])
-                .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
+                .on_press(move |s: &mut Workspace, tx: &mut Tx| {
                     // Middle-click closes, behind the same confirmation as Close tab.
                     if tx.button() == PointerButton::Middle {
                         s.perform(Intent::CloseWindow(press_id.clone()), tx);
@@ -310,7 +310,7 @@ pub(super) fn tab_track(s: &Workspace, track: f32, pill: f32) -> El {
                         tx.blur();
                     }
                 })
-                .on_double_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
+                .on_double_press(move |s: &mut Workspace, tx: &mut Tx| {
                     s.perform(Intent::RenameWindow(rename_id.clone()), tx);
                 })
                 .on_secondary_press(move |s: &mut Workspace, p, _| {
@@ -501,7 +501,7 @@ pub(super) fn bar_button(
         .preserve_focus_on_press(true)
         .tab_index(-1)
         .help(help.to_owned())
-        .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
+        .on_press(move |s: &mut Workspace, tx: &mut Tx| {
             f(s, tx);
             tx.blur();
         })
@@ -575,7 +575,7 @@ pub(super) fn download_chip(s: &Workspace) -> Option<El> {
             .hover(tint(0.08))
             .help(format!("{spoken} · click for the list"))
             .on_layout(|s: &mut Workspace, r| s.downloads.chip = r)
-            .on_press_tx(|s: &mut Workspace, tx: &mut Tx| {
+            .on_press(|s: &mut Workspace, tx: &mut Tx| {
                 s.open_downloads_from_chip(tx);
                 tx.blur();
             })

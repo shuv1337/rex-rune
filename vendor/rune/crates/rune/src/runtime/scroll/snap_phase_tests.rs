@@ -1,6 +1,6 @@
 use super::*;
 use crate::render::{KIND_GLYPH, KIND_RECT};
-use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, col, el, row, text};
+use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, Tx, col, el, row, text};
 
 fn edges(id: NodeId, top: f64, bottom: f64) -> Option<TailEdges> {
     Some(TailEdges { id, top, bottom })
@@ -76,18 +76,19 @@ fn snap_phase_cancels_virtual_window_slide_and_resets_on_scale_change() {
         tail_settled: false, virtual_before: 0.0, scale: 1.25,
     });
     assert!(sp_u.needs_sample(2, true, 1.25), "unsettled anchor must keep sampling until settled");
-    // Animation settles on same commit_gen=2 at drawn=350, tail=450 (no absorption).
+    // Animation settles on same commit_gen=2 at drawn=350, tail=450: absorbs the +50 pt (+62.5 px)
+    // compensated reflow from the pre-animation settled baseline (#4527).
     let p_settle = sp_u.step(SnapEvent::Paint {
         commit_gen: 2, drawn: 350.0, exact: 350.0, pinned: true, tail: edges(tail, 450.0, 490.0),
         tail_settled: true, virtual_before: 0.0, scale: 1.25,
     });
-    assert_eq!(p_settle, 0.0);
+    assert_eq!(p_settle, -0.5);
     // Next commit: viewport shrinks +20 pt with NO content reflow (tail stays 450, drawn=370).
     let p_after = sp_u.step(SnapEvent::Paint {
         commit_gen: 3, drawn: 370.0, exact: 370.0, pinned: true, tail: edges(tail, 450.0, 490.0),
         tail_settled: true, virtual_before: 0.0, scale: 1.25,
     });
-    assert_eq!(p_after, 0.0, "must not falsely absorb after unsettled growth settled");
+    assert_eq!(p_after, p_settle, "must not falsely absorb after unsettled growth settled");
 
     // Scale change resets phase to 0.
     let p2 = sp.step(SnapEvent::Paint {
@@ -147,7 +148,7 @@ fn pinned_growth_stack_rows_and_text_stay_pixel_stable_across_reflow() {
                             .child(stack),
                     ),
             )
-            .child(el().key("resize").absolute(0.0, 0.0).size(10.0, 10.0).on_press_tx(|s: &mut St, tx| {
+            .child(el().key("resize").absolute(0.0, 0.0).size(10.0, 10.0).on_press(|s: &mut St, tx: &mut Tx| {
                 tx.instant();
                 s.pane_w = s.next_w;
             }))
@@ -218,7 +219,7 @@ fn non_growth_wrapped_column_stays_pixel_stable_across_reflow() {
                             .child(inner),
                     ),
             )
-            .child(el().key("resize").absolute(0.0, 0.0).size(10.0, 10.0).on_press_tx(|s: &mut St, tx| {
+            .child(el().key("resize").absolute(0.0, 0.0).size(10.0, 10.0).on_press(|s: &mut St, tx: &mut Tx| {
                 tx.instant();
                 s.pane_w = s.next_w;
             }))
@@ -290,7 +291,7 @@ fn sticky_top_header_stays_flush_with_viewport_top_after_reflow() {
                             .child(section),
                     ),
             )
-            .child(el().key("resize").absolute(0.0, 0.0).size(10.0, 10.0).on_press_tx(|s: &mut St, tx| {
+            .child(el().key("resize").absolute(0.0, 0.0).size(10.0, 10.0).on_press(|s: &mut St, tx: &mut Tx| {
                 tx.instant();
                 s.pane_w = s.next_w;
             }))
@@ -358,7 +359,7 @@ fn paint_keep_scroll_shift_still_hits_after_reflow_at_fractional_scales() {
                             .child(stack),
                     ),
             )
-            .child(el().key("resize").absolute(0.0, 0.0).size(10.0, 10.0).on_press_tx(|s: &mut St, tx| {
+            .child(el().key("resize").absolute(0.0, 0.0).size(10.0, 10.0).on_press(|s: &mut St, tx: &mut Tx| {
                 tx.instant();
                 s.pane_w = s.next_w;
             }))
@@ -431,7 +432,7 @@ fn detached_virtual_list_stays_pixel_stable_when_rows_above_reflow() {
                             .child(stack),
                     ),
             )
-            .child(el().key("reflow").absolute(0.0, 0.0).size(10.0, 10.0).on_press_tx(|s: &mut St, tx| {
+            .child(el().key("reflow").absolute(0.0, 0.0).size(10.0, 10.0).on_press(|s: &mut St, tx: &mut Tx| {
                 tx.instant();
                 s.top_h = s.next_h;
             }))
@@ -508,7 +509,7 @@ fn snap_phase_does_not_ratchet_across_repeated_fractional_pinned_reflows() {
         // Mixed reflow (+20 pt) + real viewport shrink (+10 pt => drawn +30 pt) still absorbs only +20 pt.
         let h64 = f64::from(h);
         let before_drawn = grid(base_off + h, scale);
-        let p_before = sp.step(SnapEvent::Still { drawn: before_drawn, exact: base_off64 + h64 });
+        let p_before = sp.step(SnapEvent::Still { drawn: f64::from(before_drawn), exact: base_off64 + h64 });
         let after_drawn = grid(base_off + h + 30.0, scale);
         let p_mixed = sp.step(SnapEvent::Paint {
             commit_gen: commit_gen + 1, drawn: after_drawn, exact: base_off64 + h64 + 30.0, pinned: true,

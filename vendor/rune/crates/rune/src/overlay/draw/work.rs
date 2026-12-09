@@ -38,7 +38,10 @@ pub(in crate::overlay) fn post_step_check(overlay: &mut OverlayFrame<'_>, _info:
         overlay.materials_checked = true;
         if let Some(live) = overlay.core.surface.live_mut() {
             let Backing::Window(window) = &live.backing;
-            if live.materials.update(overlay.app.rt().transparent, !overlay.app.rt().paint.materials().is_empty(), window, &live.surface) {
+            let (nv_draws, nv_scale) = crate::native_view::present_draws(overlay.app.rt());
+            let mat_re = live.materials.update(overlay.app.rt().transparent, !overlay.app.rt().system_materials().is_empty(), window, &live.surface);
+            let nv_re = live.native_views.update_draws(nv_draws, nv_scale, window, &live.surface);
+            if mat_re | nv_re {
                 return PostStepCheck::Reacquire(ReacquireReason::NativeMaterials);
             }
         }
@@ -204,7 +207,7 @@ pub(in crate::overlay) fn prepare_render(overlay: &mut OverlayFrame<'_>, drawabl
     {
         let rt = overlay.app.rt_mut();
         prepare_gpu_resources(renderer, gpu, rt, size, true);
-        renderer.next_instances(rt.paint_count(), overlay.looped.clone());
+        renderer.next_instances(rt.paint_count(), overlay.looped.clone(), &rt.instances);
     }
     let encoder = create_frame_encoder(gpu);
     // On a loop-only frame, redraw only where the loop drew into the renderer's kept frame and
@@ -215,7 +218,7 @@ pub(in crate::overlay) fn prepare_render(overlay: &mut OverlayFrame<'_>, drawabl
         let rt = overlay.app.rt();
         let clear = [0.0; 4];
         let copy_dst = crate::render::damage_restore_via_copy(live.config.usage, gpu.backend());
-        let whole = live.alpha.is_some() || images_changed || overlay.app.has_compositor();
+        let whole = live.alpha.is_some() || images_changed || overlay.app.has_compositor() || gpu.forces_whole_frames();
         let swap = crate::window::surface_generation(&live.surface);
         let atlas = crate::window::damage::GlyphAtlas::of(&rt.text.atlas);
         #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
@@ -228,20 +231,14 @@ pub(in crate::overlay) fn prepare_render(overlay: &mut OverlayFrame<'_>, drawabl
                 instances_only: !overlay.prewarm && !whole,
             });
         }
-        let armed = if !whole
-            && let Some(p) = overlay.looped.as_deref()
-            && live.damage.can_patch_loop(&rt.instances, p, size, clear, swap, atlas).is_ok()
-            && renderer.arm_loop(&gpu.device, &gpu.queue, rt.paint_count(), &rt.instances, p, clear, size, live.config.format, copy_dst).is_ok()
-        {
-            live.damage.patched(&rt.instances, p);
-            true
-        } else {
-            false
-        };
+        let armed = !whole && overlay.looped.as_deref().is_some_and(|p| {
+            live.damage.can_patch_loop(renderer.last_instances(), &rt.instances, p, size, clear, swap, atlas).is_ok()
+                && renderer.arm_loop(&gpu.device, &gpu.queue, rt.paint_count(), &rt.instances, p, clear, size, live.config.format, copy_dst).is_ok()
+        });
         if !armed {
             // Overlays only seed `Damage` for `can_patch_loop`; ordinary overlay frames draw whole,
             // so skip instance diffing here (`in_place = false`).
-            let _ = live.damage.plan(&rt.instances, size, clear, swap, atlas, false);
+            let _ = live.damage.plan(renderer.last_instances(), &rt.instances, size, clear, swap, atlas, false);
         }
     }
     RenderPrep::Ready(PreparedOverlayFrame {
@@ -303,7 +300,7 @@ pub(in crate::overlay) fn render(overlay: &mut OverlayFrame<'_>, prepared: &mut 
             &mut prepared.encoder,
             src_texture,
             can_copy,
-            prepared.target_format,
+            prepared.target_format, overlay.app.rt().srgb_blend(),
             prepared.size,
             scale,
             captures,
@@ -509,12 +506,12 @@ pub(in crate::overlay) fn settle(overlay: &mut OverlayFrame<'_>, submitted: Inst
         && let (Some(gpu), Some(renderer)) = (overlay.core.gpu.as_deref(), overlay.core.renderer.as_mut())
     {
         let shared = overlay.core.shared.clone();
-        let resolved = overlay.core.subtree_readbacks.submit(gpu, renderer, overlay.app.rt_mut(), move || {
-            shared.wake();
-        });
+        let resolved = overlay.app.rt_mut().submit_gpu_subtree_captures(
+            &mut overlay.core.subtree_readbacks, gpu, renderer, move || shared.wake(),
+        );
         if resolved { overlay.core.dirty = true; }
     } else if !gpu_live {
-        overlay.core.subtree_readbacks.fail_all(overlay.app.rt_mut(), "GPU device lost");
+        overlay.app.rt_mut().fail_gpu_subtree_captures(&mut overlay.core.subtree_readbacks, "GPU device lost");
     }
     #[cfg(target_os = "macos")]
     let next_tick = live.pacing.as_ref().filter(|p| !overlay.prewarm && p.paced()).map(|p| submitted + Duration::from_secs_f64(1.0 / p.refresh_hz()));

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::render::{Gpu, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer};
+use crate::render::{Gpu, Renderer};
 use crate::time::Instant;
 
 use super::*;
@@ -17,6 +17,9 @@ mod clip;
 mod chrome;
 #[path = "headless/frame.rs"]
 mod frame;
+#[path = "headless/gpu_sink.rs"] mod gpu_sink;
+#[cfg(not(target_arch = "wasm32"))] #[path = "headless/overlay.rs"] mod overlay;
+#[path = "headless/plan.rs"] mod plan;
 #[path = "headless/shared.rs"]
 mod shared;
 #[path = "headless/timeline.rs"]
@@ -32,6 +35,7 @@ pub(super) use chrome::traffic_light_overlaps;
 use chrome::report_traffic_light_overlaps;
 use frame::{HeadlessFrame, HeadlessLoop};
 pub(crate) use timeline::Timeline;
+#[cfg(not(target_arch = "wasm32"))] pub(crate) use overlay::headless_overlay_standalone;
 pub(crate) use windows::{HostedWindow, OpenedGuard};
 use windows::{WindowPool, await_key_in_pool, fire_in_pool};
 
@@ -102,7 +106,7 @@ pub fn headless<S: 'static>(app: crate::app::App<S>, args: Args) {
 pub(crate) fn try_headless<S: 'static>(mut app: crate::app::App<S>, args: Args) -> Result<(), StartError> {
     crate::render::discard_prewarm();
     let _opened = OpenedGuard::new();
-    if app.windows.is_empty() && args.desktop.is_none() {
+    if app.windows.is_empty() && !app.has_pending_headless_overlays() && args.desktop.is_none() {
         let scale = args.scale.unwrap_or(2.0);
         let script = try_read_script(&args).map_err(StartError::Headless)?;
         let displays = try_desktop(&args, script.as_ref()).map_err(StartError::Headless)?.displays();
@@ -144,11 +148,12 @@ pub(crate) fn headless_window_spec_keyed<S: 'static>(
             return crate::tooling::html::export(app, &key, &args);
         }
         if super::discovery::list(&mut app, &args).map_err(StartError::Headless)? { return Ok(()); }
+        if args.plan.is_some() { return plan::run(key, app, options, handle, secondary, args, scale); }
         #[cfg(feature = "hot")]
         if args.snap_on_patch.is_some() {
             return crate::hot::snap_window(app, args).map_err(StartError::Headless);
         }
-    } else if args.html.is_some() || args.list_scenes || args.list_stories.is_some() {
+    } else if args.html.is_some() || args.list_scenes || args.list_stories.is_some() || args.plan.is_some() {
         return Err(StartError::Headless(format!("no window {:?}; use --list-windows", args.window.as_deref().unwrap_or(""))));
     }
     let initial_size = args.size.unwrap_or(app.spec.size);
@@ -161,7 +166,7 @@ pub(crate) fn headless_window_spec_keyed<S: 'static>(
 /// a window opened dynamically via `rune::open_window`.
 pub(crate) fn run_headless_windows(windows: Vec<crate::AnyWindowSpec>, args: Args, scale: f32) -> Result<(), StartError> {
     let _opened = OpenedGuard::new();
-    if args.html.is_some() || args.list_scenes || args.list_stories.is_some() {
+    if args.html.is_some() || args.list_scenes || args.list_stories.is_some() || args.plan.is_some() {
         return Err(StartError::Headless(format!("no window {:?}; use --list-windows", args.window.as_deref().unwrap_or(""))));
     }
     let initial_size = args.size.unwrap_or((800.0, 600.0));
@@ -283,10 +288,15 @@ fn run_headless_pool(
     let Timeline { fps, dt, start_frame, frames, snap_frame, ref tree_frames, last_frame } = timeline;
     let t0 = crate::time::now();
     let features = pool.compositor_features();
+    let gpu_sink = pool.take_gpu_frame_sink()
+        .map(|s| gpu_sink::GpuSinkDriver::try_new(s, crate::tooling::record::DEPTH))
+        .transpose().map_err(StartError::Headless)?;
     let cap_win = pool.capture.map(|i| &pool.windows[i]);
-    let srgb_blend = cap_win.is_none_or(|w| w.app.rt().srgb_blend());
     let transparent = cap_win.is_some_and(|w| w.transparent);
-    let target_format = if srgb_blend { OFFSCREEN_FORMAT } else { OFFSCREEN_FORMAT_LINEAR };
+    let (target_format, srgb_blend) = gpu_sink::resolve_capture_format(
+        gpu_sink.as_ref().and_then(gpu_sink::GpuSinkDriver::requested_format),
+        cap_win.is_none_or(|w| w.app.rt().srgb_blend()),
+    );
     let (gpu, mut renderer) = match pool.take_initial_gpu() {
         Some(gpu) => {
             if gpu.is_lost() {
@@ -306,10 +316,13 @@ fn run_headless_pool(
     renderer.attach_gpu(&gpu);
     renderer.set_srgb_blend(srgb_blend);
     if let Some(cap) = pool.capture {
-        renderer.attach_text(&mut pool.windows[cap].app.rt_mut().text.atlas);
+        let rt = pool.windows[cap].app.rt_mut();
+        rt.set_srgb_blend(srgb_blend);
+        renderer.attach_text(&mut rt.text.atlas);
     }
-    let target = Offscreen::with_format(&gpu.device, wp, hp, target_format);
-    let readback = crate::tooling::record::Readback::new(&gpu.device, &target, crate::tooling::record::DEPTH);
+    let wants_snap = args.snap.is_some();
+    let copy_dst = wants_snap && args.until_idle.is_some() && args.at.is_none() && args.at_mark.is_none();
+    let target = gpu_sink::make_headless_target(&gpu.device, wp, hp, target_format, copy_dst, wants_snap);
     let alpha = transparent.then(|| crate::render::surface_alpha::AlphaSurface::new(&gpu.device, target_format, (wp, hp)));
     let overlay = if args.keys.is_some() || args.pointer {
         let mut ov = crate::input::keycaps::Overlay::try_new(size, scale, args.keys, args.keys_theme, args.pointer)
@@ -404,7 +417,9 @@ fn run_headless_pool(
         target_format,
         renderer,
         target,
-        readback,
+        readback: None,
+        gpu_sink,
+        gpu_only_frames: 0,
         in_flight: crate::tooling::record::InFlight::new(crate::tooling::record::DEPTH),
         alpha,
         overlay,
@@ -492,11 +507,8 @@ fn run_headless_pool(
                     }
                 }
                 Kind::Reopen => {}
-                Kind::Power(event) => {
-                    for w in &mut pool.windows {
-                        if !w.finished() { w.app.run_power(*event); }
-                    }
-                }
+                Kind::Power(event) => for w in &mut pool.windows { if !w.finished() { w.app.run_power(*event); } },
+                Kind::ClipboardChange => for w in &mut pool.windows { if !w.finished() { w.app.run_clipboard_change(); } },
                 Kind::CloseRequest if !pool.quitting() => { pool.windows[target_idx].close_requested(); }
                 Kind::CloseRequest => {}
                 Kind::QuitRequest(reason) => {
@@ -505,6 +517,9 @@ fn run_headless_pool(
                 }
                 Kind::OpenUrl(url) => pool.windows[target_idx].app.run_open_url(url),
                 Kind::OpenFiles(paths) => pool.windows[target_idx].app.run_open_files(paths),
+                Kind::Service { message, input } => pool.windows[target_idx].app.run_service(message, input),
+                Kind::Prefer(p) => pool.apply_prefs(LivePrefs::from_prefer(*p)),
+                Kind::TextScale(s) => pool.apply_prefs(LivePrefs::from_text_scale(*s)),
                 Kind::Shortcut(shortcut) => fire_in_pool(&pool, |w| w.shortcuts_core.fire(shortcut))
                     .map_err(|e| StartError::Headless(format!("script shortcut: {e}")))?,
                 Kind::Menu(item) => fire_in_pool(&pool, |w| w.menus.fire(item))
@@ -535,7 +550,7 @@ fn run_headless_pool(
                     w.size = w.app.rt().window_viewport();
                 }
                 kind => {
-                    pool.windows[target_idx].app.script_input(kind, (x, y));
+                    pool.windows[target_idx].app.script_input_at(kind, (x, y), e.t);
                 }
             }
             if let Some((ov, _)) = state.overlay.as_mut() {
@@ -683,11 +698,16 @@ fn run_headless_pool(
     }
 
     clip::finish_snapshot(&mut state, &mut pool, last_rendered).map_err(StartError::Headless)?;
-    for (shot, px) in state.readback.try_finish(&gpu.device).map_err(StartError::Headless)? {
-        sink.deliver(shot, px).map_err(StartError::Headless)?;
+    if let Some(rb) = state.readback.as_mut() {
+        for (shot, px) in rb.try_finish(&gpu.device).map_err(StartError::Headless)? {
+            sink.deliver(shot, px).map_err(StartError::Headless)?;
+        }
+    }
+    if let Some(driver) = state.gpu_sink.take() {
+        driver.finish_all(&gpu.device).map_err(StartError::Headless)?;
     }
     for w in &mut pool.windows { w.app.rt_mut().interaction_flush(); }
-    let written = sink.frames_written;
+    let written = sink.frames_written + state.gpu_only_frames;
     let video_started = sink.writer.has_video();
     if let Some(video) = sink.writer.finish().map_err(StartError::Headless)? {
         eprintln!("rune: wrote {} ({written} frames at {fps} fps)", video.display());
@@ -792,3 +812,9 @@ mod shared_window_local_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "headless/scene_window_tests.rs"]
 mod scene_window_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "headless/gpu_sink_tests.rs"]
+mod gpu_sink_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "headless/overlay_tests.rs"]
+mod overlay_tests;

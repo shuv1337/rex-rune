@@ -8,6 +8,9 @@
 
 use super::*;
 
+mod reflow;
+pub(in crate::runtime) use reflow::{LiveTextReflow, is_fixed_length};
+
 /// Upper clamp (logical points) for `El::live_width` and `El::live_height`, keeping `f32`
 /// arithmetic accurate even at 4× display scale without overflowing Taffy or pixel snapping.
 pub(in crate::runtime) const MAX_LIVE_SIZE: f32 = 1_000_000.0;
@@ -48,16 +51,19 @@ pub(in crate::runtime) struct LiveSizeResult {
 }
 
 impl RuntimeCore {
-    /// Applies pending unsmoothed/tween `live_width` / `live_height` patches in place without
-    /// running `view()`, flattening, or `apply()`.
+    /// Applies pending unsmoothed/tween `live_width` / `live_height` patches and
+    /// `live_text_reflow` updates in place without running `view()`, flattening, or `apply()`.
     pub(in crate::runtime) fn apply_live_sizes(&mut self, app: &dyn ViewDriver) -> LiveSizeResult {
-        if self.frame.live_size_patches.is_empty() {
+        if self.frame.live_size_patches.is_empty() && self.frame.live_text_reflows.is_empty() {
             return LiveSizeResult::default();
         }
         let mut patches = std::mem::take(&mut self.frame.live_size_patches);
-        let mut res = self.run_live_size_patches(app, &patches);
+        let mut reflows = std::mem::take(&mut self.frame.live_text_reflows);
+        let mut res = self.run_live_size_patches(app, &patches, &reflows);
         patches.clear();
+        reflows.clear();
         self.frame.live_size_patches = patches;
+        self.frame.live_text_reflows = reflows;
         if res.relaid_out && !self.commit.layout_seen.is_empty() && self.layout_reads_moved() {
             self.commit.dirty = true;
             res.layout_reads_moved = true;
@@ -108,7 +114,27 @@ impl RuntimeCore {
         let lists = self.node_lists();
         let clock = self.clock;
         for &i in &lists.live {
-            let Some(n) = self.tree.nodes.get(i) else { continue };
+            let Some(n) = self.tree.nodes.get_mut(i) else { continue };
+            if let Some(tn) = n.text_node.as_deref_mut()
+                && tn.spec.cold.live_reflow
+                && let Some(live) = tn.spec.cold.live.clone()
+                && live.is_dirty(n.cold.get().and_then(|c| c.live_text_seen))
+                && let Some((cur, _)) = live.read_mode(&mut n.cold.live_text_seen)
+                && tn.spec.source_text() != &*cur
+            {
+                tn.spec.replace_content(cur.to_string());
+                tn.spec.remap_inline_boxes_for_live();
+                tn.spec.apply_case();
+                let cold = &mut *n.cold;
+                cold.tabular_layout = None;
+                cold.elided = None;
+                tn.layout = None;
+                self.frame.live_text_reflows.push(LiveTextReflow {
+                    id: n.id,
+                    instant: true,
+                    snap_only: false,
+                });
+            }
             let Some(cold) = n.cold.get() else { continue };
             for b in &cold.live {
                 if !b.property.is_layout_size() || b.enter.is_some() {
@@ -123,7 +149,12 @@ impl RuntimeCore {
         self.apply_live_sizes(app).relaid_out
     }
 
-    fn run_live_size_patches(&mut self, app: &dyn ViewDriver, patches: &[LiveSizePatch]) -> LiveSizeResult {
+    fn run_live_size_patches(
+        &mut self,
+        app: &dyn ViewDriver,
+        patches: &[LiveSizePatch],
+        reflows: &[LiveTextReflow],
+    ) -> LiveSizeResult {
         let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         if present_len == 0 || self.commit.commits == 0 {
             return LiveSizeResult::default();
@@ -157,8 +188,44 @@ impl RuntimeCore {
                 break;
             }
         }
-        if !would_dirty {
+        let has_live_reflow = reflows.iter().any(|r| {
+            !r.snap_only
+                && self.tree.node_index.get(&r.id).is_some_and(|&idx| {
+                    idx < present_len
+                        && self.tree.nodes[idx].id == r.id
+                        && self.scene.contains(r.id)
+                        && !self.is_exiting(r.id)
+                })
+        });
+        if !would_dirty && !has_live_reflow {
+            for r in reflows.iter().filter(|r| r.snap_only) {
+                reflow::snap_reflow_chain(
+                    &self.commit.layout,
+                    &self.tree.nodes[..present_len],
+                    &self.tree.node_index,
+                    &self.commit.virtuals,
+                    &mut self.scene,
+                    r.id,
+                );
+            }
             return LiveSizeResult::default();
+        }
+        if !would_dirty
+            && has_live_reflow
+            && self.commit.reuse.above_fit_styles.is_empty()
+            && self.commit.virtuals.is_empty()
+            && self.commit.virtual_items.is_empty()
+            && self.motion.stacks.is_empty()
+            && let Some((subroot, sub_end)) = reflow::find_reflow_subroot(
+                &self.commit.layout,
+                &self.tree.nodes[..present_len],
+                &self.tree.node_index,
+                &self.scene,
+                reflows,
+            )
+            && let Some(res) = self.try_run_reflow_subtree(present_len, subroot, sub_end, reflows)
+        {
+            return res;
         }
 
         let content_sizing = self.host.content_sizing;
@@ -179,12 +246,13 @@ impl RuntimeCore {
                 if !v.uses_growth_rows() {
                     continue;
                 }
-                let Some(&lid) = self.tree.path_ids.get(p) else { continue };
+                let Some(&lid) = self.tree.path_ids.get(p.as_str()) else { continue };
+                let tb = v.taffy_before();
                 if prev_before_len < prev_before_inline.len() {
-                    prev_before_inline[prev_before_len] = (lid, v.before);
+                    prev_before_inline[prev_before_len] = (lid, tb);
                     prev_before_len += 1;
                 } else {
-                    prev_before_extra.push((lid, v.before));
+                    prev_before_extra.push((lid, tb));
                 }
             }
         }
@@ -208,7 +276,7 @@ impl RuntimeCore {
                 self.commit.layout.set_style_and_mark_ancestors(
                     n.taffy,
                     orig.clone(),
-                    std::iter::successors(n.parent, |&p| self.tree.nodes[p].parent)
+                    std::iter::successors(n.parent(), |&p| self.tree.nodes[p].parent())
                         .map(|p| self.tree.nodes[p].taffy),
                 );
             }
@@ -239,9 +307,23 @@ impl RuntimeCore {
             self.commit.layout.set_style_and_mark_ancestors(
                 n.taffy,
                 style,
-                std::iter::successors(n.parent, |&p| self.tree.nodes[p].parent)
+                std::iter::successors(n.parent(), |&p| self.tree.nodes[p].parent())
                     .map(|p| self.tree.nodes[p].taffy),
             );
+        }
+        for r in reflows {
+            if r.snap_only {
+                continue;
+            }
+            let Some(&idx) = self.tree.node_index.get(&r.id) else { continue };
+            if idx >= present_len {
+                continue;
+            }
+            let n = &self.tree.nodes[idx];
+            if n.id != r.id || !self.scene.contains(n.id) || self.is_exiting(n.id) {
+                continue;
+            }
+            reflow::mark_dirty_up_to(&mut self.commit.layout, &self.tree.nodes[..present_len], idx, 0);
         }
 
         let mut taffy = std::mem::replace(&mut self.commit.layout, LayoutEngine::with_capacity(0));
@@ -254,23 +336,23 @@ impl RuntimeCore {
 
         for i in 0..present_len {
             if let Some(fit) = all_nodes[i].cold.get().and_then(|c| c.aspect_fit.as_deref()) {
-                let parent_row = all_nodes[i].parent.is_some_and(|p| {
+                let parent_row = all_nodes[i].parent().is_some_and(|p| {
                     matches!(taffy.style(all_nodes[p].taffy).flex_direction(), FlexDirection::Row | FlexDirection::RowReverse)
                 });
                 taffy.set_style_and_mark_ancestors(
                     all_nodes[i].taffy,
                     fit_room(&fit.1, parent_row),
-                    std::iter::successors(all_nodes[i].parent, |&p| all_nodes[p].parent).map(|p| all_nodes[p].taffy),
+                    std::iter::successors(all_nodes[i].parent(), |&p| all_nodes[p].parent()).map(|p| all_nodes[p].taffy),
                 );
             }
         }
         let mut text_epoch = self.text.text_epoch();
         for n in all_nodes[..present_len].iter().filter(|n| {
-            n.text.as_ref().is_some_and(|t| t.redacted || n.text_epoch != text_epoch)
+            n.text().is_some_and(|t| t.redacted || n.text_epoch() != text_epoch)
         }) {
             taffy.mark_dirty_and_ancestors(
                 n.taffy,
-                std::iter::successors(n.parent, |&p| all_nodes[p].parent).map(|p| all_nodes[p].taffy),
+                std::iter::successors(n.parent(), |&p| all_nodes[p].parent()).map(|p| all_nodes[p].taffy),
             );
         }
 
@@ -294,10 +376,10 @@ impl RuntimeCore {
                         break;
                     }
                     text_epoch = now_epoch;
-                    for n in nodes.iter().filter(|n| n.text.is_some()) {
+                    for n in nodes.iter().filter(|n| n.text().is_some()) {
                         taffy.mark_dirty_and_ancestors(
                             n.taffy,
-                            std::iter::successors(n.parent, |&p| nodes[p].parent).map(|p| nodes[p].taffy),
+                            std::iter::successors(n.parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
                         );
                     }
                     trailing_sizes = inline::measure_trailing_children(&mut taffy, nodes, &mut self.text, scale);
@@ -322,7 +404,7 @@ impl RuntimeCore {
                         taffy.set_style_and_mark_ancestors(
                             n.taffy,
                             style,
-                            std::iter::successors(n.parent, |&p| nodes[p].parent).map(|p| nodes[p].taffy),
+                            std::iter::successors(n.parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
                         );
                         refit = true;
                     }
@@ -331,7 +413,7 @@ impl RuntimeCore {
                     text_layout::compute_layout_with_trailing(&mut taffy, root_id, room, nodes, &mut self.text, scale, &trailing_sizes);
                 }
             }
-            self.stats.layout_nodes = present_len;
+            self.stats.layout_nodes = taffy.last_computed_nodes();
             #[cfg(debug_assertions)]
             layout_diagnostics::collapsed_scrolls(&taffy, nodes);
 
@@ -355,74 +437,11 @@ impl RuntimeCore {
             let nodes = &mut all_nodes[..present_len];
             let cur_epoch = self.text.text_epoch();
             for i in 0..present_len {
-                let Some(spec) = nodes[i].text.as_deref() else { continue };
+                if nodes[i].text().is_none() {
+                    continue;
+                }
                 let (old_local, old_inset) = prev[i];
-                let old_w = (old_local.w - old_inset[0] - old_inset[2]).max(0.0);
-                let new_w = (nodes[i].local.w - nodes[i].inset[0] - nodes[i].inset[2]).max(0.0);
-                let prev_text_epoch = nodes[i].text_epoch;
-                let epoch_stale = prev_text_epoch != cur_epoch;
-                let width_sensitive = spec.wrap || spec.truncate || spec.max_lines > 0;
-                let seq_cols_h_changed = spec.wrap
-                    && !spec.truncate
-                    && !spec.truncate_fade
-                    && spec.cold.text_columns.is_active()
-                    && spec.cold.text_columns.column_policy() == crate::text::ColumnPolicy::Sequential
-                    && (old_local.h - old_inset[1] - old_inset[3]).max(0.0)
-                        != (nodes[i].local.h - nodes[i].inset[1] - nodes[i].inset[3]).max(0.0);
-                let needs_inline = !spec.cold.inline_boxes.is_empty()
-                    || spec.cold.trailing_last_line.is_some()
-                    || !spec.cold.line_widgets.is_empty();
-                if nodes[i].text_layout.is_some()
-                    && !epoch_stale
-                    && !seq_cols_h_changed
-                    && (!width_sensitive || new_w == old_w)
-                {
-                    // Inline children are detached from Taffy so `place()` resets them to `(0, 0)`:
-                    // always re-place them, even when the enclosing paragraph's size stayed fixed.
-                    if needs_inline {
-                        inline::place_inline_children(&mut taffy, &mut self.text, nodes, i, scale);
-                    }
-                    continue;
-                }
-                if spec.cold.live.is_some() {
-                    if nodes[i].cold.get().is_some_and(|c| c.live_text_seen.is_some()) {
-                        relayout::lay_out_live_text_in_place(&mut self.text, &mut nodes[i], scale);
-                    } else {
-                        relayout::lay_out_text(&mut self.text, &mut nodes[i], new_w, scale);
-                    }
-                    nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
-                    if needs_inline {
-                        inline::place_inline_children(&mut taffy, &mut self.text, nodes, i, scale);
-                    }
-                    continue;
-                }
-                let old_lid = nodes[i]
-                    .text_layout
-                    .as_ref()
-                    .and_then(TextLayout::single)
-                    .and_then(|l| self.text.layout_id(l));
-                let old_elided = nodes[i].elided.as_ref().map(|e| (e.head, e.tail));
-                // Drop unique single layout before re-laying out so Parley can re-break in place.
-                if matches!(nodes[i].text_layout, Some(TextLayout::Single(_))) {
-                    nodes[i].text_layout = None;
-                }
-                relayout::lay_out_text(&mut self.text, &mut nodes[i], new_w, scale);
-                let new_lid = nodes[i]
-                    .text_layout
-                    .as_ref()
-                    .and_then(TextLayout::single)
-                    .and_then(|l| self.text.layout_id(l));
-                let new_elided = nodes[i].elided.as_ref().map(|e| (e.head, e.tail));
-                let unchanged = old_lid.is_some()
-                    && new_lid == old_lid
-                    && new_elided == old_elided
-                    && nodes[i].text_epoch == prev_text_epoch;
-                if !unchanged {
-                    nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
-                }
-                if needs_inline {
-                    inline::place_inline_children(&mut taffy, &mut self.text, nodes, i, scale);
-                }
+                reflow::relayout_text_node(&mut taffy, &mut self.text, nodes, i, old_local, old_inset, cur_epoch, scale);
             }
 
             if self.text.text_epoch() == text_epoch || attempt == 1 {
@@ -437,25 +456,25 @@ impl RuntimeCore {
                     taffy.set_style_and_mark_ancestors(
                         n.taffy,
                         orig,
-                        std::iter::successors(n.parent, |&p| nodes[p].parent).map(|p| nodes[p].taffy),
+                        std::iter::successors(n.parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
                     );
                 }
             }
             for i in 0..present_len {
                 if let Some(fit) = nodes[i].cold.get().and_then(|c| c.aspect_fit.as_deref()) {
-                    let parent_row = nodes[i].parent.is_some_and(|p| {
+                    let parent_row = nodes[i].parent().is_some_and(|p| {
                         matches!(taffy.style(nodes[p].taffy).flex_direction(), FlexDirection::Row | FlexDirection::RowReverse)
                     });
                     taffy.set_style_and_mark_ancestors(
                         nodes[i].taffy,
                         fit_room(&fit.1, parent_row),
-                        std::iter::successors(nodes[i].parent, |&p| nodes[p].parent).map(|p| nodes[p].taffy),
+                        std::iter::successors(nodes[i].parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
                     );
                 }
-                if nodes[i].text.is_some() {
+                if nodes[i].text().is_some() {
                     taffy.mark_dirty_and_ancestors(
                         nodes[i].taffy,
-                        std::iter::successors(nodes[i].parent, |&p| nodes[p].parent).map(|p| nodes[p].taffy),
+                        std::iter::successors(nodes[i].parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
                     );
                 }
             }
@@ -481,13 +500,13 @@ impl RuntimeCore {
                 let resized = (width - stack.width).abs() > 0.01;
                 stack.width = width;
                 stack.gap = crate::el::virtual_list::gap_y(taffy.style(all_nodes[ci].taffy));
-                if let Some(v) = self.commit.virtuals.get(&all_nodes[ci].path) {
+                if let Some(v) = self.commit.virtuals.get(all_nodes[ci].path.as_str()) {
                     stack.viewport_height = v.viewport;
                 }
                 let mut first_row = None;
                 let mut last_row = None;
                 for j in ci + 1..present_len {
-                    let Some(p) = all_nodes[j].parent else { break };
+                    let Some(p) = all_nodes[j].parent() else { break };
                     if p < ci {
                         break;
                     }
@@ -505,7 +524,7 @@ impl RuntimeCore {
                         && !g.shut()
                         && (h - g.target).abs() > 1e-4
                     {
-                        if resized || !all_nodes[j].streaming {
+                        if resized || !all_nodes[j].streaming() {
                             *g = g.restarted(h);
                             stack.pending_heights.remove(&id);
                             stack.slides.land(id);
@@ -525,6 +544,12 @@ impl RuntimeCore {
 
         // Sync only changed node frames (and direct children of growth-row virtual lists whose
         // `before` spacer shifted) so unrelated in-flight frame springs stay untouched.
+        let animate_reflow = !would_dirty
+            && has_live_reflow
+            && reflows.iter().any(|r| !r.instant)
+            && !self.reduced_motion
+            && !self.settled;
+        let mut any_rect_changed = false;
         for i in 0..present_len {
             let n = &all_nodes[i];
             if n.has_live_rect() {
@@ -533,21 +558,46 @@ impl RuntimeCore {
             let mut scene_rect = n.local;
             let mut before_changed = false;
             if has_virtual_lists
-                && let Some(p) = n.parent
-                && let Some(v) = self.commit.virtuals.get(&all_nodes[p].path)
+                && let Some(p) = n.parent()
+                && let Some(v) = self.commit.virtuals.get(all_nodes[p].path.as_str())
                 && v.uses_growth_rows()
             {
-                scene_rect.y -= v.before;
+                let tb = v.taffy_before();
+                scene_rect.y -= tb;
                 let pid = all_nodes[p].id;
                 let prev_b = prev_before_inline[..prev_before_len]
                     .iter()
                     .chain(&prev_before_extra)
                     .find(|&&(id, _)| id == pid)
                     .map(|&(_, b)| b);
-                before_changed = prev_b.is_none_or(|old_b| old_b.to_bits() != v.before.to_bits());
+                before_changed = prev_b.is_none_or(|old_b| old_b.to_bits() != tb.to_bits());
             }
             if n.local != prev[i].0 || before_changed {
-                self.scene.land_frame(n.id, scene_rect);
+                any_rect_changed = true;
+                if animate_reflow {
+                    let anim = reflow::reflow_frame_anim(
+                        &all_nodes[..present_len],
+                        i,
+                        &self.commit.virtuals,
+                        &self.scene,
+                        scene_rect,
+                    );
+                    self.scene.set_frame(n.id, scene_rect, anim);
+                } else {
+                    self.scene.land_frame(n.id, scene_rect);
+                }
+            }
+        }
+        if !animate_reflow {
+            for r in reflows.iter().filter(|r| r.instant) {
+                reflow::snap_reflow_chain(
+                    &taffy,
+                    &all_nodes[..present_len],
+                    &self.tree.node_index,
+                    &self.commit.virtuals,
+                    &mut self.scene,
+                    r.id,
+                );
             }
         }
 
@@ -559,8 +609,8 @@ impl RuntimeCore {
                 }
                 let moved = all_nodes[i].local != prev[i].0
                     || (i + 1..present_len)
-                        .take_while(|&j| all_nodes[j].parent.is_some_and(|p| p >= i))
-                        .any(|j| all_nodes[j].parent == Some(i) && all_nodes[j].local != prev[j].0);
+                        .take_while(|&j| all_nodes[j].parent().is_some_and(|p| p >= i))
+                        .any(|j| all_nodes[j].parent() == Some(i) && all_nodes[j].local != prev[j].0);
                 if moved
                     && let Some(st) = self.scroll.scrolls.get_mut(&all_nodes[i].id)
                 {
@@ -585,9 +635,12 @@ impl RuntimeCore {
         self.commit.text_epoch = self.text.text_epoch();
         // Notify AccessKit, idle-paint stamp, and `El::cache()` layers of updated layout geometry.
         self.frame.live_text_gen = self.frame.live_text_gen.wrapping_add(1);
-        self.frame.live_layout_gen = self.frame.live_layout_gen.wrapping_add(1);
+        let relaid_out = would_dirty || any_rect_changed;
+        if relaid_out {
+            self.frame.live_layout_gen = self.frame.live_layout_gen.wrapping_add(1);
+        }
 
-        LiveSizeResult { relaid_out: true, needs_virtual_commit, layout_reads_moved: false }
+        LiveSizeResult { relaid_out, needs_virtual_commit, layout_reads_moved: false }
     }
 
     /// Zero-allocation `Measurement` view used only for `anchor_virtuals`, `place`, `fit_anchored`,
@@ -609,6 +662,9 @@ impl RuntimeCore {
             safe_area: [0.0; 4],
             keyboard_inset: 0.0,
             keyboard_cues: false,
+            popup_fallback_open: self.host.popup_fallback_open.clone(),
+            keymap: self.kbd.keymap.cx_cell(),
+            edr_headroom: self.host.edr_headroom.clone(),
             display_features: None,
             maximized: self.host.maximized,
             full_screen: self.host.full_screen,
@@ -617,6 +673,7 @@ impl RuntimeCore {
             window_backdrop_supported: self.host.window_backdrop_supported,
             renderer_kind: self.host.renderer_kind,
             caption: None,
+            caption_dark: false,
             server_resize_edges: None,
             system_accent: self.host.system_accent,
             system_contrast: self.host.system_contrast,
@@ -638,6 +695,7 @@ impl RuntimeCore {
             app,
             viewport: self.viewport,
             window_size: self.cx_window_size(),
+            viewport_metrics: cx::viewport::ViewportMetrics::from_window_size(self.cx_window_size()),
             content_sizing,
             content_limits,
             caret: None,
@@ -647,6 +705,7 @@ impl RuntimeCore {
             wm_state_read: false,
             primary_pointer: self.host.primary_pointer,
             primary_pointer_read: false,
+            edr_headroom_read: false,
             app_drag_pointer: None,
             app_drag_read: 0,
             layout_seen: Default::default(),
@@ -668,10 +727,12 @@ impl RuntimeCore {
             virtuals: &mut self.commit.virtuals,
             recent_virtuals: &mut self.commit.recent_virtuals,
             virtual_items: &mut self.commit.virtual_items,
+            retained: &mut self.commit.retained,
             virtual_culled: &mut self.commit.virtual_culled,
             virtual_inputs: &mut self.commit.virtual_inputs,
             stats: &mut self.stats,
             key_warnings: &mut self.commit.key_warnings,
+            portal_warnings: None,
             focused: self.kbd.focus.path(),
             state_unchanged: true,
             pass: measure::Pass::First,
@@ -690,3 +751,6 @@ mod tests;
 #[cfg(test)]
 #[path = "live_size_review_tests.rs"]
 mod review_tests;
+#[cfg(test)]
+#[path = "live_text_reflow_tests.rs"]
+mod live_text_reflow_tests;

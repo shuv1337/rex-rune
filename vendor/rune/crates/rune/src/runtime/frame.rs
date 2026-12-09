@@ -3,6 +3,7 @@ use super::*;
 
 pub(in crate::runtime) mod drain;
 mod hidden;
+mod host_bridge;
 pub(in crate::runtime) mod idle_paint;
 mod latch;
 mod motion;
@@ -53,7 +54,7 @@ impl RuntimeCore {
     /// The last committed frame is out of date: state changed (an update, poll or handler), or
     /// one asked for a scroll or text flight that waits for the next frame.
     pub(crate) fn needs_commit(&self) -> bool {
-        self.commit.dirty || self.frame.pending.frame_work() || self.patch_pending()
+        self.commit.dirty || self.frame.pending.frame_work() || self.patch_pending() || self.commit.retained.has_pending_live()
     }
 
     /// The last frame no longer shows the window: state, its size or queued input changed since.
@@ -80,6 +81,7 @@ impl RuntimeCore {
                     | Action::Intersection(..)
                     | Action::VisibleRows(..)
                     | Action::AtBottom(..)
+                    | Action::ScrollSnap(..)
                     | Action::GrowthSettled(..)
                     | Action::FarFromBottom(..)
             ))
@@ -107,6 +109,14 @@ impl RuntimeCore {
     #[inline]
     pub(crate) fn element_shaders(&self) -> &[crate::render::ElementShaderDraw] {
         self.paint.element_shaders()
+    }
+    /// Linear-gradient alpha masks emitted for the current frame's `instances`.
+    #[inline]
+    pub(crate) fn layer_masks(&self) -> &[crate::render::LayerMaskDraw] {
+        self.paint.layer_masks()
+    }
+    pub(crate) fn layer_motion_blurs(&self) -> &[crate::render::LayerMotionBlurDraw] {
+        self.paint.layer_motion_blurs()
     }
 
     /// Marks app state changed outside a handler (the next frame re-runs the view).
@@ -166,7 +176,7 @@ impl RuntimeCore {
                     Action::HoverChange(..) | Action::LinkHover(..) | Action::HoverFocus(..)
                         | Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(..)
                         | Action::Visible(..) | Action::Intersection(..) | Action::VisibleRows(..)
-                        | Action::AtBottom(..) | Action::FarFromBottom(..)
+                        | Action::AtBottom(..) | Action::ScrollSnap(..) | Action::FarFromBottom(..)
                         | Action::SelectionChange(..)
                 ) || (!q.input && matches!(q.action, Action::Hover(..)))
                 {
@@ -275,10 +285,11 @@ impl RuntimeCore {
         if catch_up > 0.0 { self.catch_up_motion(catch_up); }
         self.motion.keep_loops_on_clock(&self.scene, self.t, self.clock, self.time_scale, dt);
         let (polled, due) = self.frame.begin_frame_poll(self.clock);
-        let due_touch = self.pointer.touch_hold_deadline().is_some_and(|d| d <= self.clock);
+        let due_touch = self.pointer.touch_hold_deadline().is_some_and(|d| d <= self.clock) || self.pointer.mouse_long_press_deadline().is_some_and(|d| d <= self.clock);
         let due_help = self.pointer.help_wait_due(self.clock);
         let due_repeat = self.pointer.press_repeat_due(self.clock);
-        self.frame.idle_frame_begins(self.animating, polled || due.any() || due_touch || due_help || due_repeat, live_woke);
+        let due_keymap = self.kbd.keymap.pending_due(self.clock);
+        self.frame.idle_frame_begins(self.animating, polled || due.any() || due_touch || due_help || due_repeat || due_keymap, live_woke);
         self.frame.drain_due_wakes(due);
         self.fire_hover_delays();
         self.fire_press_repeat();
@@ -286,6 +297,8 @@ impl RuntimeCore {
         self.fire_drag_edge_scroll();
         self.fire_autoscroll();
         self.fire_touch_hold(app);
+        self.fire_mouse_long_press();
+        self.fire_keymap_timeout();
         // Marks are paint's (`paint::content`), and this frame paints: a pause that ends or words
         // the checker brought back show without the view running again.
         let (wake, spell_marked) = crate::spell::pause::tick(&mut self.edit.spell_watch, self.clock);
@@ -429,6 +442,7 @@ impl RuntimeCore {
         if self.tree.has_pixel_aspect && self.pixel_aspect_changed() { self.commit.relayout = true; }
         let settling = self.commit.is_settling();
         let has_scroll_request = tx.scroll_asked() || self.edit.caret_follow;
+        let retained_dirty = self.commit.retained.prune_and_has_live();
         let shifted = !(self.commit.dirty || self.commit.relayout || settling) && self.virtual_window_changed();
         // When a scroll request is about to move viewports and nothing else needs a commit,
         // wait for the request so we remount once at the new offset instead of filling the old one.
@@ -436,7 +450,7 @@ impl RuntimeCore {
         if ran_shared {
             app.notify_state_changed();
         }
-        let besides = self.commit.dirty || self.commit.relayout || settling || (shifted && !defer_shift);
+        let besides = self.commit.dirty || self.commit.relayout || settling || retained_dirty || (shifted && !defer_shift);
         let other = ran || besides;
         self.count_layout_echo(ran_layout || read_moved, other);
         if other || ran_layout || read_moved {
@@ -471,7 +485,7 @@ impl RuntimeCore {
                 }
             }
             self.commit_for(app, &tx, why | flag(self.commit.dirty, CommitWhy::DIRTY) | flag(self.commit.relayout, CommitWhy::RELAYOUT) | flag(settling, CommitWhy::SETTLE)
-                | flag(shifted, CommitWhy::VIRTUAL) | flag(ran_layout, CommitWhy::LAYOUT) | flag(read_moved, CommitWhy::READ));
+                | flag(retained_dirty, CommitWhy::RETAINED) | flag(shifted, CommitWhy::VIRTUAL) | flag(ran_layout, CommitWhy::LAYOUT) | flag(read_moved, CommitWhy::READ));
             #[cfg(debug_assertions)]
             { let check = self.frame.take_live_check(); self.compare_live_check(check); }
             self.apply_keeps(app);
@@ -601,7 +615,7 @@ impl RuntimeCore {
         if filling { self.motion.add_anim_sources(AnimSource::VIRTUAL_FILL); }
         self.animating = (animating && self.time_scale > 0.0) || filling;
         #[cfg(debug_assertions)]
-        {
+        if !self.paint.is_snapshot() {
             let clear = self.clear_color();
             let opaque = !self.surfaces.is_empty() || !self.paint.materials().is_empty() || self.paint.videos_active() || self.paint.animated_icons() || self.paint.shader_clocks_active();
             let title = self.host.window_title.current();
@@ -639,7 +653,11 @@ impl RuntimeCore {
         handler_ran: &mut bool,
         #[cfg(debug_assertions)] ran_other: &mut bool,
     ) -> bool {
-        if !tx.take_cold(|cold| &mut cold.cancel_pointer) { return false; }
+        if !tx.take_cold(|cold| &mut cold.cancel_pointer) {
+            self.flush_handoff_drag_out(app, tx, ran, ran_shared, why, handler_ran, #[cfg(debug_assertions)] ran_other);
+            return false;
+        }
+        drop(tx.take_cold(|cold| &mut cold.handoff_drag_out));
         let had_drag = self.pointer.press_held().is_some_and(|h| h.drag_handler.is_some());
         let start = self.frame.queue.len();
         self.cancel_pointer();

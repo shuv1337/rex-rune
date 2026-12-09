@@ -178,13 +178,13 @@ impl RuntimeCore {
             });
         }
         for (i, n) in self.tree.nodes.iter().enumerate() {
-            if n.ime_cursor
+            if n.ime_cursor()
                 && self.allowed(i)
                 && !self.subtree_exiting(i)
                 && !is_elided_inline_child(&self.tree.nodes, i)
             {
                 return Some(KeyboardTarget::App {
-                    path: n.path.clone(),
+                    path: n.path.to_string(),
                     composition_gen: self.edit.composition_gen,
                 });
             }
@@ -242,6 +242,7 @@ impl RuntimeCore {
         }
         let active = !matches!(ev, Ime::Enabled | Ime::Disabled)
             && (composing || matches!(&ev, Ime::Preedit(s, ..) | Ime::Commit(s) if !s.is_empty()));
+        if active { self.cancel_pending_keymap(); }
         let ran = if app_target {
             let r = self.app_ime_event(app, &ev, one);
             if self.edit.app_ime_composing() {
@@ -378,7 +379,7 @@ impl RuntimeCore {
 
     /// Whether an IME composition is currently open in `App::on_ime` or the focused `text_input`
     /// after accounting for any IME actions already queued ahead of this event in the same turn.
-    fn has_active_or_queued_ime_composition(&self) -> bool {
+    pub(crate) fn has_active_or_queued_ime_composition(&self) -> bool {
         let mut active = self.edit.app_ime_composing()
             || self.focused_input().is_some_and(|i| i.edit.is_composing());
         for action in self.frame.queue.iter() {

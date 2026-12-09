@@ -25,10 +25,12 @@ pub(in crate::window) mod app;
 pub(in crate::window) mod create;
 pub(in crate::window) mod draw;
 pub(in crate::window) mod events;
+mod frame_apply;
 pub(in crate::window) mod gpu_loss;
 mod init;
 pub(in crate::window) mod inspect;
 pub(in crate::window) mod lifecycle;
+mod opacity;
 pub(in crate::window) mod render;
 pub(in crate::window) mod shared;
 pub(in crate::window) mod shell_requests;
@@ -36,11 +38,17 @@ pub(in crate::window) mod stepping;
 pub(in crate::window) mod window_script;
 
 #[cfg(test)]
+#[path = "host/active_trim_tests.rs"]
+mod active_trim_tests;
+#[cfg(test)]
 #[path = "host/frame_move_tests.rs"]
 mod frame_move_tests;
 #[cfg(test)]
 #[path = "host/park_gpu_tests.rs"]
 mod park_gpu_tests;
+#[cfg(test)]
+#[path = "host/rest_tests.rs"]
+mod rest_tests;
 
 pub(in crate::window) use app::{CompositorFrame, WindowApp};
 use init::{HostInit, HostWaker};
@@ -98,8 +106,10 @@ pub(in crate::window) struct Host {
     pub(in crate::window) aspect_ratio: Option<(f32, f32)>,
     /// Optional macOS swap-chain frame latency (`App::frame_latency`).
     pub(in crate::window) frame_latency: Option<u32>,
-    /// Opt-in wide-color extended-range linear sRGB surface (`App::wide_color`).
+    /// Opt-in wide-color extended-range sRGB surface (`App::wide_color`).
     pub(in crate::window) wide_color: bool,
+    /// Blending transfer space for wide-color surfaces (`App::wide_color_blend`).
+    pub(in crate::window) wide_color_blend: crate::WideColorBlend,
     /// Swap-chain vsync on desktop platforms (`App::vsync`, default `true`).
     pub(in crate::window) vsync: bool,
     /// Last winit theme applied to the live `self.win`, avoiding redundant `set_theme` calls.
@@ -122,6 +132,8 @@ pub(in crate::window) struct Host {
     pub(in crate::window) geometry_watch: super::geometry::GeometryWatch,
     /// Coalesced dirty watcher for `App::on_placement`.
     pub(in crate::window) placement_watch: super::placement::PlacementWatch,
+    /// Frame-paced coalesced watcher for display EDR headroom (`Cx::edr_headroom`, `App::on_edr_headroom`).
+    pub(in crate::window) edr_watch: super::displays::edr::EdrWatch,
     pub(in crate::window) args: Args,
     pub(in crate::window) keep_running: bool,
     /// True for windows opened dynamically (`open_window` / `open_shared_window`): a failed first
@@ -210,6 +222,9 @@ pub(in crate::window) struct Host {
     /// What the GPU still has in flight after a give-back at rest (`give_back`), retired on later
     /// turns without waiting on the UI thread.
     pub(in crate::window) retire: super::retire::Retire,
+    /// True once `Host::release_gpu_for_drop` has drained this host's GPU slots and detached its
+    /// terminal loss latch, keeping the immediately following `Drop for Host` idempotent.
+    pub(in crate::window) gpu_dropped: bool,
     pub(in crate::window) mods: ModifiersState,
     pub(in crate::window) control_click: bool,
     pub(in crate::window) files: FileDrop,
@@ -231,6 +246,10 @@ pub(in crate::window) struct Host {
     pub(in crate::window) wayland: bool,
     /// The frame moving or jumping to where a handler asked (`stepping::FrameMove`).
     pub(in crate::window) frame_move: Option<stepping::FrameMove>,
+    /// Whole-window opacity state machine (`Tx::set_window_opacity`, `WindowHandle::set_opacity`, `bind_opacity`).
+    pub(in crate::window) opacity: super::opacity::WindowOpacity,
+    /// Whether the native window's cursor hit-test is currently suppressed by `opacity == 0.0`.
+    pub(in crate::window) opacity_zero_hittest: bool,
     /// Present times of every window this host opens while tracing.
     #[cfg(target_os = "macos")]
     pub(in crate::window) present_log: Option<Arc<crate::frame::present_time::metal::Log>>,

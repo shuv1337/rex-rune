@@ -54,12 +54,12 @@ pub(super) fn mark_focus_dirty(
             let mut cur = Some(f);
             while let Some(a) = cur {
                 moved_at[a] = true;
-                cur = tree.nodes[a].parent;
+                cur = tree.nodes[a].parent();
             }
             // `focus_ring_visible` walks up to the nearest `takes_focus` ancestor, so non-focusable
             // descendants with `focus_fill`, `focus_border`, or `focus_ring` also depend on `f`.
             for j in f + 1..n {
-                if tree.nodes[j].parent.is_none_or(|p| p < f) {
+                if tree.nodes[j].parent().is_none_or(|p| p < f) {
                     break;
                 }
                 if tree.nodes[j].focus.get().is_some_and(|fc| {
@@ -79,7 +79,7 @@ pub(super) fn mark_focus_dirty(
                 let mut cur = Some(a);
                 while let Some(p) = cur {
                     moved_at[p] = true;
-                    cur = tree.nodes[p].parent;
+                    cur = tree.nodes[p].parent();
                 }
                 break;
             }
@@ -105,10 +105,11 @@ pub(super) fn mark_focus_dirty(
         }
     }
     let (old_kb, new_kb) = (k.prev_focus_flags.0, cur_flags.0);
-    if (old_kb || new_kb) && (path_changed || old_kb != new_kb) {
+    if path_changed || old_kb != new_kb {
         let old_focus = k.prev_focus.as_deref();
         let old_seg = old_focus.and_then(|p| p.rsplit('/').next());
         let new_seg = cur_focus.and_then(|p| p.rsplit('/').next());
+        let check_group = old_kb || new_kb;
         for (i, node) in tree.nodes.iter().enumerate() {
             if k.moved_at[i] {
                 continue;
@@ -117,17 +118,17 @@ pub(super) fn mark_focus_dirty(
                 && fc.ring.is_some()
                 && let Some(key) = fc.ring_for.as_deref()
             {
-                let was = old_kb && old_seg.is_some_and(|s| crate::runtime::element_path::segment_matches_key(s, key));
-                let now = new_kb && new_seg.is_some_and(|s| crate::runtime::element_path::segment_matches_key(s, key));
+                let was = (fc.ring_always || old_kb) && old_seg.is_some_and(|s| crate::runtime::element_path::segment_matches_key(s, key));
+                let now = (fc.ring_always || new_kb) && new_seg.is_some_and(|s| crate::runtime::element_path::segment_matches_key(s, key));
                 if was != now {
                     k.moved_at[i] = true;
                     continue;
                 }
             }
-            if let Some(vc) = node.vis.cold.get()
+            if check_group && let Some(vc) = node.vis.cold.get()
                 && vc.group_focus.is_some()
                 && vc.group_motion.is_none()
-                && (node.group_fade || vc.group_opacity.is_some() || vc.group_fill.is_some() || vc.group_border.is_some())
+                && (node.group_fade() || vc.group_opacity.is_some() || vc.group_fill.is_some() || vc.group_border.is_some())
                 && crate::runtime::motion::props::group_focused(old_kb, old_focus, node)
                     != crate::runtime::motion::props::group_focused(new_kb, cur_focus, node)
             {
@@ -204,7 +205,7 @@ pub(super) fn cached_inh_keys(
         inh_keys(p, pcold, is_default).1
     };
     let inh_base = if has_sticky {
-        let band = nodes[i].parent.map_or(
+        let band = nodes[i].parent().map_or(
             [f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY],
             |pr| {
                 let sf = sticky_frame[pr];
@@ -299,10 +300,13 @@ fn own_key_with(
 ) -> u64 {
     let mut h = rune_motion::Fx::default();
     bits(&mut h, &[rt.paint.row_dy[i], rt.paint.row_h[i], rt.paint.row_mask[i]]);
+    if rt.tree.nodes[i].virtual_list() {
+        h.write_u64(rt.virtual_growth_origin(i).to_bits());
+    }
     let dissolve = has_dissolve && rt.paint.dissolve_scratch.get(i).copied().unwrap_or(false);
     let additive_parent = has_dissolve
         && rt.tree.nodes[i]
-            .parent
+            .parent()
             .is_some_and(|p| rt.paint.dissolve_scratch.get(p).copied().unwrap_or(false));
     let modal = !has_modal || rt.modal_member(i);
     h.write_u8((dissolve as u8) | ((modal as u8) << 1) | ((additive_parent as u8) << 2));
@@ -394,6 +398,7 @@ pub(super) fn static_ok(n: &Node) -> bool {
         c.scroll.is_none()
             && c.looping.is_none()
             && c.material.is_none()
+            && c.native_view.is_none()
             && c.sticky.is_none()
             && c.above.is_none()
             && c.matched.is_none()
@@ -402,23 +407,24 @@ pub(super) fn static_ok(n: &Node) -> bool {
     let vis_cold_ok = n.vis.cold.get().is_none_or(|vc| {
         vc.backdrop_blur <= 0.0
             && !vc.clip_in_scroll
+            && !vc.clip_fade_while_moving
             && vc.effect.is_none()
-            && vc.shader.is_none()
+            && vc.shader.is_none() && vc.mask.is_none() && vc.motion_blur.is_none()
             && vc.web_image.is_none()
     });
-    let text_cold_ok = n.text.as_ref().and_then(|t| t.cold.get()).is_none_or(|tc| {
+    let text_cold_ok = n.text().and_then(|t| t.cold.get()).is_none_or(|tc| {
         tc.links.is_empty()
             && tc.advance_in.is_none()
             && !tc.pills.iter().any(crate::text::PillChip::has_image)
     });
     n.input.is_none()
-        && !n.ime_cursor
+        && !n.ime_cursor()
         && n.live.is_empty()
         && n.vis.surface.is_none()
         && !n.vis_flags.cache()
         && !n.vis_flags.raise()
         && n.static_scale == 1.0
-        && !n.scale_track
+        && !n.scale_track()
         && n.vis.mark == 0
         && node_cold_ok
         && vis_cold_ok
@@ -461,50 +467,91 @@ impl PaintKeep {
         Some((r.id, r.end, r.inst, r.inh, r.keep))
     }
 
+    /// Maps an emitted `instance_index` back to the deepest recorded node whose subtree span
+    /// contains it, or `None` when `PaintKeep` did not record this frame (for example when a node
+    /// was lifted out of tree order) or the index is out of range.
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)),
+        allow(dead_code)
+    )]
+    pub(crate) fn node_for_instance(&self, nodes: &[Node], instance_index: usize) -> Option<usize> {
+        if !self.recording || self.recs.len() != nodes.len() {
+            return None;
+        }
+        let target = u32::try_from(instance_index).ok()?;
+        let mut best: Option<(usize, u32)> = None;
+        for (i, (rec, node)) in self.recs.iter().zip(nodes.iter()).enumerate() {
+            if rec.id != node.id {
+                continue;
+            }
+            let [start, end] = rec.inst;
+            if start <= target && target < end {
+                let span = end - start;
+                if best.is_none_or(|(best_i, best_span)| span < best_span || (span == best_span && i > best_i)) {
+                    best = Some((i, span));
+                }
+            }
+        }
+        best.map(|(i, _)| i)
+    }
+
     /// Releases excess capacity in `PaintKeep`'s stale swap buffers and live record arrays at rest
     /// while keeping the last paint's `recs`/`shift`/`pages` intact for the next paint.
-    pub(in crate::runtime) fn rest(&mut self, live_nodes: usize, live_inst: usize) {
+    pub(in crate::runtime) fn rest(&mut self, live_nodes: usize, live_inst: usize, idle_rest: bool) {
         use crate::runtime::rest::{shrink_clear, shrink_map, shrink_vec};
         let nf = (live_nodes.saturating_mul(2)).max(64);
-        let inf = (live_inst.saturating_mul(2)).max(128);
+        let scratch_nf = if idle_rest { 64 } else { nf };
+        let inst_floor = if idle_rest { 256 } else { live_inst.max(256) };
         shrink_vec(&mut self.recs, nf);
         shrink_vec(&mut self.shift, nf);
         shrink_vec(&mut self.pages, 64);
         shrink_vec(&mut self.images, 64);
         shrink_vec(&mut self.moved, 64);
-        shrink_clear(&mut self.prev, nf);
-        shrink_clear(&mut self.prev_shift, nf);
+        shrink_clear(&mut self.prev, scratch_nf);
+        shrink_clear(&mut self.prev_shift, scratch_nf);
         shrink_clear(&mut self.prev_pages, 64);
         shrink_clear(&mut self.prev_images, 64);
-        shrink_clear(&mut self.instances, inf);
-        shrink_clear(&mut self.marks, inf);
-        shrink_clear(&mut self.hits, nf);
-        shrink_clear(&mut self.wheel, nf);
+        shrink_clear(&mut self.instances, inst_floor);
+        shrink_clear(&mut self.marks, inst_floor);
+        shrink_clear(&mut self.hits, scratch_nf);
+        shrink_clear(&mut self.wheel, scratch_nf);
         shrink_clear(&mut self.overlay, 32);
         shrink_clear(&mut self.help, 32);
         shrink_clear(&mut self.drop, 32);
-        shrink_clear(&mut self.drawn, nf);
-        shrink_clear(&mut self.drawn_scale, nf);
-        shrink_clear(&mut self.seen, nf);
-        shrink_clear(&mut self.inh, nf);
+        shrink_clear(&mut self.drawn, scratch_nf);
+        shrink_clear(&mut self.drawn_scale, scratch_nf);
+        shrink_clear(&mut self.seen, scratch_nf);
+        shrink_clear(&mut self.inh, scratch_nf);
         shrink_clear(&mut self.inh_cold, 32);
         shrink_clear(&mut self.sticky_frame, 32);
-        shrink_clear(&mut self.moved_at, nf);
-        shrink_clear(&mut self.old, nf);
+        shrink_clear(&mut self.moved_at, scratch_nf);
+        shrink_clear(&mut self.old, scratch_nf);
         self.fits_stamp = None;
         self.base_cache = None;
-        shrink_clear(&mut self.end, nf);
-        shrink_clear(&mut self.clean, nf);
-        shrink_clear(&mut self.fits, nf);
-        shrink_clear(&mut self.ranged, nf);
-        shrink_clear(&mut self.own_at, nf);
-        shrink_clear(&mut self.keep_at, nf);
+        shrink_clear(&mut self.end, scratch_nf);
+        shrink_clear(&mut self.clean, scratch_nf);
+        shrink_clear(&mut self.fits, scratch_nf);
+        shrink_clear(&mut self.ranged, scratch_nf);
+        shrink_clear(&mut self.own_at, scratch_nf);
+        shrink_clear(&mut self.keep_at, scratch_nf);
         shrink_clear(&mut self.open, 64);
         self.by_id.clear();
-        shrink_map(&mut self.by_id, nf);
-        shrink_clear(&mut self.verify, nf);
-        shrink_clear(&mut self.verify_shift, nf);
+        shrink_map(&mut self.by_id, scratch_nf);
+        #[cfg(debug_assertions)]
+        {
+            shrink_clear(&mut self.verify, scratch_nf);
+            shrink_clear(&mut self.verify_shift, scratch_nf);
+        }
         self.cycles.rest();
+    }
+
+    /// O(1) retained heap bytes of `PaintKeep`'s primary instance, mark, record, and shift swap arenas.
+    #[inline]
+    pub(in crate::runtime) fn retained_bytes(&self) -> usize {
+        self.instances.capacity() * size_of::<Instance>()
+            + self.marks.capacity() * size_of::<u32>()
+            + (self.recs.capacity() + self.prev.capacity()) * size_of::<PaintRec>()
+            + (self.shift.capacity() + self.prev_shift.capacity()) * size_of::<shift::ShiftRec>()
     }
 }
 
@@ -550,10 +597,10 @@ impl RuntimeCore {
             }
             if extra != k.shift[i].bounds {
                 k.shift[i].bounds = extra;
-                let mut cur = self.tree.nodes[i].parent;
+                let mut cur = self.tree.nodes[i].parent();
                 while let Some(p) = cur {
                     k.shift[p].bounds = shift::union_bounds(k.shift[p].bounds, extra);
-                    cur = self.tree.nodes[p].parent;
+                    cur = self.tree.nodes[p].parent();
                 }
             }
         }
@@ -567,19 +614,24 @@ impl state::PaintState {
         !self.keep.off_once
             && self.keep.moved.is_empty()
             && self.paint_rank.is_none()
-            && self.element_shaders.is_empty()
+            && self.element_shaders.is_empty() && self.layer_masks.is_empty() && self.layer_motion_blurs.is_empty()
             && self.scale_frame.is_none()
             && !self.pixel_snap.easing()
     }
 
     #[inline]
     pub(in crate::runtime) fn material_flags_bits(&self) -> u8 {
-        let mut bits = (self.native_materials as u8) | ((self.wayland_blur_materials as u8) << 1);
         #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
-        {
-            bits |= (self.windows_acrylic_materials as u8) << 2;
-        }
-        bits
+        let acrylic = (self.windows_acrylic_materials as u8) << 2;
+        #[cfg(not(any(test, all(target_os = "windows", feature = "windows-system-material"))))]
+        let acrylic = 0;
+        (self.native_materials as u8) | ((self.wayland_blur_materials as u8) << 1) | acrylic
+    }
+
+    /// Whether the next paint has been forced fresh via `PaintKeep::off_once`.
+    #[inline]
+    pub(in crate::runtime) fn keep_off_once(&self) -> bool {
+        self.keep.off_once
     }
 
     /// Advances `PaintKeep::frame` without clearing `drawn_rect_wrote`, preserving
@@ -610,6 +662,21 @@ impl state::PaintState {
         &self.web_images
     }
 
+    #[inline]
+    pub(in crate::runtime) fn clear_native_views(&mut self) {
+        self.native_views.clear();
+    }
+
+    #[inline]
+    pub(crate) fn push_native_view(&mut self, draw: crate::native_view::NativeViewDraw) {
+        self.native_views.push(draw);
+    }
+
+    #[inline]
+    pub(crate) fn native_views(&self) -> &[crate::native_view::NativeViewDraw] {
+        &self.native_views
+    }
+
     pub(in crate::runtime) fn note_unresolved_anchor(&mut self, path: &str, key: &str) -> bool {
         if self.unresolved_anchor_warnings.iter().any(|(p, k)| p == path && k == key) {
             return false;
@@ -630,6 +697,7 @@ pub(in crate::runtime::paint) fn rest_paint_state(
     ps: &mut state::PaintState,
     live_nodes: usize,
     live_inst: usize,
+    idle_rest: bool,
     tree: &types::TreeState,
 ) {
     use crate::runtime::rest::{shrink_clear, shrink_map, shrink_set, shrink_vec};
@@ -638,6 +706,8 @@ pub(in crate::runtime::paint) fn rest_paint_state(
     shrink_vec(&mut ps.inh_cold, 32);
     shrink_vec(&mut ps.drawn, nf);
     shrink_vec(&mut ps.element_shaders, 16);
+    shrink_vec(&mut ps.layer_masks, 16);
+    shrink_vec(&mut ps.layer_motion_blurs, 16);
     shrink_vec(&mut ps.row_dy, nf);
     shrink_vec(&mut ps.row_h, nf);
     shrink_vec(&mut ps.row_mask, nf);
@@ -673,6 +743,7 @@ pub(in crate::runtime::paint) fn rest_paint_state(
     shrink_vec(&mut ps.cache_inside_scratch, 32);
     shrink_vec(&mut ps.materials, 16);
     shrink_vec(&mut ps.web_images, 16);
+    shrink_vec(&mut ps.native_views, 16);
     shrink_vec(&mut ps.wayland_material_blurs, 16);
     #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
     shrink_vec(&mut ps.windows_material_draws, 16);
@@ -687,7 +758,7 @@ pub(in crate::runtime::paint) fn rest_paint_state(
     shrink_map(&mut ps.icon_anim_clocks, 16);
     shrink_map(&mut ps.last_anchor_targets, 16);
     ps.unresolved_anchor_warnings.retain(|(path, _)| {
-        tree.path_ids.get(path).is_some_and(|id| tree.node_index.contains_key(id))
+        tree.path_ids.get(path.as_str()).is_some_and(|id| tree.node_index.contains_key(id))
     });
     while ps.unresolved_anchor_warnings.len() > state::MAX_UNRESOLVED_ANCHOR_WARNINGS {
         let Some(victim) = ps.unresolved_anchor_warnings.iter().next().cloned() else { break };
@@ -698,7 +769,37 @@ pub(in crate::runtime::paint) fn rest_paint_state(
     ps.text_quads.rest(|id| tree.node_index.contains_key(&id));
     ps.gradient_glyphs.rest();
     ps.fast.rest(tree);
-    ps.keep.rest(live_nodes, live_inst);
+    ps.keep.rest(live_nodes, live_inst, idle_rest);
+}
+
+impl RuntimeCore {
+    /// Returns the decoded keyed element path (for example `"logout/head"`) responsible for a
+    /// `CpuPainter` `NeedsGpu` refusal on the current painted frame, or `None` when the cause is
+    /// scene-wide, the element and its ancestors have no key, or `PaintKeep` did not record spans.
+    ///
+    /// Called only on the cold `NeedsGpu` refusal path so normal frames allocate nothing.
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)),
+        allow(dead_code)
+    )]
+    pub(crate) fn needs_gpu_element_label(
+        &self,
+        why: crate::render::cpu_boot::NeedsGpu,
+        instance_index: Option<usize>,
+    ) -> Option<String> {
+        let node_idx = if let Some(idx) = instance_index {
+            self.paint.keep.node_for_instance(&self.tree.nodes, idx)?
+        } else if why == crate::render::cpu_boot::NeedsGpu::NativeSurface && !self.surfaces.is_empty() {
+            self.tree.nodes.iter().enumerate().find_map(|(i, n)| {
+                (n.vis.surface.is_some() && self.paint.seen.get(i).copied().unwrap_or(false))
+                    .then_some(i)
+            })?
+        } else {
+            return None;
+        };
+        let label = crate::runtime::commit::path::keyed_scope(&self.tree.nodes[node_idx].path);
+        (!label.is_empty()).then_some(label)
+    }
 }
 
 #[cfg(test)]

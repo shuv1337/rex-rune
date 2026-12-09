@@ -19,7 +19,9 @@ use crate::windows::AnyWindowSpec;
 use super::editor::EditorSnapshot;
 #[cfg(target_os = "android")]
 use crate::Haptic;
-use crate::{ColorScheme, KeyEvent, TouchPhase};
+#[cfg(test)]
+use crate::KeyEvent;
+use crate::{ColorScheme, TouchPhase};
 
 use super::page::{AndroidPage, PageShellAction, StackEnv};
 pub(crate) use super::page::PageEntry;
@@ -28,7 +30,7 @@ use super::host::ViewBridge;
 #[cfg(target_os = "android")]
 use super::ime_window::{ImeEdit, ImeWindow, WindowSync};
 #[cfg(target_os = "android")]
-use super::input::TextInputAction;
+use super::input::{MappedKey, TextInputAction};
 #[cfg(target_os = "android")]
 use super::picker::{PickAnswer, PickStep};
 #[cfg(target_os = "android")]
@@ -198,6 +200,14 @@ impl PageStack {
         }
     }
 
+    pub(crate) fn set_touch_controls(&mut self, touch: bool) {
+        self.env.touch_controls = touch;
+        let env = self.env.clone();
+        if let Some(top) = self.top_page_mut() {
+            top.sync_env(env);
+        }
+    }
+
     pub(crate) fn set_touch_long_press(&mut self, secs: Option<f64>) {
         self.env.touch_long_press = secs;
         let env = self.env.clone();
@@ -206,12 +216,22 @@ impl PageStack {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn touch(&mut self, id: u64, phase: TouchPhase, x: f32, y: f32, time_secs: f64) {
-        let env = self.env.clone();
-        let wake = self.waker.clone();
-        if let Some(top) = self.top_page_mut() {
-            top.touch(id, phase, x, y, time_secs, env, &wake);
-        }
+        self.touch_with_telemetry(id, phase, x, y, time_secs, crate::el::PointerTelemetry::touch(id, None));
+    }
+    pub(crate) fn touch_with_telemetry(&mut self, id: u64, phase: TouchPhase, x: f32, y: f32, time_secs: f64, telemetry: crate::el::PointerTelemetry) {
+        let (env, wake) = (self.env.clone(), self.waker.clone());
+        if let Some(top) = self.top_page_mut() { top.touch(id, phase, x, y, time_secs, telemetry, env, &wake); }
+    }
+    #[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+    pub(crate) fn pointer_hover(&mut self, x: f32, y: f32, telemetry: crate::el::PointerTelemetry) {
+        let (env, wake) = (self.env.clone(), self.waker.clone());
+        if let Some(top) = self.top_page_mut() { top.pointer_hover(x, y, telemetry, env, &wake); }
+    }
+    #[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+    pub(crate) fn pointer_leave(&mut self) {
+        if let Some(top) = self.top_page_mut() { top.pointer_leave(); }
     }
 
     #[cfg(target_os = "android")]
@@ -244,10 +264,10 @@ impl PageStack {
     }
 
     #[cfg(target_os = "android")]
-    pub(crate) fn key_up(&mut self, ev: KeyEvent) -> bool {
+    pub(crate) fn key_up(&mut self, mapped: MappedKey) -> bool {
         let env = self.env.clone();
         let wake = self.waker.clone();
-        self.top_page_mut().is_some_and(|p| p.key_up(ev, env, &wake))
+        self.top_page_mut().is_some_and(|p| p.key_up(mapped, env, &wake))
     }
 
     #[cfg(target_os = "android")]

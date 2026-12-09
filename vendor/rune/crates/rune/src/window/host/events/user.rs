@@ -56,6 +56,7 @@ impl Host {
                     WakeEvent::SizeLimits(_, limits) => self.set_size_limits(limits),
                     WakeEvent::AspectRatio(_, ratio) => self.set_aspect_ratio(ratio),
                     WakeEvent::KeepAwake(_, keep_awake) => self.set_keep_awake(keep_awake),
+                    WakeEvent::Opacity(_, req) => self.set_window_opacity_immediate(req),
 
                     _ => {}
                 },
@@ -70,6 +71,16 @@ impl Host {
             WakeEvent::App(_) => {
                 self.app_woken.clear();
                 super::super::render::poll_subtree_captures(self);
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                if self.drain_native_view_focus() {
+                    self.reset_frame_hold();
+                    if let Some(w) = self.win.as_mut() {
+                        crate::window::Presented::invalidate(&mut w.presented);
+                        w.timer_frame.no_longer_quiet();
+                        w.loop_frame.touched();
+                        w.request_redraw();
+                    }
+                }
                 self.drain(event_loop, true);
             }
             // `Windows::user_event` coalesces and defers `DisplayTick` to `about_to_wait` so
@@ -94,9 +105,10 @@ impl Host {
                 }
             }
             WakeEvent::Live(_) => {
-                if (self.app.rt().live_pending() || self.app.rt().text.async_fallbacks_ready())
-                    && self.win.as_ref().is_some_and(|_| self.life.uncovered())
-                {
+                let opacity_wake = self.handle_opacity_live_wake();
+                let rt_wake = (self.app.rt().live_pending() || self.app.rt().text.async_fallbacks_ready())
+                    && self.life.uncovered();
+                if (opacity_wake || rt_wake) && self.win.is_some() {
                     self.reset_frame_hold();
                     if let Some(w) = self.win.as_ref() { w.request_redraw(); }
                 }
@@ -121,10 +133,12 @@ impl Host {
             WakeEvent::SizeLimits(_, limits) => self.set_size_limits(limits),
             WakeEvent::AspectRatio(_, ratio) => self.set_aspect_ratio(ratio),
             WakeEvent::KeepAwake(_, keep_awake) => self.set_keep_awake(keep_awake),
+            WakeEvent::Opacity(_, req) => self.queue_opacity_request(req),
+            WakeEvent::BindOpacity(_, bound) => self.bind_window_opacity(*bound),
 
             WakeEvent::Frame(_, mut request) => {
                 let rt = self.app.rt_mut();
-                request.spring = (request.animate && !rt.reduced_motion).then_some(crate::tok::motion::DEFAULT);
+                request.spring = request.resolve_handle_spring(rt.reduced_motion);
                 rt.host.window_frame = Some(rt.host.window_frame.unwrap_or_default().merge(request));
                 if self.shown_win().is_some() {
                     self.reset_frame_hold();
@@ -169,11 +183,39 @@ impl Host {
             WakeEvent::ResizeSync(_) => self.handle_resize_sync_wake(),
             #[cfg(not(target_os = "windows"))]
             WakeEvent::ResizeSync(_) => {}
+            #[cfg(target_os = "macos")]
+            WakeEvent::EdrChanged(_) => self.handle_edr_changed_wake(),
+            #[cfg(not(target_os = "macos"))]
+            WakeEvent::EdrChanged(_) => {}
             #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
             WakeEvent::MaterialPolicyChanged => {}
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             WakeEvent::SaveDevState(_) | WakeEvent::SaveDevStateAndExit => {}
-            WakeEvent::Reopen | WakeEvent::Turn | WakeEvent::Quit(_) | WakeEvent::QuitRequest | WakeEvent::QuitCleanup | WakeEvent::FileDrop | WakeEvent::LayerPending | WakeEvent::SessionLock | WakeEvent::AppColorScheme | WakeEvent::DisplaysChanged | WakeEvent::Power(_) | WakeEvent::InspectSocket => {}
+            WakeEvent::Reopen | WakeEvent::Turn | WakeEvent::Quit(_) | WakeEvent::QuitRequest | WakeEvent::QuitCleanup | WakeEvent::FileDrop | WakeEvent::LayerPending | WakeEvent::SessionLock | WakeEvent::AppColorScheme | WakeEvent::DisplaysChanged | WakeEvent::Power(_) | WakeEvent::ClipboardChange | WakeEvent::InspectSocket => {}
         }
+    }
+
+    /// Drains inbound focus events (`Entered`, `Refused`, `ClickedIn`, `TabbedOut`) emitted by
+    /// hosted `El::native_view` containers, applies them to `RuntimeCore`, and immediately
+    /// schedules any resulting deferred `Enter` / `Reclaim` responder command.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub(super) fn drain_native_view_focus(&mut self) -> bool {
+        let events = self
+            .win
+            .as_ref()
+            .map(|w| w.native.native_views.take_focus_events())
+            .unwrap_or_default();
+        if events.is_empty() {
+            return false;
+        }
+        let changed = self
+            .app
+            .driver(|rt, app| rt.apply_native_view_focus_events(app, events));
+        if let Some(cmd) = self.app.rt_mut().take_native_view_focus_command()
+            && let Some(w) = self.win.as_ref()
+        {
+            w.native.native_views.schedule_focus(cmd);
+        }
+        changed
     }
 }

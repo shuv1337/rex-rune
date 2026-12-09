@@ -57,7 +57,7 @@ impl<S: 'static> App<S> {
 
     /// How this app's windows and overlays rasterise and place glyphs (see [`crate::FontSmoothing`]):
     /// `On` by default on macOS and in a Mac's browser, `WindfoilChromium` elsewhere.
-    /// `ConfiguredOverlay::font_smoothing` overrides it per overlay, and
+    /// `OverlaySpec::font_smoothing` overrides it per overlay, and
     /// `Tx::set_font_smoothing` switches it while running.
     pub fn font_smoothing(mut self, mode: crate::FontSmoothing) -> Self {
         self.runtime.font_smoothing = mode;
@@ -145,13 +145,18 @@ impl<S: 'static> App<S> {
         self
     }
 
-    /// Options for this app's window (transparency, size limits, resizability, ...).
-    /// `WindowSpec::from_app` starts from them, and `WindowSpec::options` replaces them. On web
+    /// Portable and platform options for this app's window (transparency, size limits,
+    /// resizability, `.macos(...)`, `.windows(...)`, `WindowOptions::launcher_panel()`, ...).
+    /// Replaces prior `macos_window` / `windows_window` settings while preserving prior
+    /// `resize_edges` and `transient_for` / `modal` overrides unless `options` sets them
+    /// explicitly. `WindowSpec::from_app` starts from them, and `WindowSpec::options` replaces
+    /// them. On web
     /// and Android, [`WindowOptions::transparent`](crate::WindowOptions::transparent) makes the
     /// canvas or `RuneView` surface transparent so content behind it shows through; desktop-only
     /// fields (size limits, resizability, placement) are ignored.
     pub fn window_options(mut self, options: crate::WindowOptions) -> Self {
-        self.window_options = options; self.placement.override_from_options(&self.window_options);
+        options.apply_to(&mut self.window_options, &mut self.macos_window, &mut self.windows_window, &mut self.resize_edges, &mut self.transient);
+        self.placement.override_from_options(&self.window_options);
         self
     }
 
@@ -324,16 +329,6 @@ impl<S: 'static> App<S> {
         self
     }
 
-    /// Native and portable options together, including `WindowOptions::launcher_panel()`.
-    pub fn configured_options(mut self, options: crate::ConfiguredWindowOptions) -> Self {
-        self.window_options = options.options; self.placement.override_from_options(&self.window_options);
-        self.macos_window = options.native;
-        self.windows_window = options.windows;
-        if let Some(edges) = options.resize_edges { self.resize_edges = edges; }
-        self.transient.merge_from(options.transient);
-        self
-    }
-
     /// Native window policy, also retained by a single-window App.
     pub fn macos_window(mut self, options: crate::MacWindowOptions) -> Self {
         self.macos_window = options;
@@ -386,6 +381,9 @@ impl<S: 'static> App<S> {
     /// `org.freedesktop.ScreenSaver` when `dbus` is enabled, and web uses the Screen Wake Lock
     /// API (`navigator.wakeLock`). Fails soft if the platform manager is unavailable.
     ///
+    /// To inhibit **system** sleep without keeping the display lit—or while windows are hidden,
+    /// minimized, or closed—use [`KeepAwakeGuard::system`](crate::KeepAwakeGuard::system).
+    ///
     /// ```no_run
     /// use rune::{App, AppSpec, el};
     ///
@@ -426,7 +424,7 @@ impl<S: 'static> App<S> {
     /// [`WindowBackdrop::None`](crate::WindowBackdrop::None).
     ///
     /// On Windows 11 Build 22621+ transparent DirectComposition GPU windows
-    /// (`WindowOptions { transparent: true, .. }`), this applies the documented
+    /// (`WindowOptions::default().transparent(true)`), this applies the documented
     /// `DWMWA_SYSTEMBACKDROP_TYPE` attribute. Views read [`Cx::window_backdrop`](crate::Cx::window_backdrop)
     /// to see whether the OS accepted the backdrop attribute.
     ///
@@ -444,7 +442,7 @@ impl<S: 'static> App<S> {
     ///
     /// struct State { focused: bool }
     ///
-    /// let opts = WindowOptions { transparent: true, ..Default::default() };
+    /// let opts = WindowOptions::default().transparent(true);
     /// let spec = AppSpec::new("Notes", (800.0, 600.0), || State { focused: true }, |s, cx| {
     ///     // Check `s.focused` as well if you want a custom fill instead of Windows' flat
     ///     // unfocused fallback while the window is in the background.
@@ -562,7 +560,7 @@ impl<S: 'static> App<S> {
     ///
     /// App::new(AppSpec::new("Low memory", (640.0, 480.0), || (), |_, _| el()))
     ///     .gpu_memory_policy(GpuMemoryPolicy::Manual {
-    ///         block_size: (4 * 1024 * 1024)..(8 * 1024 * 1024),
+    ///         block_size: (4 * 1024 * 1024)..(4 * 1024 * 1024),
     ///     })
     ///     .run();
     /// ```
@@ -617,6 +615,20 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Opts in (or out) of wgpu experimental features (`EXPERIMENTAL_*`) for devices created from
+    /// here on, process-wide (see [`crate::set_gpu_experimental_features`]). Defaults to disabled,
+    /// stripping [`wgpu::Features::all_experimental_mask`] so `request_device` never fails; enable
+    /// with `unsafe { wgpu::ExperimentalFeatures::enabled() }` (accepting wgpu's safety contract).
+    /// ```no_run
+    /// use rune::{App, AppSpec, el, wgpu};
+    /// // SAFETY: Caller accepts wgpu's experimental feature safety contract.
+    /// App::new(AppSpec::new("Ray", (640.0, 480.0), || (), |_, _| el())).gpu_experimental_features(unsafe { wgpu::ExperimentalFeatures::enabled() }).run();
+    /// ```
+    pub fn gpu_experimental_features(self, features: wgpu::ExperimentalFeatures) -> Self {
+        crate::render::set_gpu_experimental_features(features);
+        self
+    }
+
     /// Sets how many idle worker threads Rune's shared native task pool keeps alive indefinitely
     /// (default `2`).
     ///
@@ -668,8 +680,8 @@ impl<S: 'static> App<S> {
         self
     }
 
-    /// Cap the swap chain's frame latency on macOS (`1` = 2 drawables, `2` = 3 drawables;
-    /// clamped to `1..=2`, default `2`). Ignored on Windows, Linux, and the web.
+    /// Cap the swap chain's frame latency on macOS (`1` = 2 drawables, `2` = 3 drawables; clamped
+    /// to `1..=2`; default `1` at `<= 65 Hz`, `2` above/unknown). Ignored on Windows, Linux, web.
     ///
     /// With two drawables a frame that runs late waits instead of overlapping the next; at
     /// 120 Hz that can show as a dropped frame during fast animation, whereas for a rarely
@@ -694,9 +706,9 @@ impl<S: 'static> App<S> {
     /// ([`Color::p3`](crate::Color::p3), [`oklch_wide`](crate::oklch_wide)) render outside the
     /// sRGB gamut without clamping. Off by default (standard 8-bit sRGB).
     ///
-    /// Wide-color surfaces blend in linear light (`srgb_blend = false`) and supersede
-    /// [`MacColorSpace`](crate::MacColorSpace) on macOS. Platforms without extended-range sRGB
-    /// support keep their standard sRGB surface.
+    /// Blends in linear light (`srgb_blend = false`) by default—call [`Self::wide_color_blend`]
+    /// with [`WideColorBlend::Srgb`](crate::WideColorBlend::Srgb) for gamma blending—and supersedes
+    /// [`MacColorSpace`](crate::MacColorSpace) on macOS. Unsupported platforms stay on 8-bit sRGB.
     pub fn wide_color(mut self, enabled: bool) -> Self {
         self.wide_color = enabled;
         self

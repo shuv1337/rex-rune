@@ -2,6 +2,20 @@
 use super::*;
 
 impl RuntimeCore {
+    /// Effective reduced-motion flag from the last commit (seeded from
+    /// [`Self::set_system_reduced_motion`] and optionally overridden by [`Cx::reduced_motion`]).
+    #[inline]
+    pub fn reduced_motion(&self) -> bool {
+        self.reduced_motion
+    }
+
+    /// Effective animation time scale from the last commit (`1.0` by default, configured via
+    /// [`Cx::time_scale`] in `0.0..=8.0`).
+    #[inline]
+    pub fn time_scale(&self) -> f32 {
+        self.time_scale
+    }
+
     /// frame-profile: the paths of drawn nodes whose loop is running, which wake the window.
     #[cfg(feature = "frame-profile")]
     pub(crate) fn fp_loops(&self) -> Vec<String> {
@@ -84,6 +98,10 @@ impl RuntimeCore {
             *animating = true;
             *sources |= AnimSource::LIVE;
         }
+        if res.relaid_out && self.scene.store().running() && self.scene.store().waiting_until().is_none() {
+            *animating = true;
+            *sources |= AnimSource::TRACKS;
+        }
         res.relaid_out || res.needs_virtual_commit
     }
 
@@ -127,6 +145,9 @@ impl RuntimeCore {
         gate_flipped |= prune_flipped;
         if pruned {
             self.update_layer_paint_order();
+            if self.tree.fresh_input_indices().is_none_or(|ix| !ix.modal_nodes.is_empty()) {
+                self.refresh_modal_index();
+            }
         }
         if gate_flipped {
             let took = self.take_live_wake();
@@ -142,8 +163,10 @@ impl RuntimeCore {
         let mut source = |on: bool, bit: u16| { if on { sources |= bit; } on };
         let growth_anim = self.step_growth(step as f32);
         let scroll_anim = self.step_scroll(step as f32);
+        self.settle_stick_bottom_stops(app);
+        let (snap_anim, snap_moved) = self.settle_scroll_snaps();
         animating |= source(growth_anim, AnimSource::GROWTH);
-        animating |= source(scroll_anim, AnimSource::SCROLL);
+        animating |= source(scroll_anim || snap_anim, AnimSource::SCROLL);
         // A hold draws nothing while it waits: its wake asks for the one frame that ends it.
         let hold_wake = self.step_nudges();
         for stack in self.motion.stacks.values_mut() { stack.grown = 0.0; }
@@ -177,7 +200,7 @@ impl RuntimeCore {
             self.edit.caret_blink.tick_if_due(self.clock, self.host.system_caret_blink);
         }
         let motion_clean = manual == 0.0 && !out_animating && !exited && !gate_flipped && !pruned
-            && waits.is_none() && !growth_anim && !scroll_anim && hold_wake.is_none()
+            && waits.is_none() && !growth_anim && !scroll_anim && !snap_anim && !snap_moved && hold_wake.is_none()
             && !reveals && !told_scroll && !filled_text;
         if self.try_skip_idle_build(motion_clean) {
             return false;
@@ -185,10 +208,18 @@ impl RuntimeCore {
         self.paint.begin_frame();
         let mut source = |on: bool, bit: u16| { if on { sources |= bit; } on };
         self.begin_exit_mask();
+        let forced_off = self.paint.keep_off_once();
         let mut build_anim = self.build();
         // Compensate drawn motion, leaving unrelated layout and growth springs alone.
         for _ in 0..3 {
             if !self.follow_keeps() { break; }
+            // Preserve `PaintKeep` reuse across same-frame scroll compensation when the frame was
+            // not forced fresh (`off_once`) and the prior pass did not mutate interaction tracks or
+            // land unseen virtual entrances. Without advancing `keep.frame`, `keep_begin` sees
+            // `second == true` and drops `PaintKeep` (`k.on = false`), forcing a full-tree repaint.
+            if !forced_off && self.paint.fast.can_reuse_keep_same_frame() {
+                self.paint.advance_keep_frame();
+            }
             build_anim |= self.build();
         }
         self.finish_keeps();
@@ -206,6 +237,7 @@ impl RuntimeCore {
         animating |= self.laid_drag_edge_scroll();
         self.laid_autoscroll();
         self.report_at_bottom();
+        animating |= self.report_scroll_snap();
         animating |= self.report_visible_rows();
         self.report_layout();
         let lock_changed = self.sync_pointer_lock();
@@ -240,7 +272,7 @@ impl RuntimeCore {
         // A launch that lands fast still leaves its input's placeholder fading back in.
         animating |= source(self.motion.launches().placeholder_fading(self.t, self.reduced_motion), AnimSource::TEXT_FLIGHT);
         animating |= source(self.text_fill_due(), AnimSource::TEXT_FILL);
-        if !animating && raster_check::on() {
+        if !animating && !self.paint.is_snapshot() && raster_check::on() {
             self.check_resting_raster();
         }
         if let Some(at) = waits { self.wake_for_motion(at); }
@@ -278,9 +310,9 @@ impl RuntimeCore {
             |id| motion.launches().launched(id),
             |i| {
                 (scroll.requests.has_keeps() && scroll.requests.keeps().any(|k| k.hold.as_ref().is_some_and(|h| h.path == tree.nodes[i].path)))
-                    || tree.nodes[i].sticky.as_ref().and_then(|s| s.edge).is_some()
+                    || tree.nodes[i].sticky.as_deref().is_some_and(crate::el::Sticky::has_edge)
             },
-            |i| !scene.exiting().is_empty() && std::iter::successors(Some(i), |&p| tree.nodes[p].parent).any(|p| matches!(scene.phase(tree.nodes[p].id), Some(PresencePhase::Exiting { .. }))),
+            |i| !scene.exiting().is_empty() && std::iter::successors(Some(i), |&p| tree.nodes[p].parent()).any(|p| matches!(scene.phase(tree.nodes[p].id), Some(PresencePhase::Exiting { .. }))),
         );
     }
 }

@@ -39,6 +39,8 @@ pub(crate) struct State {
     pub(crate) keyboard_inset: f32,
     /// Foldable display creases/hinges in logical window dp from `androidx.window.extensions`.
     pub(crate) display_features: Vec<crate::DisplayFeature>,
+    /// Whether the device exposes a primary touchscreen (`false` on Android TV / non-touch hosts).
+    pub(crate) touch_controls: bool,
     /// System long-press delay in seconds from `ViewConfiguration.getLongPressTimeout()`,
     /// when positive (`None` keeps Rune's 0.5 s default).
     pub(crate) long_press_secs: Option<f64>,
@@ -62,6 +64,7 @@ impl Default for State {
             safe_area: [0.0; 4],
             keyboard_inset: 0.0,
             display_features: Vec::new(),
+            touch_controls: true,
             long_press_secs: None,
             accent: None,
             reduced_transparency: false,
@@ -136,6 +139,8 @@ pub(crate) enum Event {
     BackDone {
         consumed: bool,
     },
+    /// Whether the device reports primary touch controls (`false` on Android TV / non-touch).
+    TouchControlsChanged(bool),
     /// System touch long-press timeout in milliseconds (`ViewConfiguration.getLongPressTimeout`).
     LongPressTimeoutChanged(i32),
     /// One Android `MotionEvent` touch sample (including batched historical samples).
@@ -146,6 +151,7 @@ pub(crate) enum Event {
         x_px: f32,
         y_px: f32,
         time_ms: i64,
+        telemetry: touch::RawAndroidTouchTelemetry,
     },
     /// Activity destroyed.
     Destroy,
@@ -173,6 +179,8 @@ pub(crate) enum Effect {
     SetVisible(bool),
     /// Synchronize top-page window focus (`App::on_focus` and `El::on_window_focus`).
     SetActive(bool),
+    /// Update `Runtime::set_touch_controls` from the Android device configuration.
+    SetTouchControls(bool),
     /// Update `Runtime::set_touch_long_press` (`None` restores Rune's 0.5 s default).
     SetTouchLongPress(Option<f64>),
     /// Deliver one touch sample in logical dp and seconds to `Runtime::touch`.
@@ -182,7 +190,16 @@ pub(crate) enum Effect {
         x: f32,
         y: f32,
         time_secs: f64,
+        telemetry: crate::el::PointerTelemetry,
     },
+    /// Deliver a stylus/mouse hover move (`ACTION_HOVER_ENTER` / `ACTION_HOVER_MOVE`) in dp.
+    PointerHover {
+        x: f32,
+        y: f32,
+        telemetry: crate::el::PointerTelemetry,
+    },
+    /// Deliver a stylus/mouse hover exit (`ACTION_HOVER_EXIT`).
+    PointerLeave,
     /// Queue `Key::Escape`, run one synchronous zero-dt frame to route it, and feed
     /// [`Event::BackDone`] with whether Rune consumed the key (`Runtime::take_key_consumed`).
     DispatchBack,
@@ -344,6 +361,9 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             effects.push(Effect::SetKeyboardInset(state.keyboard_inset));
             if !state.display_features.is_empty() {
                 effects.push(Effect::SetDisplayFeatures(state.display_features.clone()));
+            }
+            if !state.touch_controls {
+                effects.push(Effect::SetTouchControls(false));
             }
             if state.long_press_secs.is_some() {
                 effects.push(Effect::SetTouchLongPress(state.long_press_secs));
@@ -556,6 +576,13 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 request_frame(state, &mut effects);
             }
         }
+        Event::TouchControlsChanged(touch) => {
+            if state.touch_controls != touch {
+                state.touch_controls = touch;
+                effects.push(Effect::SetTouchControls(touch));
+                request_frame(state, &mut effects);
+            }
+        }
         Event::LongPressTimeoutChanged(timeout_ms) => {
             let next = touch::long_press_ms_to_secs(timeout_ms);
             if next != state.long_press_secs {
@@ -565,17 +592,28 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 }
             }
         }
-        Event::Touch {
-            action,
-            flags,
-            pointer_id,
-            x_px,
-            y_px,
-            time_ms,
-        } => {
+        Event::Touch { action, flags, pointer_id, x_px, y_px, time_ms, telemetry } => {
             let Surface::Attached { scale, .. } = state.surface else {
                 return effects;
             };
+            let id = touch::pointer_id_to_u64(pointer_id);
+            let telemetry = touch::raw_telemetry_to_pointer(id, telemetry, scale);
+            if let Some(hover) = touch::action_to_hover(action) {
+                if telemetry.kind == crate::PointerKind::Touch {
+                    return effects;
+                }
+                match hover {
+                    touch::HoverAction::Move => {
+                        let Some((x, y)) = touch::px_to_dp_point(x_px, y_px, scale) else {
+                            return effects;
+                        };
+                        effects.push(Effect::PointerHover { x, y, telemetry });
+                    }
+                    touch::HoverAction::Exit => effects.push(Effect::PointerLeave),
+                }
+                request_frame(state, &mut effects);
+                return effects;
+            }
             let Some(phase) = touch::action_to_phase(action, flags) else {
                 return effects;
             };
@@ -583,11 +621,12 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 return effects;
             };
             effects.push(Effect::Touch {
-                id: touch::pointer_id_to_u64(pointer_id),
+                id,
                 phase,
                 x,
                 y,
                 time_secs: touch::event_time_ms_to_secs(time_ms),
+                telemetry,
             });
             request_frame(state, &mut effects);
         }

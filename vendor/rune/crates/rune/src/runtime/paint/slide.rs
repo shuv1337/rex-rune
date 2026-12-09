@@ -54,6 +54,8 @@ enum SlideKind {
         size: [f32; 2],
         /// Its own fade widths (pixels).
         own: [f32; 4],
+        /// Which axes this sliding window clips (`Both`, `X`, or `Y`).
+        axes: crate::el::ClipAxes,
     },
     Marquee {
         /// Whole-pixel snap `(painted[0] * s + 0.5).floor()` emitted during ordinary paint.
@@ -134,7 +136,7 @@ fn posed(at: [f32; 4], offset: [f32; 2], k: f32, s: f32, size: [f32; 2], y: [f32
 /// One past node `i`'s subtree: nodes go depth first, so the first node after it whose parent
 /// comes before `i`.
 pub(super) fn subtree_end(nodes: &[Node], i: usize) -> usize {
-    (i + 1..nodes.len()).find(|&j| nodes[j].parent.is_none_or(|p| p < i)).unwrap_or(nodes.len())
+    (i + 1..nodes.len()).find(|&j| nodes[j].parent().is_none_or(|p| p < i)).unwrap_or(nodes.len())
 }
 
 fn slides(spec: Option<&rune_motion::LoopSpec>) -> bool {
@@ -187,7 +189,7 @@ impl paint_state::PaintState {
         if cfg!(target_arch = "wasm32") || reduced_motion { return false; }
         let n = &nodes[i];
         if !slides(n.looping.as_deref()) || !motion.has_loop(n.id) { return false; }
-        Self::slide_pair(nodes, motion, i) || n.parent.is_some_and(|p| p + 1 == i && Self::slide_pair(nodes, motion, p))
+        Self::slide_pair(nodes, motion, i) || n.parent().is_some_and(|p| p + 1 == i && Self::slide_pair(nodes, motion, p))
     }
 
     /// Node `i` is a window a step could move, by its shape alone: it clips and slides sideways,
@@ -305,7 +307,8 @@ impl paint_state::PaintState {
                 net: [ow.x + oc.x, ow.y + oc.y],
                 k,
                 size: [grid(n.local.w, s), grid(n.local.h, s)],
-                own: f.map(|v| v * sc * s),
+                own: n.vis.clip_axes.mask_fade(f).map(|v| (v * sc * s).clamp(-65504.0, 65504.0)),
+                axes: n.child_clip_axes(),
             },
         };
         c.open = Some(c.slides.len());
@@ -335,24 +338,25 @@ impl paint_state::PaintState {
         if c.open_cycle.is_some() { return Err("a slide inside a cycle"); }
         if c.opened != (i, instances_len) { return Err("a slide that draws itself"); }
         let n = &nodes[i];
+        if n.vis.cold.get().is_some_and(|vc| vc.clip_fade_while_moving) { return Err("a slide with motion-gated fade"); }
         let (counter, end) = (i + 1, subtree_end(nodes, i));
         let Some(f) = n.vis.clip else { return Err("a slide that doesn't clip") };
         if counter >= end || subtree_end(nodes, counter) != end || !slides(nodes[counter].looping.as_deref())
             || !motion.has_loop(nodes[counter].id) { return Err("a slide whose child doesn't slide back"); }
         if !sideways(n.looping.as_deref()) || !sideways(nodes[counter].looping.as_deref()) { return Err("a slide up or down"); }
         if n.scroll.is_some() || self.row_h[i] >= 0.0 || self.row_mask[i] >= 0.0 { return Err("a slide that scrolls or folds"); }
-        let parent = n.parent.map_or(root_inh, |p| self.inh_scratch[p]);
+        let parent = n.parent().map_or(root_inh, |p| self.inh_scratch[p]);
         let pcold = self.inh_cold_of(&parent);
         if parent.in_cache() || parent.skip_paint() || parent.turn != 0 || pcold.rounded.is_some() || pcold.blur != 0.0 { return Err("a slide in a layer"); }
         let plain = (i..end).all(|j| {
             let m = &nodes[j];
             m.handlers.get().is_none() && m.focus.get().is_none() && !m.vis_flags.hit() && m.input.is_none() && m.sticky.is_none()
-                && m.vis.effect.is_none() && m.material.is_none() && m.help.is_none() && m.text.as_deref().is_none_or(|t| t.cold.helps.is_empty()) && m.above.is_none() && m.matched.is_none() && !m.vis_flags.raise()
+                && m.vis.effect.is_none() && m.material.is_none() && m.native_view.is_none() && m.help.is_none() && m.text_spec().is_none_or(|t| !t.selectable && t.cold.helps.is_empty()) && m.above.is_none() && m.matched.is_none() && !m.vis_flags.raise()
         });
         if !plain { return Err("a slide over input"); }
         let still = (i..end).all(|j| {
             let m = &nodes[j];
-            scene.presented(m.id).is_some_and(|p| p.blur == 0.0 && p.mask.is_none() && p.transform.rotate == 0.0)
+            scene.presented(m.id).is_some_and(|p| p.blur == 0.0 && p.mask.is_none() && p.transform.rotate == 0.0) && !m.vis.has_affine() && presented_rotate_y(scene, m) == 0.0
                 && (j == i || (m.vis.clip.is_none() && m.scroll.is_none() && (j == counter || m.looping.is_none())))
         });
         if !still { return Err("a slide over clips or motion"); }
@@ -385,10 +389,10 @@ impl paint_state::PaintState {
         glyphs: &[([f32; 4], bool)],
         ow: [f32; 2],
     ) -> Option<([f32; 4], [u32; 4])> {
-        let SlideKind::Counter { rect, offset, y, k, size, own, .. } = sl.kind else { return None };
+        let SlideKind::Counter { rect, offset, y, k, size, own, axes, .. } = sl.kind else { return None };
         let r = posed(rect, offset, k, sl.s, size, y, ow);
         if !shows([r[0], r[1], r[2].max(r[0]), r[3].max(r[1])], sl.outer[0], sl.vp) { return None; }
-        let clip = intersect(r, sl.outer[0]);
+        let clip = axes.intersect(sl.outer[0], r);
         let (mut fade, mut origin) = (sl.outer[1], sl.outer[2]);
         inherit_fade(&mut fade, &mut origin, r, own);
         if shown[sl.shown.clone()].iter().any(|&(at, was)| shows(at, clip, sl.vp) != was) { return None; }

@@ -60,6 +60,9 @@ impl ApplicationHandler<WakeEvent> for Windows {
             let _handling = crate::quit::handling();
             this.poll_quit_cleanup(event_loop);
             for host in this.hosts.iter_mut().flatten() { host.new_events(event_loop, cause); }
+            if !event_loop.exiting() && !this.retired_gpus.is_empty() {
+                this.retired_gpus.poll_due(crate::time::now());
+            }
             // Before resumed there are no hosts to clean up.
             if this.factory.is_none() { this.cleanup(event_loop); }
         });
@@ -142,6 +145,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
             }
             app_events::install_quit(&this.hosts, &this.proxy);
             this.power_watch.sync(&this.hosts, &this.proxy);
+            this.clipboard_watch.sync(&this.hosts, &this.proxy);
             crate::open_url::incoming::settle();
             // A window opened at launch took it; a GPU kept for a later one would sit idle until then.
             crate::render::discard_prewarm();
@@ -163,8 +167,8 @@ impl ApplicationHandler<WakeEvent> for Windows {
             }
             let slot = match &event {
                 WakeEvent::DisplayTick(i) | WakeEvent::App(i) | WakeEvent::Live(i) | WakeEvent::Window(i, _) | WakeEvent::Focus(i) | WakeEvent::Flash(i, _)
-                    | WakeEvent::Position(i, _) | WakeEvent::LogicalPosition(i, _) | WakeEvent::OuterFrame(i, _, _) | WakeEvent::Zoom(i) | WakeEvent::Level(i, _) | WakeEvent::ExcludeFromCapture(i, _) | WakeEvent::ColorScheme(i, _) | WakeEvent::WindowBackdrop(i, _) | WakeEvent::WindowTransparent(i, _) | WakeEvent::ResizeAnchor(i, _) | WakeEvent::SizeLimits(i, _) | WakeEvent::AspectRatio(i, _) | WakeEvent::KeepAwake(i, _) | WakeEvent::Place(i, _) | WakeEvent::Frame(i, _)
-                    | WakeEvent::A11y(i) | WakeEvent::FrameSlot(i) | WakeEvent::GpuReady(i) | WakeEvent::ResizeSync(i) => *i,
+                    | WakeEvent::Position(i, _) | WakeEvent::LogicalPosition(i, _) | WakeEvent::OuterFrame(i, _, _) | WakeEvent::Zoom(i) | WakeEvent::Level(i, _) | WakeEvent::ExcludeFromCapture(i, _) | WakeEvent::ColorScheme(i, _) | WakeEvent::WindowBackdrop(i, _) | WakeEvent::WindowTransparent(i, _) | WakeEvent::ResizeAnchor(i, _) | WakeEvent::SizeLimits(i, _) | WakeEvent::AspectRatio(i, _) | WakeEvent::KeepAwake(i, _) | WakeEvent::Place(i, _) | WakeEvent::Frame(i, _) | WakeEvent::Opacity(i, _) | WakeEvent::BindOpacity(i, _)
+                    | WakeEvent::A11y(i) | WakeEvent::FrameSlot(i) | WakeEvent::GpuReady(i) | WakeEvent::ResizeSync(i) | WakeEvent::EdrChanged(i) => *i,
                 WakeEvent::Reopen => {
                     this.reopen(event_loop);
                     this.cleanup(event_loop);
@@ -202,6 +206,11 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 }
                 WakeEvent::Power(power_event) => {
                     this.power(event_loop, *power_event);
+                    this.cleanup(event_loop);
+                    return;
+                }
+                WakeEvent::ClipboardChange => {
+                    this.clipboard_change(event_loop);
                     this.cleanup(event_loop);
                     return;
                 }
@@ -275,7 +284,12 @@ impl ApplicationHandler<WakeEvent> for Windows {
             {
                 this.focus_order.promote(slot);
             }
-            let drag_route = if crate::app_drag::is_globally_active()
+            let was_app_dragging = crate::app_drag::is_globally_active();
+            let moved_pos = match &event {
+                WindowEvent::CursorMoved { position, .. } => Some(*position),
+                _ => None,
+            };
+            let drag_route = if was_app_dragging
                 && let Some(slot) = owner_slot
             {
                 match &event {
@@ -306,7 +320,20 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 let _input = crate::input::time::arrived(&event);
                 host.window_event(event_loop, id, event);
             }
-            if crate::app_drag::has_pending_ends() || drag_route.wake_pending {
+            let post_wake = if !was_app_dragging
+                && crate::app_drag::is_globally_active()
+                && let (Some(slot), Some(pos)) = (owner_slot, moved_pos)
+            {
+                app_drag::route_cross_window_app_drag(
+                    &mut this.hosts,
+                    &this.focus_order,
+                    slot,
+                    app_drag::DragRouteEvent::Move(pos),
+                ).wake_pending
+            } else {
+                false
+            };
+            if crate::app_drag::has_pending_ends() || drag_route.wake_pending || post_wake {
                 for host in this.hosts.iter_mut().flatten() {
                     host.wake_if_app_drag_pending();
                 }
@@ -401,6 +428,9 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 inspect.poll_waits(&mut this.hosts, now);
             }
             for host in this.hosts.iter_mut().flatten() { host.turn_ends(event_loop, now); }
+            if !event_loop.exiting() && !this.retired_gpus.is_empty() {
+                this.retired_gpus.poll_due(now);
+            }
             if !event_loop.exiting() && this.hosts.iter().flatten().any(|host| host.has_pending_focus_window()) {
                 this.cleanup(event_loop);
             }
@@ -439,6 +469,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 .iter()
                 .flatten()
                 .filter_map(|host| host.wake_deadline())
+                .chain((!event_loop.exiting()).then(|| this.retired_gpus.deadline()).flatten())
                 .chain(this.quit_cleanup.deadline())
                 .chain(this.inspect.as_ref().and_then(|i| i.next_deadline()))
                 .min();
@@ -458,6 +489,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
         }
         let _handling = crate::quit::handling();
         self.reset_wayland_flash_wait();
+        self.retired_gpus.clear();
         self.quit_cleanup.on_exiting();
         crate::marks::mark("loop.exiting");
         #[cfg(not(target_arch = "wasm32"))]
@@ -475,10 +507,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
             if let Ok(display) = winit::raw_window_handle::HasDisplayHandle::display_handle(event_loop)
                 && let winit::raw_window_handle::RawDisplayHandle::Wayland(wl) = display.as_raw()
             {
-                let ptr = wl.display.as_ptr() as usize;
-                crate::platform::layer_shell::SharedGlobals::mark_display_dead(ptr);
-                crate::platform::wayland::drop::mark_display_dead(ptr);
-                crate::platform::wayland::serial::wire::mark_display_dead(ptr);
+                crate::platform::wayland::teardown::mark_display_dead(wl.display.as_ptr() as usize);
             }
             self.session_lock.mark_display_dead();
         }
@@ -512,6 +541,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
         self.session_lock.exiting();
         self.display_watch.shutdown();
         self.power_watch.shutdown();
+        self.clipboard_watch.shutdown();
         let step = app_events::exiting_hosts(
             &mut self.hosts,
             &mut self.on_display_close,
@@ -545,6 +575,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 self.session_lock.release_wayland();
                 app_events::finish_wayland_teardown(event_loop, has_display_error);
                 crate::marks::mark("windows.dropped");
+                crate::app::service::shutdown();
                 crate::clipboard::shutdown();
             },
             crate::relaunch::spawn,

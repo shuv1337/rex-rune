@@ -108,7 +108,7 @@ impl Tx {
 
     /// Minimize this window after this handler, as its minimize button would (winit's
     /// `set_minimized` off macOS). On Windows and Linux, resizable borderless windows
-    /// (`WindowOptions { borderless: true, ..Default::default() }`) minimize when
+    /// (`WindowOptions::default().borderless(true)`) minimize when
     /// `WindowButtons::MINIMIZE` is enabled; does nothing (logging in debug builds) for a
     /// hidden window, a panel or launcher, a click-through overlay, a non-resizable
     /// borderless window, a borderless window on macOS, or a window without a minimize button.
@@ -153,7 +153,7 @@ impl Tx {
     ///
     /// ```
     /// # use rune::{el, Tx};
-    /// let _button = el().on_press_tx(|_: &mut (), tx: &mut Tx| tx.set_full_screen(true));
+    /// let _button = el().on_press(|_: &mut (), tx: &mut Tx| tx.set_full_screen(true));
     /// ```
     pub fn set_full_screen(&mut self, full_screen: bool) {
         self.cold_mut().full_screen = Some(FullScreenRequest::Set(full_screen));
@@ -185,9 +185,9 @@ impl Tx {
     /// system's appearance. Ignored on overlays, web, and headless.
     ///
     /// ```no_run
-    /// use rune::{ColorScheme, El, el};
+    /// use rune::{ColorScheme, El, Tx, el};
     ///
-    /// let button: El = el().on_press_tx(|_: &mut (), tx| tx.set_color_scheme(ColorScheme::Dark));
+    /// let button: El = el().on_press(|_: &mut (), tx: &mut Tx| tx.set_color_scheme(ColorScheme::Dark));
     /// let _ = button;
     /// ```
     pub fn set_color_scheme(&mut self, scheme: crate::ColorScheme) {
@@ -213,9 +213,9 @@ impl Tx {
     /// unfocused). Ignored on web and headless.
     ///
     /// ```no_run
-    /// use rune::{El, WindowBackdrop, el};
+    /// use rune::{El, Tx, WindowBackdrop, el};
     ///
-    /// let button: El = el().on_press_tx(|_: &mut (), tx| {
+    /// let button: El = el().on_press(|_: &mut (), tx: &mut Tx| {
     ///     tx.set_window_backdrop(WindowBackdrop::Mica);
     /// });
     /// let _ = button;
@@ -241,15 +241,26 @@ impl Tx {
     /// [`Runtime::set_transparent`](crate::Runtime::set_transparent) in headless tests).
     ///
     /// ```no_run
-    /// use rune::{El, el};
+    /// use rune::{El, Tx, el};
     ///
-    /// let button: El = el().on_press_tx(|_: &mut (), tx| {
+    /// let button: El = el().on_press(|_: &mut (), tx: &mut Tx| {
     ///     tx.set_window_transparent(true);
     /// });
     /// let _ = button;
     /// ```
     pub fn set_window_transparent(&mut self, transparent: bool) {
         self.cold_mut().window_transparent = Some(transparent);
+    }
+
+    /// Sets this window's opacity (`0.0..=1.0`) on this change's spring (`Tx::motion`, else
+    /// `Tx::color_motion`, else [`tok::motion::DEFAULT`](crate::tok::motion::DEFAULT));
+    /// `Tx::instant`, Reduce Motion, and [`Spring::NONE`](crate::Spring::NONE) land in one frame.
+    /// Clamps non-finite/`< 0.0`/`> 1.0` into `[0.0, 1.0]` (`NaN` -> `1.0`), clears any
+    /// [`WindowHandle::bind_opacity`](crate::WindowHandle::bind_opacity) (last call wins), and
+    /// passes pointer hits through at `0.0`. Applied on macOS (`NSWindow.alphaValue`), Windows
+    /// (`SetLayeredWindowAttributes`), and `--desktop`; ignored on Linux, mobile, overlays, and web.
+    pub fn set_window_opacity(&mut self, opacity: f32) {
+        self.cold_mut().window_opacity = Some(crate::window::opacity::clamp_opacity(opacity));
     }
 
     /// Sets or clears this window's represented document path on macOS (`NSWindow.representedURL`),
@@ -263,9 +274,9 @@ impl Tx {
     ///
     /// ```no_run
     /// use std::path::PathBuf;
-    /// use rune::{El, el};
+    /// use rune::{El, Tx, el};
     ///
-    /// let button: El = el().on_press_tx(|_: &mut (), tx| {
+    /// let button: El = el().on_press(|_: &mut (), tx: &mut Tx| {
     ///     tx.set_represented_file(Some(PathBuf::from("/tmp/notes.md")));
     /// });
     /// let _ = button;
@@ -282,9 +293,9 @@ impl Tx {
     /// until `set_document_edited(false)` is called.
     ///
     /// ```no_run
-    /// use rune::{El, el};
+    /// use rune::{El, Tx, el};
     ///
-    /// let button: El = el().on_press_tx(|_: &mut (), tx| tx.set_document_edited(true));
+    /// let button: El = el().on_press(|_: &mut (), tx: &mut Tx| tx.set_document_edited(true));
     /// let _ = button;
     /// ```
     pub fn set_document_edited(&mut self, edited: bool) {
@@ -350,9 +361,9 @@ impl Tx {
     /// recreation; last call in a turn wins. Applies before any resize queued in the same turn.
     ///
     /// ```no_run
-    /// use rune::{El, ResizeAnchor, el};
+    /// use rune::{El, ResizeAnchor, Tx, el};
     ///
-    /// let button: El = el().on_press_tx(|_: &mut (), tx| {
+    /// let button: El = el().on_press(|_: &mut (), tx: &mut Tx| {
     ///     tx.set_resize_anchor(ResizeAnchor::Bottom);
     /// });
     /// let _ = button;
@@ -371,9 +382,9 @@ impl Tx {
     /// When `min` exceeds `max` on an axis, `min` clamps to `max`. Ignored on overlays and web.
     ///
     /// ```no_run
-    /// use rune::{El, el};
+    /// use rune::{El, Tx, el};
     ///
-    /// let button: El = el().on_press_tx(|_: &mut (), tx| {
+    /// let button: El = el().on_press(|_: &mut (), tx: &mut Tx| {
     ///     tx.set_window_size_limits(Some((200.0, 240.0)), None);
     ///     tx.resize_window((200.0, 240.0));
     /// });
@@ -398,9 +409,9 @@ impl Tx {
     /// iOS, Android, web, overlays, and headless runs without a desktop.
     ///
     /// ```no_run
-    /// use rune::{El, el};
+    /// use rune::{El, Tx, el};
     ///
-    /// let button: El = el().on_press_tx(|_: &mut (), tx| {
+    /// let button: El = el().on_press(|_: &mut (), tx: &mut Tx| {
     ///     tx.set_window_aspect_ratio(Some((9.0, 19.5)));
     /// });
     /// let _ = button;
@@ -417,9 +428,9 @@ impl Tx {
     /// [`WindowHandle::keeps_awake`](crate::WindowHandle::keeps_awake).
     ///
     /// ```no_run
-    /// use rune::{El, el};
+    /// use rune::{El, Tx, el};
     ///
-    /// let button: El = el().on_press_tx(|_: &mut (), tx| tx.set_keep_awake(true));
+    /// let button: El = el().on_press(|_: &mut (), tx: &mut Tx| tx.set_keep_awake(true));
     /// let _ = button;
     /// ```
     pub fn set_keep_awake(&mut self, keep_awake: bool) {
@@ -452,6 +463,38 @@ impl Tx {
         self.frame_request(crate::window::frame::FrameRequest { size: Some(size), ..Default::default() });
     }
 
+    /// Move and resize this window's content frame to `frame` (`[x, y, width, height]` in
+    /// top-down logical desktop points) on this change's spring (`Tx::motion`, else
+    /// `tok::motion::DEFAULT`). `Tx::instant`, `Spring::NONE`, and Reduce Motion jump.
+    ///
+    /// Negative `x`/`y` coordinates are valid for secondary displays left of or above the primary
+    /// display; non-finite coordinates and non-finite or non-positive sizes are ignored. Size and
+    /// position are clamped to the target display's usable work area without shrinking below the
+    /// window's minimum size (respecting any active aspect ratio). A request issued while another
+    /// frame move is in flight retargets the single four-component spring keeping its velocity,
+    /// firing [`App::on_frame_landed`](crate::App::on_frame_landed) /
+    /// [`WindowSpec::on_frame_landed`](crate::WindowSpec::on_frame_landed) with
+    /// `superseded: true` for the replaced request and `superseded: false` once the new target
+    /// lands. Multiple calls inside the same commit merge last-call-wins.
+    ///
+    /// - **macOS:** steps `NSWindow::setFrame:display:` each display frame on one spring.
+    /// - **Windows / X11:** applies atomically (`SetWindowPos` on Windows) and notifies once
+    ///   applied.
+    /// - **Wayland:** position is compositor-owned; applies the clamped size, ignores origin, and
+    ///   reports the applied frame.
+    /// - **`--desktop` / headless:** animates all four components on the virtual clock and fires
+    ///   `on_frame_landed` on the exact frame the spring settles.
+    /// - **Overlays / embedded layers:** ignored.
+    pub fn set_window_frame(&mut self, frame: [f32; 4]) {
+        let Some([x, y, w, h]) = crate::window::frame::sanitize_frame(frame) else { return };
+        self.frame_request(crate::window::frame::FrameRequest {
+            origin: Some((x, y)),
+            size: Some((w, h)),
+            animate: true,
+            ..Default::default()
+        });
+    }
+
     /// Centre the window on its screen as AppKit's `center` does: centred across, slightly
     /// above the middle. With [`Tx::resize_window`] in the same change it centres the new
     /// size, on the same spring; alone it jumps, or retargets a resize already moving.
@@ -479,6 +522,30 @@ impl Tx {
     /// })
     /// # ;
     /// ```
+    /// Start an interactive OS/compositor-driven window move (winit's `Window::drag_window`,
+    /// or `NSPanel::drag_window` on adopted macOS panels).
+    ///
+    /// Inside [`App::on_window_event`](crate::App::on_window_event) (and pointer handlers
+    /// running under [`PointerDispatch::Immediate`](crate::PointerDispatch::Immediate)), the
+    /// drag begins synchronously during the triggering press event so Wayland press serials
+    /// and AppKit `mouseDown:` drags remain valid. For static drag regions without custom
+    /// hit-testing, prefer [`El::window_drag`](crate::El::window_drag). Ignored on the web
+    /// and in headless runs.
+    pub fn drag_window(&mut self) {
+        self.cold_mut().drag_window = true;
+    }
+
+    /// Overrides this window's OS cursor shape programmatically (`Some(cursor)`), or clears
+    /// the override (`None`) to resume normal [`El::cursor`](crate::El::cursor) resolution.
+    ///
+    /// Routed through Rune's per-window cursor tracker so subsequent frames keep the
+    /// requested cursor (including macOS custom image cursors and Windows custom bitmaps)
+    /// until cleared with `set_cursor(None)` or until the pointer leaves the window. When
+    /// called multiple times in one turn, the last call wins.
+    pub fn set_cursor(&mut self, cursor: Option<crate::Cursor>) {
+        self.cold_mut().cursor_override = Some(cursor);
+    }
+
     pub fn drag_resize_window(&mut self, edge: crate::ResizeEdge) {
         self.frame_request(crate::window::frame::FrameRequest { resize_drag: Some(edge), ..Default::default() });
     }

@@ -217,6 +217,8 @@ impl Host {
                     native.materials.teardown(native.mode.handover_mut());
                 }
                 w.native.drop_target = None;
+                w.native.direct_manipulation = None;
+                w.native.native_views.detach_all();
                 self.menus.detach_window();
                 crate::platform::win32::destroy_window_now(&w.window);
                 crate::marks::mark("window.destroyed");
@@ -256,7 +258,7 @@ impl Host {
                 self.flush_wayland_external_links(None);
                 self.wayland_drop_closed();
             }
-            if !ends && let Some(w) = &mut self.win { w.apply_pointer_lock_core(self.app.rt_mut(), false); w.apply_cursor_core(self.app.rt(), false); w.hide(); }
+            if !ends && let Some(w) = &mut self.win { w.apply_pointer_lock_core(self.app.rt_mut(), false); w.reset_cursor_core(self.app.rt()); w.hide(); }
             crate::marks::mark("window.hidden");
             self.recover_wake.disconnect();
             self.finish_host();
@@ -271,6 +273,10 @@ impl Host {
     /// Marks this host permanently finished, closing its `WindowHandle` and `AppHandle` queues
     /// so queued and subsequent requests drop instead of waking a dead slot.
     pub(in crate::window) fn finish_host(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(window) = self.native_handle.native_window() {
+            crate::taskbar::linux::remove(u64::from(window.id()));
+        }
         self.life.finish();
         self.native_handle.mark_closed(None);
         self.app.close_shared();
@@ -334,6 +340,10 @@ impl Host {
     /// (`placement`, `display`, `scale`, `with_raw_handle`, etc.) treat it as closed immediately
     /// even when `self.win` is intentionally kept alive for fast exit after `destroy_window_now`.
     pub(super) fn clear_native_handle(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(window) = self.native_handle.native_window() {
+            crate::taskbar::linux::remove(u64::from(window.id()));
+        }
         *crate::sync::lock_unpoisoned(&self.native_handle.native.window) = std::sync::Weak::new();
         self.native_handle.native.ready.store(false, Ordering::Release);
         self.native_handle.native.number.store(0, Ordering::Release);
@@ -362,7 +372,12 @@ impl Host {
         if !already_hidden {
             self.record_live_window_state();
         }
+        let rest_before = self.rest;
         self.rest_step(RestEvent::Unseen);
+        let rest_ran = super::super::shell_requests::rest_hook_ran(rest_before, self.rest);
+        if rest_ran {
+            self.clipboard.flush_core(self.app.rt_mut());
+        }
         self.stop_showing();
         self.wind_down();
         let launcher = self.launcher();
@@ -399,6 +414,9 @@ impl Host {
             }
             self.reset_frame_presented();
         }
+        if rest_ran {
+            self.app.rt_mut().schedule_pending_wakes();
+        }
     }
 
     /// What a window does just before it stops drawing: it leaves `Life` (a window that hid can
@@ -412,6 +430,8 @@ impl Host {
         self.life.hide(crate::platform::reopen::stamp);
         self.app.rt_mut().minimize_step(MinimizeEvent::Lost);
         self.land_frame();
+        self.land_opacity();
+        self.sync_opacity_wake_visible(false);
         // Before the window can go: a hide need not report a blur. `about_to_wait` delivers it,
         // after any Fn change the monitor saw first.
         #[cfg(target_os = "macos")]
@@ -458,7 +478,7 @@ impl Host {
         self.cancel_window_after_presented();
         self.app.rt_mut().cancel_pointer();
         self.files = FileDrop::default();
-        if let Some(w) = &mut self.win { w.apply_pointer_lock_core(self.app.rt_mut(), false); w.apply_cursor_core(self.app.rt(), false); }
+        if let Some(w) = &mut self.win { w.apply_pointer_lock_core(self.app.rt_mut(), false); w.reset_cursor_core(self.app.rt()); }
         self.mods = ModifiersState::empty();
         if let Some(w) = &self.win {
             w.hide();
@@ -571,6 +591,69 @@ impl Host {
         }
         rt.text.atlas.invalidate();
         rt.drop_images();
+    }
+
+    /// Drops this host's GPU-owning state (`trace`, `idle_inhibit`, `win`, compositor GPU holds,
+    /// subtree readback buffers, `initial_gpu`, `parked_gpu`, and `gpu`'s `Renderer`) in safe
+    /// teardown order, detaches any terminal GPU-loss latch once, and invokes `on_shared` once per
+    /// distinct healthy `Arc<Gpu>` still kept alive by another window or overlay.
+    ///
+    /// Idempotent: after `Windows::cleanup` drains a finished host into its loop-level
+    /// `RetireSet`, the subsequent `Drop for Host` returns without double-polling or detaching a
+    /// sibling's shared terminal latch.
+    pub(in crate::window) fn release_gpu_for_drop(
+        &mut self,
+        on_shared: impl FnMut(std::sync::Arc<crate::render::Gpu>),
+    ) {
+        if self.gpu_dropped {
+            return;
+        }
+        self.recover_wake.disconnect();
+        self.terminal_loss.disconnect_wake();
+        #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+        let has_parked = self.parked_gpu.is_some();
+        #[cfg(any(target_os = "macos", target_arch = "wasm32"))]
+        let has_parked = false;
+        if self.gpu.is_some() || has_parked {
+            // Preserve `Host` field drop order (`trace` -> `idle_inhibit` -> `win` -> `gpu`) so
+            // tracing and Wayland idle inhibition settle before the surface drops, and surface,
+            // compositor holds, and staging readbacks release before `strong_count` or polling.
+            self.trace = None;
+            self.idle_inhibit.release();
+            if self.win.is_some() {
+                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                self.flush_wayland_external_links(None);
+                self.notify_window_released();
+                #[cfg(target_os = "windows")]
+                self.on_resize_sync_event(crate::window::win32::resize_sync::Event::Destroy);
+                #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+                if let Some(w) = self.win.as_mut() {
+                    let native = &mut w.native;
+                    native.materials.teardown(native.mode.handover_mut());
+                }
+                #[cfg(target_os = "windows")]
+                self.menus.detach_window();
+                self.win = None;
+                self.clear_native_handle();
+            }
+            self.app.release_compositor_gpu();
+            self.subtree_readbacks = Default::default();
+        }
+        #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+        let parked = &mut self.parked_gpu;
+        #[cfg(any(target_os = "macos", target_arch = "wasm32"))]
+        let mut no_parked = None;
+        #[cfg(any(target_os = "macos", target_arch = "wasm32"))]
+        let parked = &mut no_parked;
+        crate::window::retire::drain_host_gpus_for_drop(
+            &mut self.gpu_dropped,
+            &mut self.initial_gpu,
+            parked,
+            &mut self.gpu,
+            &mut self.retire,
+            &self.terminal_loss,
+            on_shared,
+        );
     }
 }
 

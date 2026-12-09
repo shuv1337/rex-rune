@@ -21,7 +21,6 @@ pub(crate) enum WakeEvent {
     LogicalPosition(usize, (f64, f64)),
     OuterFrame(usize, (f64, f64), (f32, f32)),
     Zoom(usize),
-    #[cfg(not(target_arch = "wasm32"))]
     Level(usize, bool),
     #[cfg(not(target_arch = "wasm32"))]
     ExcludeFromCapture(usize, bool),
@@ -42,6 +41,8 @@ pub(crate) enum WakeEvent {
     AppColorScheme,
     Place(usize, Box<crate::windows::PlaceRequest>),
     Frame(usize, crate::window::frame::FrameRequest),
+    Opacity(usize, crate::window::opacity::OpacityRequest),
+    BindOpacity(usize, Box<crate::live::Bound>),
     /// Windows: the window's or an overlay's swap chain can take the frame it waits for (`slot`).
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     FrameSlot(usize),
@@ -88,10 +89,17 @@ pub(crate) enum WakeEvent {
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
     DisplaysChanged,
+    /// macOS: coalesced screen-parameter or window-screen notification; re-check EDR headroom.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    EdrChanged(usize),
     /// System sleep, wake, or screen lock/unlock (`crate::power`); delivered to every live host's `App::on_power`.
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows", all(target_os = "linux", feature = "dbus"))), allow(dead_code))]
     Power(crate::PowerEvent),
+    /// OS clipboard changed (`crate::clipboard::watch`); delivered to every live host's `App::on_clipboard_change`.
+    #[cfg(not(target_arch = "wasm32"))]
+    ClipboardChange,
     /// Windows: system effects policy changed (Transparency effects, Energy/Battery Saver,
     /// `CompositionCapabilities`, High Contrast, or Remote Desktop); every host reconciles
     /// `El::system_material` native vs fallback state.
@@ -135,6 +143,12 @@ pub(crate) trait AnyHost {
     fn clear_cross_window_app_drag_hover(&mut self) {}
     /// Records pointer coordinates on the drag source while another window covers it, clearing local hover.
     fn track_covered_app_drag_move(&mut self, _pos: winit::dpi::PhysicalPosition<f64>) {}
+    /// Attempts to hand off an active dual in-app drag owned by this host to an OS drag-out when
+    /// the pointer moves outside every visible Rune window.
+    fn handoff_app_drag_to_os(&mut self, _pos: winit::dpi::PhysicalPosition<f64>) -> bool { false }
+    /// Notes that the active in-app drag is currently over a visible Rune window, re-arming
+    /// window-exit handoff checks if the pointer later leaves again.
+    fn note_app_drag_in_app(&mut self) {}
     /// Finishes an active in-app drag owned by this host when released outside or over own chrome.
     fn finish_covered_app_drag_release(&mut self, _outside: bool, _screen: Option<(i32, i32)>) -> bool { false }
     /// Requests a redraw if this host has pending cross-window in-app drag outcomes or stale hover.
@@ -238,6 +252,10 @@ pub(crate) trait AnyHost {
     fn has_power_hook(&self) -> bool { false }
     /// Runs `App::on_power` as an update.
     fn power_hook(&mut self, _event_loop: &ActiveEventLoop, _event: crate::PowerEvent) {}
+    /// Whether this live host has `App::on_clipboard_change` registered (overlays return false).
+    fn has_clipboard_change_hook(&self) -> bool { false }
+    /// Runs `App::on_clipboard_change` as an update.
+    fn clipboard_change_hook(&mut self, _event_loop: &ActiveEventLoop) {}
     /// Applies what was asked of it through its handle since the last wake, now rather than
     /// when that wake arrives.
     fn apply_pending(&mut self, _event_loop: &ActiveEventLoop) {}
