@@ -493,6 +493,16 @@ pub fn normalize_disk(disk: &mut Map<String, Value>, endpoints: &HashSet<&str>) 
             let Value::Object(mut object) = item else {
                 continue;
             };
+            // Validate required `SavedWorkspace` fields (`name` and `id`) before reserving the
+            // ID or counting toward MAX_WORKSPACES so a malformed entry cannot displace a valid
+            // workspace with the same ID.
+            let Some(raw_name) = object
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            else {
+                continue;
+            };
             let Some(id) = object
                 .get("id")
                 .and_then(Value::as_str)
@@ -502,9 +512,7 @@ pub fn normalize_disk(disk: &mut Map<String, Value>, endpoints: &HashSet<&str>) 
                 continue;
             };
             object.insert("id".into(), Value::String(id));
-            if let Some(name) = object.get("name").and_then(Value::as_str) {
-                object.insert("name".into(), Value::String(clean_name(name)));
-            }
+            object.insert("name".into(), Value::String(clean_name(&raw_name)));
             if let Some(raw_layout) = object.remove("layout") {
                 if raw_layout.is_null() {
                     // Explicit null layout is omitted.
@@ -812,5 +820,20 @@ mod tests {
         disk.insert("workspaces".into(), json!({}));
         normalize_disk(&mut disk, &endpoints);
         assert!(disk.get("workspaces").is_none() && disk.get("last_workspace").is_none());
+
+        // A malformed entry missing required `name` must not reserve an ID or displace a
+        // later valid workspace sharing that ID.
+        let mut malformed_first: Map<String, Value> = serde_json::from_value(json!({
+            "workspaces": [
+                {"id":"w"},
+                {"id":"w","name":"Work","layout":{"endpoint":"a","session":"s"}}
+            ]
+        }))
+        .unwrap();
+        normalize_disk(&mut malformed_first, &endpoints);
+        assert_eq!(
+            Value::Object(malformed_first),
+            json!({"workspaces":[{"id":"w","name":"Work","layout":{"endpoint":"a","session":"s"}}]})
+        );
     }
 }

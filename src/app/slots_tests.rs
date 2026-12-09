@@ -660,9 +660,29 @@ fn server_action_in_workspace_captures_focused_slot_window() {
         cmd,
         HostCommand::Action {
             request,
-            window: Some(w),
+            window: rex_rune::connection::ActionWindow::Tab(w),
             ..
         } if request.action == "dev_layout" && w == "w2"
+    )));
+
+    // An opening workspace slot with a selected session but no cached view/window yet must
+    // mark its target as Unresolved rather than falling back to Server mode.
+    rt.update(|s, tx| {
+        s.hosts[0].model.views.clear();
+        s.hosts[0].model.foreground_window = None;
+        if let Some(slot) = s.slots.leaves.iter_mut().find(|slot| slot.id == SlotId(0)) {
+            slot.window = None;
+        }
+        crate::app::commands::Run::ServerAction("dev_layout".into()).run(s, tx);
+    });
+    let sent: Vec<HostCommand> = rx[0].try_iter().collect();
+    assert!(sent.iter().any(|cmd| matches!(
+        cmd,
+        HostCommand::Action {
+            request,
+            window: rex_rune::connection::ActionWindow::Unresolved,
+            ..
+        } if request.action == "dev_layout"
     )));
 }
 
@@ -1553,7 +1573,7 @@ fn turning_the_preview_off_changes_no_servers_focus_and_restores_pre_split_selec
     assert_eq!(rt.state.model().selected.as_deref(), Some("s1"));
     assert!(
         rt.state.tab_in_front(1, "s1", "w"),
-        "its session's server-active tab"
+        "this client's tab for that session"
     );
     assert_eq!(rt.state.hosts[0].model.selected.as_deref(), Some("s0"));
     let sent: Vec<Vec<HostCommand>> = rx.iter().map(|r| r.try_iter().collect()).collect();

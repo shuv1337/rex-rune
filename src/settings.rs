@@ -881,6 +881,58 @@ fn normalize_disk_pins(disk: &mut Map<String, Value>) {
     }
 }
 
+/// When a save removes host endpoints, `forget_workspace_endpoint` also prunes the in-memory
+/// typed layouts. If a workspace's layout changed from `old` to `new` solely by that endpoint
+/// pruning, align `old`'s layout to `new`'s so `merge_fields` leaves `disk`'s raw layout
+/// untouched for `normalize_disk_workspaces` to prune in place (keeping unknown nested fields
+/// on surviving splits and slots).
+fn align_pruned_workspace_layouts(
+    old: &mut Option<Value>,
+    new: Option<&Value>,
+    next_endpoints: &HashSet<String>,
+) {
+    let (Some(Value::Array(old_items)), Some(Value::Array(new_items))) = (old.as_mut(), new) else {
+        return;
+    };
+    let endpoints: HashSet<&str> = next_endpoints.iter().map(String::as_str).collect();
+    for old_item in old_items.iter_mut() {
+        let Some(old_obj) = old_item.as_object_mut() else {
+            continue;
+        };
+        let Some(id) = old_obj.get("id") else {
+            continue;
+        };
+        let Some(new_obj) = new_items
+            .iter()
+            .filter_map(Value::as_object)
+            .find(|item| item.get("id") == Some(id))
+        else {
+            continue;
+        };
+        if old_obj.get("layout") == new_obj.get("layout") {
+            continue;
+        }
+        let Some(old_raw) = old_obj.get("layout").cloned() else {
+            continue;
+        };
+        let Ok(old_layout) = serde_json::from_value::<workspaces::SavedLayout>(old_raw) else {
+            continue;
+        };
+        let pruned = workspaces::clean_layout(old_layout, &endpoints)
+            .and_then(|layout| serde_json::to_value(layout).ok());
+        if pruned.as_ref() == new_obj.get("layout") {
+            match pruned {
+                Some(layout) => {
+                    old_obj.insert("layout".into(), layout);
+                }
+                None => {
+                    old_obj.remove("layout");
+                }
+            }
+        }
+    }
+}
+
 fn merge_settings(
     disk: &mut Map<String, Value>,
     base: &Map<String, Value>,
@@ -889,7 +941,8 @@ fn merge_settings(
     // Saved workspaces and pins are held to their hosts only by a save that changes them or
     // the set of host endpoints; collapsing or renaming a host, or any unrelated save, leaves
     // the file's copy byte-identical.
-    let endpoints_changed = disk_endpoints(base) != disk_endpoints(next);
+    let next_endpoints = disk_endpoints(next);
+    let endpoints_changed = disk_endpoints(base) != next_endpoints;
     let workspaces_touched = endpoints_changed
         || ["workspaces", "last_workspace"]
             .iter()
@@ -897,7 +950,10 @@ fn merge_settings(
     let pins_touched = endpoints_changed || base.get("pinned_tabs") != next.get("pinned_tabs");
     let (mut base, mut next) = (base.clone(), next.clone());
     for (key, identity) in KEYED_LISTS {
-        let (old, new) = (base.remove(key), next.remove(key));
+        let (mut old, new) = (base.remove(key), next.remove(key));
+        if key == "workspaces" && endpoints_changed {
+            align_pruned_workspace_layouts(&mut old, new.as_ref(), &next_endpoints);
+        }
         if old == new {
             continue;
         }
@@ -2718,6 +2774,42 @@ mod tests {
         assert_eq!(after["sidebar_width"], json!(300.0));
         assert_eq!(after["hosts"][0]["collapsed"], json!(true));
         assert_eq!(after["hosts"][0]["label"], json!("Renamed"));
+    }
+
+    #[test]
+    fn removing_a_host_preserves_unknown_fields_on_surviving_workspace_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        two_hosts().save(&path).unwrap();
+        let mut raw = on_disk(&path);
+        raw["workspaces"] = json!([{
+            "id": "w",
+            "name": "W",
+            "layout": {
+                "split": "right",
+                "ratio": 0.5,
+                "first": {"endpoint": E1, "session": "s1"},
+                "second": {"endpoint": E2, "session": "s2", "glow": true}
+            }
+        }]);
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let mut settings = Settings::load(&path).unwrap();
+        assert!(!settings.experimental.multi_server_workspaces);
+        // Simulate remove_host: remove E1 and prune E1 from in-memory saved workspaces.
+        settings.hosts.retain(|h| h.endpoint != E1);
+        for ws in &mut settings.workspaces {
+            ws.layout = ws
+                .layout
+                .take()
+                .and_then(|l| l.without(&|s| s.endpoint == E1))
+                .filter(|l| l.bound() > 0);
+        }
+        settings.save_merged(&path).unwrap();
+        let after = on_disk(&path);
+        assert_eq!(
+            after["workspaces"][0]["layout"],
+            json!({"endpoint": E2, "session": "s2", "glow": true})
+        );
     }
 
     #[test]

@@ -26,7 +26,7 @@ fn ask(host: &HostConnection, generation: u64) -> anyhow::Result<()> {
     host.commands.send(HostCommand::Action {
         generation,
         request: Box::new(rexrs::api::client::Action::new("ask_input").origin("key")),
-        window: None,
+        window: rex_rune::connection::ActionWindow::Session,
     })?;
     Ok(())
 }

@@ -341,7 +341,7 @@ async fn slot_attach_waits_for_exclusive_action_and_reconnect_skips_deleted_targ
         .send(HostCommand::Action {
             generation: 1,
             request: Box::new(rexrs::api::client::Action::new("probe")),
-            window: None,
+            window: ActionWindow::Session,
         })
         .unwrap();
     let first = target(SESSION, Some("tab:b"));
@@ -686,6 +686,24 @@ async fn leaving_a_split_reconnected_while_split_attaches_the_restored_selection
         .unwrap();
 }
 
+/// Like `next_control`, but does NOT swallow `session.view`, so tests asserting that no
+/// `session.view` RPC is sent fail immediately if one arrives.
+async fn next_control_strict_no_view(ws: &mut WebSocketStream<TcpStream>) -> Value {
+    loop {
+        let req = recv(ws).await;
+        match req["method"].as_str().unwrap_or("") {
+            "com.superlogical.terminal.program_status" => {
+                reply(ws, &req, 9, json!({"records": []})).await;
+            }
+            "com.superlogical.terminal.title" => {
+                reply(ws, &req, 9, json!({"title": ""})).await;
+            }
+            "com.superlogical.terminal.process" => reply(ws, &req, 9, json!({})).await,
+            _ => return req,
+        }
+    }
+}
+
 #[tokio::test]
 async fn configured_action_aligns_to_slot_window_or_refuses() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -759,7 +777,7 @@ async fn configured_action_aligns_to_slot_window_or_refuses() {
                     .origin("key")
                     .session_id(SESSION),
             ),
-            window: Some("tab:b".into()),
+            window: ActionWindow::Tab("tab:b".into()),
         })
         .unwrap();
     until(&host, |m| {
@@ -775,7 +793,27 @@ async fn configured_action_aligns_to_slot_window_or_refuses() {
                     .origin("key")
                     .session_id(SESSION),
             ),
-            window: Some("tab:missing".into()),
+            window: ActionWindow::Tab("tab:missing".into()),
+        })
+        .unwrap();
+    until(&host, |m| m.notice.as_deref() == Some(ACTION_NOT_ALIGNED)).await;
+    {
+        host.model.lock().unwrap().notice = None;
+    }
+    // An unresolved workspace slot (opening/no view yet) must also refuse without sending
+    // client.action even when local_tabs is empty.
+    {
+        host.model.lock().unwrap().local_tabs.clear();
+    }
+    host.commands
+        .send(HostCommand::Action {
+            generation: 1,
+            request: Box::new(
+                rexrs::api::client::Action::new("never_sent_unresolved")
+                    .origin("key")
+                    .session_id(SESSION),
+            ),
+            window: ActionWindow::Unresolved,
         })
         .unwrap();
     until(&host, |m| m.notice.as_deref() == Some(ACTION_NOT_ALIGNED)).await;
@@ -809,9 +847,14 @@ async fn restore_selected_never_sends_focus_window_or_view_on_api19() {
             view(&[("tab:a", "pane:a"), ("tab:b", "pane:b")]);
         reply(&mut ws, &req, 1, json!(initial)).await;
 
-        // First RestoreSelected(OTHER) while OTHER is unattached may send session.attach only:
-        // never session.focus_window and never session.view.
+        // Let any post-bootstrap background sweep finish before testing RestoreSelected.
         let req = next_control(&mut ws, 9).await;
+        assert_eq!(req["method"], "test.ready");
+        reply(&mut ws, &req, 2, json!({})).await;
+
+        // First RestoreSelected(OTHER) while OTHER is unattached may send session.attach only:
+        // never session.focus_window and never session.view (strictly checked).
+        let req = next_control_strict_no_view(&mut ws).await;
         assert_eq!(req["method"], "session.attach");
         assert_eq!(req["payload"]["session_id"], OTHER);
         let mut other_view = view(&[("tab:o1", "pane:o1"), ("tab:o2", "pane:o2")]);
@@ -819,19 +862,20 @@ async fn restore_selected_never_sends_focus_window_or_view_on_api19() {
         reply(
             &mut ws,
             &req,
-            2,
+            3,
             json!({"client_id":"client:test", "view": other_view}),
         )
         .await;
 
         // Second RestoreSelected(SESSION) while SESSION is already attached with tab drift
-        // must emit zero RPCs before test.done.
-        let req = next_control(&mut ws, 9).await;
+        // must emit zero RPCs (strictly checking no session.focus_window and no session.view)
+        // before test.done.
+        let req = next_control_strict_no_view(&mut ws).await;
         assert_eq!(
             req["method"], "test.done",
             "RestoreSelected must not emit session.focus_window or session.view"
         );
-        reply(&mut ws, &req, 3, json!({})).await;
+        reply(&mut ws, &req, 4, json!({})).await;
     });
 
     let host = HostConnection::spawn(endpoint, None, None, None, false, None);
@@ -839,6 +883,13 @@ async fn restore_selected_never_sends_focus_window_or_view_on_api19() {
         m.connected && m.active_window_id(SESSION) == Some("tab:a")
     })
     .await;
+    // Drain post-bootstrap background sweep before sending RestoreSelected commands.
+    host.commands
+        .send(HostCommand::Request {
+            method: "test.ready".into(),
+            payload: json!({}),
+        })
+        .unwrap();
     // Simulate tab drift on SESSION (server shows tab:b, local_tabs has tab:a).
     {
         let mut m = host.model.lock().unwrap();

@@ -5,7 +5,7 @@ use super::{
     workspace::{HostId, Workspace},
 };
 use rex_rune::{
-    connection::{HostCommand, HostModel, Visible, VisibleWindow},
+    connection::{ActionWindow, HostCommand, HostModel, Visible, VisibleWindow},
     settings::workspaces::SavedSlot,
     slots::{self, Direction, MAX_SLOTS, Rect, SlotId, SlotTree, SplitAxis},
 };
@@ -740,16 +740,22 @@ impl Workspace {
         }
     }
 
-    /// The tab shown in the focused workspace slot when a workspace is open, so configured
-    /// server actions align to that slot's tab rather than the session's `local_tabs` entry.
-    pub fn focused_action_window(&self) -> Option<String> {
+    /// Which tab a configured server action targets: [`ActionWindow::Session`] in one
+    /// server's view, [`ActionWindow::Tab`] when the focused workspace slot shows a resolved
+    /// tab, or [`ActionWindow::Unresolved`] while a workspace slot has no resolved tab yet.
+    pub fn focused_action_window(&self) -> ActionWindow {
         if !self.slots.in_workspace() {
-            return None;
+            return ActionWindow::Session;
         }
-        self.slots
+        match self
+            .slots
             .get(self.slots.focused)
             .and_then(|slot| slot.window.clone())
             .or_else(|| self.model().window().and_then(|w| w.window_id.clone()))
+        {
+            Some(window) => ActionWindow::Tab(window),
+            None => ActionWindow::Unresolved,
+        }
     }
 
     pub fn toggle_multi_server_workspaces(&mut self, tx: &mut Tx) {

@@ -823,6 +823,19 @@ impl OwnMode {
     }
 }
 
+/// Which tab a configured server action targets.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ActionWindow {
+    /// One server's view: align to this client's `local_tabs` entry for the session.
+    #[default]
+    Session,
+    /// A workspace slot showing a resolved tab ID: align to this tab or refuse.
+    Tab(String),
+    /// A workspace slot whose tab is not yet resolved (opening, vacant or missing): refuse
+    /// rather than acting on a server tab the person has not seen.
+    Unresolved,
+}
+
 pub enum HostCommand {
     Close {
         kind: HumanClose,
@@ -908,10 +921,10 @@ pub enum HostCommand {
     Action {
         generation: u64,
         request: Box<rexrs::api::client::Action>,
-        /// Tab on screen when the action was asked for in a workspace slot, when that slot
-        /// may show a different tab from `local_tabs`. `None` uses this client's tab for the
-        /// session.
-        window: Option<String>,
+        /// Which tab the action targets: this client's session tab in one server's view, a
+        /// resolved workspace slot's tab ID, or [`ActionWindow::Unresolved`] when a workspace
+        /// slot has no resolved tab yet.
+        window: ActionWindow,
     },
     Visibility(bool),
     VisibleWindows(Visible),
@@ -3259,12 +3272,21 @@ async fn run_host(
                             // is not sent: it would act on a tab this client does not show.
                             let tab = match request.session_id.clone() {
                                 Some(session) if !request.action.contains('.') => {
-                                    let target = window.or_else(|| {
-                                        let m = shared.model.lock().expect("host model");
-                                        (m.selected.as_deref() == Some(session.as_str()))
-                                            .then(|| m.foreground_window.clone())
-                                            .flatten()
-                                    });
+                                    let target = match window {
+                                        ActionWindow::Unresolved => {
+                                            shared.update(|m| {
+                                                m.notice = Some(ACTION_NOT_ALIGNED.into());
+                                            });
+                                            continue;
+                                        }
+                                        ActionWindow::Tab(target_window) => Some(target_window),
+                                        ActionWindow::Session => {
+                                            let m = shared.model.lock().expect("host model");
+                                            (m.selected.as_deref() == Some(session.as_str()))
+                                                .then(|| m.foreground_window.clone())
+                                                .flatten()
+                                        }
+                                    };
                                     let (expected, aligned) = if let Some(target_window) = target {
                                         let ok = match align_server_window_to(
                                             &mut control,

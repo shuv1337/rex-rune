@@ -823,7 +823,7 @@ fn action(host: &HostConnection, name: &str) {
         .send(HostCommand::Action {
             generation: 0,
             request: Box::new(request),
-            window: None,
+            window: ActionWindow::Session,
         })
         .unwrap();
 }

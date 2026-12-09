@@ -1363,7 +1363,7 @@ fn a_server_action_runs_once_on_its_host_for_the_pane_on_screen() {
     let HostCommand::Action {
         generation,
         request,
-        window: None,
+        window: rex_rune::connection::ActionWindow::Session,
     } = &sent[0]
     else {
         panic!("not an action");
