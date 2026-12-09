@@ -4,7 +4,7 @@
 
 ## 0.17.0 - 2026-12-09
 
-Default-off experimental named multi-server workspaces behind Settings → Experimental (#250, #312), a sidebar host filter with an Online Hosts choice and per-host checkboxes (#297, #307), an opt-in Working word on tabs and sessions (#289, #294), terminal-browser hot-path performance for Kitty graphics, APC parsing, synchronized update pacing, cached shortcut hints and dirty-row rendering (#298, #306), remote view actions that follow a dismissed `rex.ui` prompt (#303, #305), shortcuts on higher XKB layout levels (#284, #287) with the layout's character sent for terminal Control chords (#292, #293), and Rune advanced from `80b1b01f` to `4d37ba9d` (+489 upstream commits across #288, #295, #296, #308).
+Default-off experimental named multi-server workspaces behind Settings → Experimental (#250, #312), a sidebar host filter with an Online Hosts choice and per-host checkboxes (#297, #307), an opt-in Working word on tabs and sessions (#289, #294), terminal-browser hot-path performance for Kitty graphics, APC parsing, synchronized update pacing, cached shortcut hints and dirty-row rendering (#298, #306), remote view actions that follow a dismissed `rex.ui` prompt (#303, #305), shortcuts on higher XKB layout levels (#284, #287) with the layout's character sent for terminal Control chords (#292, #293), a fix for an intermittent Linux `ETXTBSY` failure in SSH test fixtures (#300), and Rune advanced from `80b1b01f` to `4d37ba9d` (+489 upstream commits across #288, #295, #296, #308).
 
 ### Added
 
