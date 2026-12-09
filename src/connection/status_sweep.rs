@@ -14,9 +14,11 @@ pub(super) enum Work {
 /// server order. Attempt sets live for the whole connection, even after a failure/removal.
 pub(super) fn next(shared: &Shared, state: &ControlState) -> Option<Work> {
     let model = shared.model.lock().expect("host model");
+    let slot = |id: &str| model.visible_windows.iter().any(|w| w.session == id);
     // A session a live report arrived for goes first: still one read, through the same slot.
     if let Some(id) = state.urgent_views.iter().find(|id| {
         !state.viewed.contains(*id)
+            && !slot(id)
             && !model.views.contains_key(*id)
             && model.sessions.iter().any(|s| &s.session_id == *id)
     }) {
@@ -28,7 +30,7 @@ pub(super) fn next(shared: &Shared, state: &ControlState) -> Option<Work> {
             if let Some(block) = view_blocks(view).find(|b| !state.status_queried.contains(b)) {
                 return Some(Work::Status(id.clone(), block));
             }
-        } else if !state.viewed.contains(id) {
+        } else if !state.viewed.contains(id) && !slot(id) {
             return Some(Work::View(id.clone()));
         }
     }

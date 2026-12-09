@@ -92,6 +92,8 @@ mod shared_hosts_tests;
 mod shortcut_cache_tests;
 #[path = "shortcuts_page_tests.rs"]
 mod shortcuts_page_tests;
+#[path = "slots_tests.rs"]
+mod slots_tests;
 #[path = "sound_tests.rs"]
 mod sound_tests;
 #[path = "ssh_agent_tests.rs"]
@@ -128,6 +130,8 @@ mod wiring_tests;
 mod working_word_tests;
 #[path = "workspace_fixes_tests.rs"]
 mod workspace_fixes_tests;
+#[path = "workspaces_tests.rs"]
+mod workspaces_tests;
 use super::{
     panel::{Form, Intent, PanelKind, SessionAction},
     placeholder, view,
@@ -244,6 +248,7 @@ fn offline_launch(
             startup.push(ws.startup_session(index, explicit));
             ws.hosts.push(HostState {
                 id: HostId(index as u64),
+                worker_selected: None,
                 connection: HostConnection {
                     model: Default::default(),
                     commands: flume::unbounded().0,
@@ -4361,7 +4366,7 @@ fn files_dropped_on_a_pane_upload_there_and_focus_it() {
     let path = std::path::PathBuf::from("/tmp/a b.png");
     rt.drag_files(vec![path.clone()], Some(at));
     rt.frame(1. / 60.);
-    assert_eq!(rt.state.drop_hover.as_deref(), Some("block:c"));
+    assert_eq!(rt.state.drop_hover, Some(rt.state.term_key("block:c")));
     rt.drop_files(vec![path], Some(at));
     rt.frame(1. / 60.);
     assert_eq!(rt.state.drop_hover, None);

@@ -351,6 +351,12 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> Option<El> {
                 )
             }
         }
+        PanelKind::DeleteWorkspace(_) => confirm_with(
+            &panel.title,
+            "Its sessions and tabs keep running on their servers.",
+            "Cancel",
+            "Delete",
+        ),
         PanelKind::ResetShortcuts => confirm_with(
             &panel.title,
             &s.reset_shortcuts_words(),
@@ -423,12 +429,16 @@ pub fn toasts(s: &Workspace) -> Option<El> {
     }
     let region = col().key("toasts").role("status").w(340.).gap(8.);
     let mut region = match s.settings.notice_position {
-        NoticePosition::TopRight => region.pin(
-            None,
-            Some((super::toolbar_reveal::shown_height(s) + 4.).max(MARGIN)),
-            Some(MARGIN + 6.),
-            None,
-        ),
+        NoticePosition::TopRight => {
+            let top = (super::toolbar_reveal::shown_height(s) + 4.).max(MARGIN);
+            // Below a workspace's slot headers, so Swap and Close slot stay reachable.
+            let top = if s.slots.in_workspace() && !s.slots.is_empty_canvas() {
+                top + super::slots::SLOT_HEADER + 6.
+            } else {
+                top
+            };
+            region.pin(None, Some(top), Some(MARGIN + 6.), None)
+        }
         NoticePosition::BottomRight => region.pin(None, None, Some(MARGIN + 6.), Some(MARGIN + 6.)),
     };
     if let Some(card) = update {

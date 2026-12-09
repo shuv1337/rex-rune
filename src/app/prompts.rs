@@ -1388,6 +1388,7 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> El {
                                     actions: None,
                                     columns: None,
                                     hover_select: Some(Workspace::select_prompt_row),
+                                    actions_width: 0.,
                                 },
                                 row_index,
                                 move |s: &mut Workspace, tx: &mut Tx| {
@@ -1426,6 +1427,7 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> El {
                                     actions: None,
                                     columns: None,
                                     hover_select: Some(Workspace::select_prompt_row),
+                                    actions_width: 0.,
                                 },
                                 row_index,
                                 move |s: &mut Workspace, tx: &mut Tx| {

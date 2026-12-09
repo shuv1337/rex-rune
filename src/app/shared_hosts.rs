@@ -441,7 +441,10 @@ impl Workspace {
                         })
                     }) {
                         self.settings.hosts[existing].label = record.label;
-                        self.active = existing;
+                        // Under an open workspace the focused slot's host stays in front.
+                        if !self.slots.in_workspace() {
+                            self.active = existing;
+                        }
                         self.update_visibility();
                         self.save();
                         self.update_title(tx);
@@ -462,13 +465,16 @@ impl Workspace {
                         {
                             self.settings.hosts[existing].label = record.label;
                             self.settings.hosts[existing].shared = Some(link);
-                            self.active = existing;
+                            if !self.slots.in_workspace() {
+                                self.active = existing;
+                            }
                             self.update_visibility();
                             self.save();
                             self.update_title(tx);
                         }
                     } else {
-                        self.add_host(
+                        let show = !self.slots.in_workspace();
+                        self.add_host_as(
                             Host {
                                 label: record.label,
                                 endpoint: chosen_endpoint,
@@ -478,6 +484,7 @@ impl Workspace {
                                 shell: None,
                                 shared: Some(link),
                             },
+                            show,
                             tx,
                         );
                     }
@@ -540,10 +547,12 @@ impl Workspace {
                                 host.shell = shell;
                             }
                             host.remote_control = false;
-                            let old = std::mem::replace(&mut host.endpoint, target_endpoint);
+                            let old =
+                                std::mem::replace(&mut host.endpoint, target_endpoint.clone());
                             let new_endpoint = self.settings.hosts[row_idx].endpoint.clone();
                             self.settings.sessions.remove(&old);
                             self.settings.recent_paths.remove(&old);
+                            self.settings.pinned_tabs.retain(|p| p.endpoint != old);
                             self.settings
                                 .sidebar_host_filter
                                 .replace_endpoint(&old, &new_endpoint);
@@ -551,8 +560,11 @@ impl Workspace {
                                 .sidebar_host_filter
                                 .prune(&self.settings.hosts);
                             let state = self.spawn_host(row_idx, false);
+                            let new_id = state.id;
                             let old_state = std::mem::replace(&mut self.hosts[row_idx], state);
+                            let removed = old_state.id;
                             self.forget_host(old_state);
+                            self.host_moved(&old, &target_endpoint, removed, new_id, tx);
                             if self.active == row_idx {
                                 self.drag = None;
                                 self.layer_drag = None;
@@ -662,10 +674,14 @@ impl Workspace {
             self.close_panel(tx);
         }
         let state = self.hosts.remove(index);
+        let removed = state.id;
         self.forget_host(state);
         let host = self.settings.hosts.remove(index);
         self.settings.sessions.remove(&host.endpoint);
         self.settings.recent_paths.remove(&host.endpoint);
+        self.settings
+            .pinned_tabs
+            .retain(|p| p.endpoint != host.endpoint);
         self.settings
             .sidebar_host_filter
             .prune(&self.settings.hosts);
@@ -685,6 +701,7 @@ impl Workspace {
         } else if self.active > index {
             self.active -= 1;
         }
+        self.host_removed(&host.endpoint, removed, tx);
         self.unlink_orphaned_shared_hosts();
         self.update_visibility();
         self.save();
@@ -798,12 +815,16 @@ impl Workspace {
                         let new_endpoint = self.settings.hosts[upd.index].endpoint.clone();
                         self.settings.sessions.remove(&old);
                         self.settings.recent_paths.remove(&old);
+                        self.settings.pinned_tabs.retain(|p| p.endpoint != old);
                         self.settings
                             .sidebar_host_filter
                             .replace_endpoint(&old, &new_endpoint);
                         let state = self.spawn_host(upd.index, false);
+                        let new_id = state.id;
                         let old_state = std::mem::replace(&mut self.hosts[upd.index], state);
+                        let removed = old_state.id;
                         self.forget_host(old_state);
+                        self.host_moved(&old, &new_endpoint, removed, new_id, tx);
                         if self.active == upd.index {
                             self.drag = None;
                             self.layer_drag = None;

@@ -269,6 +269,7 @@ fn the_command_list_is_pinned_and_shown_whole() {
 #[test]
 fn every_registered_action_has_a_row_or_a_stated_reason() {
     let (mut ws, ..) = fixture();
+    ws.settings.experimental.multi_server_workspaces = true;
     ws.picker(false);
     let listed: std::collections::HashSet<&str> = ws
         .commands()

@@ -394,6 +394,7 @@ impl Workspace {
         let Some(key) = self.copy_mode.as_ref().map(|s| s.key.clone()) else {
             return;
         };
+        self.cancel_slot_drag();
         if let Some(session) = self.copy_mode.as_mut() {
             session.count = None;
             session.prefix = None;

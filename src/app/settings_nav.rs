@@ -93,6 +93,9 @@ fn keywords(page: Page, ssh_available: bool) -> &'static str {
             }
             SettingsSection::Updates => "upgrade version release",
             SettingsSection::About => "version build license licence credits",
+            SettingsSection::Experimental => {
+                "preview beta labs split workspace multi server pinned tabs named drag sidebar slots workspaces"
+            }
         },
     }
 }

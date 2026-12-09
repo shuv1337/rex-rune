@@ -263,6 +263,38 @@ pub fn list_key(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
         {
             s.edit_selected_shortcut(tx)
         }
+        // The switcher: the highlighted session in a new workspace slot, to the right or,
+        // with Shift, below.
+        Key::Enter
+            if ctrl(ev)
+                && s.multi_server_enabled()
+                && s.panel
+                    .as_ref()
+                    .is_some_and(|p| matches!(p.kind, PanelKind::Picker(true))) =>
+        {
+            let entries = s.entries();
+            let Some(index) = s.highlighted_row(&entries) else {
+                s.inform("That row is no longer in the list. Nothing was changed.");
+                return true;
+            };
+            if let Some(Intent::Select(host, session)) = entries
+                .get(index)
+                .filter(|e| e.enabled)
+                .map(|e| e.action.clone())
+            {
+                let axis = if ev.mods.shift {
+                    rex_rune::slots::SplitAxis::Vertical
+                } else {
+                    rex_rune::slots::SplitAxis::Horizontal
+                };
+                let visit = super::navigation::Visit {
+                    host: s.hosts[host].id,
+                    session,
+                    window: None,
+                };
+                s.perform(Intent::OpenInSplit(visit, axis), tx);
+            }
+        }
         Key::Enter => s.submit(tx),
         Key::Escape => s.cancel_panel(tx),
         Key::Function(2) => {
@@ -426,11 +458,18 @@ pub fn on_physical_input(s: &mut Workspace, event: &rune::PhysicalInput, _: &mut
     false
 }
 
-pub(super) fn cancel_rearrange_escape(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if ev.key != Key::Escape || s.rearrange.gesture.is_none() {
+pub(super) fn cancel_drag_escape(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.key != Key::Escape {
         return false;
     }
-    s.cancel_rearrange();
+    if s.slot_drag.is_some() {
+        s.cancel_slot_drag();
+        tx.instant();
+    } else if s.rearrange.gesture.is_some() {
+        s.cancel_rearrange();
+    } else {
+        return false;
+    }
     tx.cancel_pointer();
     true
 }
@@ -579,7 +618,7 @@ pub fn on_key(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if lock_key(&ev.key) {
         return forward_lock_key(s, ev, tx);
     }
-    if cancel_rearrange_escape(s, ev, tx) {
+    if cancel_drag_escape(s, ev, tx) {
         return true;
     }
     if s.recording().is_some() {

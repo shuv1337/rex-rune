@@ -407,7 +407,7 @@ fn compact_outline_overlays_foreign_background_without_changing_content() {
     ] {
         rt.update(|s, _| {
             s.settings.interface.highlight_active_pane = outline;
-            s.drop_hover = drop_hover.then(|| "block:b".into());
+            s.drop_hover = drop_hover.then(|| s.term_key("block:b"));
         });
         settle(&mut rt);
         let elements = rt.elements();

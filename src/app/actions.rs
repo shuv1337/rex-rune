@@ -28,6 +28,18 @@ enum Handler {
     FullScreen,
     Close,
     UndoClose,
+    WorkspaceSplitRight,
+    WorkspaceSplitDown,
+    WorkspaceCloseSplit,
+    WorkspaceSwapSlots,
+    WorkspaceEqualizeSplits,
+    PinTab,
+    GotoPinned,
+    WorkspaceNew,
+    WorkspaceRename,
+    WorkspaceDelete,
+    WorkspaceLeave,
+    WorkspaceGoto,
     Search,
     NewTab,
     NextTab,
@@ -163,6 +175,18 @@ specs! {
     "session.rename" => RenameSession,
     "pane.close" => ClosePane,
     UNDO_CLOSE => UndoClose,
+    super::slots::SPLIT_RIGHT => WorkspaceSplitRight,
+    super::slots::SPLIT_DOWN => WorkspaceSplitDown,
+    super::slots::CLOSE_SPLIT => WorkspaceCloseSplit,
+    super::slots::SWAP_SLOTS => WorkspaceSwapSlots,
+    super::slots::EQUALIZE_SPLITS => WorkspaceEqualizeSplits,
+    super::pinned_tabs::PIN => PinTab,
+    super::pinned_tabs::GOTO => GotoPinned,
+    super::slots::workspaces::NEW => WorkspaceNew,
+    super::slots::workspaces::RENAME => WorkspaceRename,
+    super::slots::workspaces::DELETE => WorkspaceDelete,
+    super::slots::workspaces::LEAVE => WorkspaceLeave,
+    super::slots::workspaces::GOTO => WorkspaceGoto,
     "pane.send_key" => SendKey,
     DOWNLOAD => Download,
     super::directory::ACTION => InsertPath,
@@ -288,6 +312,19 @@ impl Spec {
             Split => Remote::Never("Use rex split instead."),
             Close | ClosePane => Remote::Never("Use rex block close instead."),
             UndoClose => Remote::Never("Only the person at this computer can undo a close."),
+            WorkspaceSplitRight
+            | WorkspaceSplitDown
+            | WorkspaceCloseSplit
+            | WorkspaceSwapSlots
+            | WorkspaceEqualizeSplits => {
+                Remote::Never("Only the person at this computer can rearrange workspace splits.")
+            }
+            PinTab | GotoPinned => {
+                Remote::Never("Only the person at this computer can use pinned tabs.")
+            }
+            WorkspaceNew | WorkspaceRename | WorkspaceDelete | WorkspaceLeave | WorkspaceGoto => {
+                Remote::Never("Only the person at this computer can change workspaces.")
+            }
             FloatPane => Remote::Never("Use rex api call session.float_block instead."),
             NewFloatingPane => Remote::Never("Use rex api call session.new_layer instead."),
             MinimizeLayer | RestoreLayer => {
@@ -379,6 +416,37 @@ impl Spec {
                 | Handler::CloseSession
                 | Handler::UndoClose
                 | Handler::FocusHistoryReverse
+                | Handler::WorkspaceSplitRight
+                | Handler::WorkspaceSplitDown
+                | Handler::WorkspaceCloseSplit
+                | Handler::WorkspaceSwapSlots
+                | Handler::WorkspaceEqualizeSplits
+                | Handler::PinTab
+                | Handler::GotoPinned
+                | Handler::WorkspaceNew
+                | Handler::WorkspaceRename
+                | Handler::WorkspaceDelete
+                | Handler::WorkspaceLeave
+                | Handler::WorkspaceGoto
+        )
+    }
+    /// Part of Settings → Experimental's multi-server workspaces: hidden and refused while
+    /// that is off.
+    pub fn is_experimental(&self) -> bool {
+        matches!(
+            self.handler,
+            Handler::WorkspaceSplitRight
+                | Handler::WorkspaceSplitDown
+                | Handler::WorkspaceCloseSplit
+                | Handler::WorkspaceSwapSlots
+                | Handler::WorkspaceEqualizeSplits
+                | Handler::PinTab
+                | Handler::GotoPinned
+                | Handler::WorkspaceNew
+                | Handler::WorkspaceRename
+                | Handler::WorkspaceDelete
+                | Handler::WorkspaceLeave
+                | Handler::WorkspaceGoto
         )
     }
     pub fn global(&self) -> bool {
@@ -488,6 +556,18 @@ impl Spec {
             Handler::RenameSession => "Rename session",
             Handler::ClosePane => "Close pane",
             Handler::UndoClose => "Undo close",
+            Handler::WorkspaceSplitRight => "Split workspace right",
+            Handler::WorkspaceSplitDown => "Split workspace down",
+            Handler::WorkspaceCloseSplit => "Close workspace split",
+            Handler::WorkspaceSwapSlots => "Swap workspace slots",
+            Handler::WorkspaceEqualizeSplits => "Equalize workspace splits",
+            Handler::PinTab => "Pin or unpin tab",
+            Handler::GotoPinned => "Go to pinned tab",
+            Handler::WorkspaceNew => "New workspace",
+            Handler::WorkspaceRename => "Rename workspace",
+            Handler::WorkspaceDelete => "Delete workspace",
+            Handler::WorkspaceLeave => "Leave workspace",
+            Handler::WorkspaceGoto => "Go to workspace",
             Handler::SendKey => "Send key",
             Handler::Download => "Download file",
             Handler::InsertPath => "Insert path",
@@ -534,6 +614,16 @@ impl Spec {
             | Handler::ZoomOut
             | Handler::ZoomReset
             | Handler::PaneHeaders
+            | Handler::WorkspaceSplitRight
+            | Handler::WorkspaceSplitDown
+            | Handler::WorkspaceCloseSplit
+            | Handler::WorkspaceSwapSlots
+            | Handler::WorkspaceEqualizeSplits
+            | Handler::PinTab
+            | Handler::WorkspaceNew
+            | Handler::WorkspaceRename
+            | Handler::WorkspaceDelete
+            | Handler::WorkspaceLeave
             | Handler::Toolbar
             | Handler::OpenUrl
             | Handler::Help
@@ -557,6 +647,8 @@ impl Spec {
             | Handler::ProgramResume
             | Handler::SelectSession
             | Handler::GotoTab
+            | Handler::GotoPinned
+            | Handler::WorkspaceGoto
             | Handler::NextSession
             | Handler::PreviousSession
             | Handler::RefreshSessions => "Navigate",
@@ -657,6 +749,9 @@ impl Spec {
                 json!({"type":"integer","minimum":i32::MIN,"maximum":i32::MAX}),
             ),
             Handler::GotoTab => ("index", json!({"type":"integer","minimum":-1})),
+            Handler::GotoPinned | Handler::WorkspaceGoto => {
+                ("index", json!({"type":"integer","minimum":1,"maximum":9}))
+            }
             Handler::SendKey => ("key", json!({"type":"string"})),
             Handler::OpenUrl => ("url", json!({"type":"string"})),
             Handler::MoveTab => (
@@ -685,6 +780,8 @@ impl Spec {
                         | Handler::FocusPane
                         | Handler::Scroll
                         | Handler::GotoTab
+                        | Handler::GotoPinned
+                        | Handler::WorkspaceGoto
                         | Handler::SendKey
                         | Handler::MoveTab
                 );
@@ -730,6 +827,9 @@ impl Spec {
                         .as_i64()
                         .is_some_and(|n| n == -1 || n > 0 && usize::try_from(n).is_ok())
             }
+            Handler::GotoPinned | Handler::WorkspaceGoto => {
+                object.len() == 1 && args["index"].as_u64().is_some_and(|n| (1..=9).contains(&n))
+            }
             Handler::MoveTab => {
                 object.len() == 1
                     && matches!(
@@ -765,6 +865,10 @@ impl Spec {
 
 /// False means unknown action or invalid args, not that an offline action failed.
 pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) -> bool {
+    // A preview action is refused by name while the preview is off, whatever its arguments.
+    if find(name).is_some_and(|spec| spec.is_experimental()) && !s.require_multi_server() {
+        return true;
+    }
     let Some(spec) = find(name).filter(|spec| spec.accepts(args)) else {
         return false;
     };
@@ -786,12 +890,40 @@ pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) -> bool {
         Handler::FullScreen => tx.toggle_full_screen(),
         Handler::Close => s.close_focused(tx),
         Handler::UndoClose => s.undo_close(),
+        Handler::WorkspaceSplitRight => {
+            s.split_workspace(rex_rune::slots::SplitAxis::Horizontal, tx)
+        }
+        Handler::WorkspaceSplitDown => s.split_workspace(rex_rune::slots::SplitAxis::Vertical, tx),
+        Handler::WorkspaceCloseSplit => s.close_workspace_split(s.slots.focused, tx),
+        Handler::WorkspaceSwapSlots => s.swap_workspace_slots(s.slots.focused, tx),
+        Handler::WorkspaceEqualizeSplits => s.equalize_workspace_splits(tx),
+        Handler::PinTab => {
+            if let Some(target) = s.active_tab() {
+                s.toggle_pin(&target);
+            }
+        }
+        Handler::GotoPinned => s.goto_pin_index(args["index"].as_u64().unwrap() as usize, tx),
+        Handler::WorkspaceNew => s.new_workspace(tx),
+        Handler::WorkspaceRename => {
+            if let Some(id) = s.slots.workspace_id().map(str::to_owned) {
+                s.rename_workspace_form(&id);
+            }
+        }
+        Handler::WorkspaceDelete => {
+            if let Some(id) = s.slots.workspace_id().map(str::to_owned) {
+                s.delete_workspace(&id, tx);
+            }
+        }
+        Handler::WorkspaceLeave => s.leave_workspace(tx),
+        Handler::WorkspaceGoto => {
+            s.goto_workspace_index(args["index"].as_u64().unwrap() as usize, tx)
+        }
         Handler::Search => s.open_search(),
         Handler::FindNext => s.find_step(true),
         Handler::FindPrevious => s.find_step(false),
         Handler::NewTab => s.perform(Intent::NewWindow, tx),
-        Handler::NextTab => s.step_tab(1, tx),
-        Handler::PreviousTab => s.step_tab(-1, tx),
+        Handler::NextTab => s.step_slot_tab(1, tx),
+        Handler::PreviousTab => s.step_slot_tab(-1, tx),
         Handler::NextGlobal => s.cycle_tab(1, tx),
         Handler::PreviousGlobal => s.cycle_tab(-1, tx),
         Handler::Back => s.navigate_history(-1, tx),
@@ -835,7 +967,7 @@ pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) -> bool {
             }
         }
         Handler::ZoomPane => s.perform(Intent::Zoom, tx),
-        Handler::FocusPane => s.request("session.focus_direction", args.clone()),
+        Handler::FocusPane => s.focus_direction(args, tx),
         Handler::PaneActions => {
             if let Some(block) = s.focused_block() {
                 s.pane_menu(block, None);

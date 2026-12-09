@@ -111,10 +111,18 @@ icon!(
     r#"path d="M10 9.5v3.75""#,
     r#"path d="M10 6.75h.01""#
 );
+// A flask with a line of liquid in it.
+icon!(
+    EXPERIMENTAL,
+    "rex-settings-experimental",
+    r#"path d="M7.5 3.5h5""#,
+    r#"path d="M8.5 3.5v4.2L4.75 14.2A1.75 1.75 0 0 0 6.25 16.5h7.5a1.75 1.75 0 0 0 1.5-2.3L11.5 7.7V3.5""#,
+    r#"path d="M6.75 12h6.5""#
+);
 
 /// The glyph on a section's tile. Terminal and Remote Hosts use the glyphs the tab strip and
 /// the session sidebar use for a terminal and a server.
-fn section_icon(section: SettingsSection) -> &'static Icon {
+pub(super) fn section_icon(section: SettingsSection) -> &'static Icon {
     match section {
         SettingsSection::Interface => &INTERFACE,
         SettingsSection::Terminal => &TERMINAL,
@@ -124,6 +132,7 @@ fn section_icon(section: SettingsSection) -> &'static Icon {
         SettingsSection::Server | SettingsSection::Hosts => &SERVER,
         SettingsSection::Updates => &UPDATES,
         SettingsSection::About => &ABOUT,
+        SettingsSection::Experimental => &EXPERIMENTAL,
     }
 }
 
@@ -144,11 +153,14 @@ fn tile(section: SettingsSection, on: bool) -> El {
 }
 
 /// The first section of each sidebar group after the first: the window and its colours;
-/// what runs in it and reaches it; the app itself.
+/// what runs in it and reaches it; the app itself; previews that may change.
 fn starts_group(section: SettingsSection) -> bool {
     matches!(
         section,
-        SettingsSection::Interface | SettingsSection::Terminal | SettingsSection::Updates
+        SettingsSection::Interface
+            | SettingsSection::Terminal
+            | SettingsSection::Updates
+            | SettingsSection::Experimental
     )
 }
 

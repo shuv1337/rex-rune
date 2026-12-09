@@ -42,6 +42,7 @@ mod pane_moves;
 mod pane_verbs;
 mod panel;
 mod panes;
+mod pinned_tabs;
 pub(crate) mod platform;
 mod popups;
 mod ports;
@@ -58,6 +59,7 @@ mod settings_view;
 mod shared_hosts;
 mod shortcuts_page;
 mod sidebar;
+mod slots;
 mod splits;
 mod sprites;
 mod ssh_agent;
@@ -189,6 +191,7 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
         (s.rearrange.bar(scale), None)
     };
     root = root
+        .children(s.rearrange.drop_cue(scale))
         .children(under)
         .child(open.unwrap_or_else(popups::overlay))
         .children(over);
@@ -199,7 +202,7 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
         .tab_index(-1)
         .focusable(s.option_choice && s.panel.is_none())
         .no_focus_ring()
-        .on_key_preview(input::cancel_rearrange_escape)
+        .on_key_preview(input::cancel_drag_escape)
         // Take terminal keys before Rune's activation and traversal. This also
         // makes clicking the grid focus its keyboard-owning ancestor, not blur it.
         .on_key(|s: &mut Workspace, ev, tx| {
@@ -210,6 +213,7 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
         .on_press(|s: &mut Workspace, tx: &mut Tx| {
             if s.panel.is_some()
                 || s.drag.is_some()
+                || s.slot_drag.is_some()
                 || s.layer_drag.is_some()
                 || s.rearrange.gesture.is_some()
             {
@@ -340,7 +344,7 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
     let again = std::mem::take(&mut s.reveal_tab_again);
     if reveal != s.last_tab || again {
         if let Some(id) = &tab {
-            tx.scroll_into_view(format!("tab:{id}"));
+            tx.scroll_into_view(id.clone());
         }
         s.reveal_tab_again = reveal != s.last_tab;
         s.last_tab = reveal;

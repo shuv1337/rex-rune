@@ -50,6 +50,8 @@ mod title_wake_tests;
 mod undo_close_tests;
 #[path = "verb_tests.rs"]
 mod verb_tests;
+#[path = "visible_windows_tests.rs"]
+mod visible_windows_tests;
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};

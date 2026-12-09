@@ -6,9 +6,10 @@ use super::{
     keycaps::keycap,
     panel::{Intent, PaneAction, PanelKind},
     theme::*,
-    widgets::{Row, SEPARATOR, glyph, list_row, row_action, separator},
+    widgets::{Row, SEPARATOR, actions_room, glyph, list_row, row_action, separator},
     workspace::Workspace,
 };
+use rex_rune::slots::SplitAxis;
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, row, text};
 use rune_kit::TextInput;
 
@@ -248,6 +249,10 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
             | PanelKind::Session
             | PanelKind::Host(_)
             | PanelKind::Window
+            | PanelKind::Pinned(_)
+            | PanelKind::WorkspaceSplitMenu
+            | PanelKind::WorkspaceRow(_)
+            | PanelKind::AddToWorkspace(_)
     );
     let commands = matches!(panel.kind, PanelKind::Picker(false));
     let host_filter = matches!(panel.kind, PanelKind::HostFilter);
@@ -298,6 +303,9 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
         260.
     } else if pane || matches!(panel.kind, PanelKind::ShortcutMenu) {
         280.
+    } else if sessions && s.multi_server_enabled() {
+        // Room for the two Open in split buttons beside Rename and Close.
+        380.
     } else if sessions || matches!(panel.kind, PanelKind::SshAgents) {
         340.
     } else if discover {
@@ -407,6 +415,11 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
         PanelKind::Host(_) => "host-menu",
         PanelKind::HostFilter => "host-filter",
         PanelKind::Window => "tab-menu",
+        PanelKind::Pinned(_) => "pinned-tab-menu",
+        PanelKind::SlotTarget(_) => "slot-target",
+        PanelKind::WorkspaceSplitMenu => "workspace-split-menu",
+        PanelKind::WorkspaceRow(_) => "workspace-row-menu",
+        PanelKind::AddToWorkspace(_) => "add-to-workspace",
         PanelKind::ShortcutMenu => "shortcut-menu",
         _ => "pane-menu",
     };
@@ -511,11 +524,46 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
         } else if let Some((_, edit)) = renaming {
             rename_row(edit, row_height, entry.current, surface_id)
         } else {
+            let splits = s.multi_server_enabled() && s.slots.can_split();
+            let split_actions = |host: usize| splits && s.hosts[host].model.connected;
+            let actions_width = actions_room(match &switcher_session {
+                Some((host, _)) if split_actions(*host) => 4,
+                Some(_) => 2,
+                None => 0,
+            });
             let actions = switcher_session.clone().map(|(host, session)| {
                 let close = session.clone();
+                let visit = super::navigation::Visit {
+                    host: s.hosts[host].id,
+                    session: session.clone(),
+                    window: None,
+                };
+                let primary = super::platform::keys::primary_name();
                 row()
                     .gap(2.)
                     .mr(-4.)
+                    .children(
+                        split_actions(host)
+                            .then(|| {
+                                [
+                                    (SplitAxis::Horizontal, "right", &SPLIT_RIGHT, ""),
+                                    (SplitAxis::Vertical, "down", &SPLIT_DOWN, " Shift"),
+                                ]
+                                .map(|(axis, way, icon, shift)| {
+                                    let visit = visit.clone();
+                                    row_action(
+                                        format!("split-{way}:{i}"),
+                                        icon,
+                                        &format!("Open in split {way} · {primary}{shift} Enter"),
+                                        move |s: &mut Workspace, tx: &mut Tx| {
+                                            s.perform(Intent::OpenInSplit(visit.clone(), axis), tx)
+                                        },
+                                    )
+                                })
+                            })
+                            .into_iter()
+                            .flatten(),
+                    )
                     .child(row_action(
                         format!("rename:{i}"),
                         &PENCIL,
@@ -556,6 +604,27 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
                                 selected_row,
                             ))
                         }
+                        Intent::Select(..) | Intent::SlotTarget(..)
+                            if s.multi_server_enabled()
+                                && matches!(
+                                    panel.kind,
+                                    PanelKind::Picker(true) | PanelKind::SlotTarget(_)
+                                ) =>
+                        {
+                            match &entry.action {
+                                Intent::Select(host, _) => Some(*host),
+                                Intent::SlotTarget(_, visit) => s.host_index(visit.host),
+                                _ => None,
+                            }
+                            .map(|host| {
+                                host_dot_on(
+                                    format!("switcher-dot:{i}"),
+                                    &s.settings.hosts[host].endpoint,
+                                    &list_row_surfaces(),
+                                    7.,
+                                )
+                            })
+                        }
                         _ => None,
                     },
                     subtitle,
@@ -590,6 +659,7 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
                     danger: entry.danger,
                     selected: selected_row,
                     actions,
+                    actions_width,
                     columns: discover
                         .then(|| {
                             s.machine_columns(

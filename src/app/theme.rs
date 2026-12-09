@@ -454,6 +454,81 @@ pub fn chip(e: El) -> El {
         .continuous_corners()
 }
 
+/// A saved host's colour, legible on each of `surfaces` (a control's resting and hovered
+/// fills) in this palette.
+pub fn host_dot_color_on(endpoint: &str, surfaces: &[u32]) -> u32 {
+    rex_rune::color::host_dot_on(endpoint, surfaces, palette().dark)
+}
+
+/// The dot that tells hosts apart in multi-server chrome, legible on every fill its control
+/// takes under the pointer or the highlight. It is decoration: the host's name always sits
+/// beside it.
+pub fn host_dot_on(key: impl Into<String>, endpoint: &str, surfaces: &[u32], size: f32) -> El {
+    rune::el()
+        .key(key.into())
+        .size(size, size)
+        .radius(size / 2.)
+        .fill(rgb(host_dot_color_on(endpoint, surfaces)))
+        .inert()
+}
+
+/// What a host dot sits on in a workspace slot's picker, as Rune paints it: the picker's fill
+/// over the card, then its hover overlay over that fill. The focused slot's picker is
+/// `ACCENT` at 14% with 20% more under the pointer; the others a quiet overlay at 5% and 9%.
+pub fn slot_picker_surfaces(focused: bool) -> [u32; 2] {
+    let p = palette();
+    let (tone, rest, hover) = if focused {
+        (p.accent, 0.14, 0.20)
+    } else {
+        (if p.dark { 0xffffff } else { p.ink }, 0.05, 0.09)
+    };
+    let resting = mix(tone, p.card, rest);
+    [resting, mix(tone, resting, hover)]
+}
+
+/// What a host dot sits on in a pinned toolbar pill, as Rune paints it. The pill sits in the
+/// tab track's chip, over the ground in the toolbar's row or the popover when it floats; for
+/// each, the track, the hovered pill, the active pill and the active pill hovered (its 9%
+/// hover overlay over its own 11% fill).
+pub fn pinned_pill_surfaces() -> [u32; 8] {
+    let p = palette();
+    let overlay = if p.dark { 0xffffff } else { p.ink };
+    let mut surfaces = [0; 8];
+    for (i, under) in [p.ground, p.popover].into_iter().enumerate() {
+        let track = p
+            .surface_raised
+            .unwrap_or_else(|| mix(overlay, under, 0.055));
+        let active = mix(overlay, track, 0.11);
+        surfaces[i * 4..i * 4 + 4].copy_from_slice(&[
+            track,
+            mix(overlay, track, 0.09),
+            active,
+            mix(overlay, active, 0.09),
+        ]);
+    }
+    surfaces
+}
+
+/// The outline of a workspace drop zone: the accent where it keeps 3:1 on everything the
+/// zone is drawn over (a slot's card, its own 12% accent fill, the window's ground), ink
+/// where it does not.
+pub fn drop_cue_border() -> u32 {
+    use rex_rune::color::{contrast, over};
+    let p = palette();
+    let surfaces = [p.card, over(p.accent, p.card, 0.12), p.ground];
+    if surfaces.iter().all(|&s| contrast(p.accent, s) >= 3.) {
+        p.accent
+    } else {
+        p.ink
+    }
+}
+
+/// What a host dot sits on in a popup list row: the popover, and the selection's tint.
+pub fn list_row_surfaces() -> [u32; 2] {
+    let p = palette();
+    [p.popover, mix(p.accent, p.popover, selection(false).0.a)]
+}
+
 /// The canvas and accent preview shared by the picker and its Settings control.
 pub fn swatch(p: &PaletteSpec) -> El {
     rune::row()
@@ -635,6 +710,15 @@ icon!(
     r#"path d="m11.5 8.5 4-4""#,
     r#"path d="M8.5 15.5v-4h-4""#,
     r#"path d="m8.5 11.5-4 4""#
+);
+// Two workspace slots trading places: an arrow each way.
+icon!(
+    SWAP_SLOTS,
+    "rex-swap-slots",
+    r#"path d="M4.5 7.5h11""#,
+    r#"path d="m12.5 4.5 3 3-3 3""#,
+    r#"path d="M15.5 12.5h-11""#,
+    r#"path d="m7.5 9.5-3 3 3 3""#
 );
 icon!(MINUS, "rex-minus", r#"path d="M6 10h8""#);
 // A popup button's badge: the value opens a list.
@@ -855,6 +939,74 @@ mod tests {
             for (word, color) in [("warning", p.warning), ("danger", p.danger)] {
                 for surface in [p.card, p.popover] {
                     assert!(contrast(color, surface) >= 3., "{name}: {word}");
+                }
+            }
+            // A workspace drop zone's outline stands clear of the slot card under it and of
+            // its own 12% accent fill.
+            for surface in [p.card, over(p.accent, p.card, 0.12), p.ground] {
+                assert!(
+                    contrast(drop_cue_border(), surface) >= 3.,
+                    "{name}: drop cue border on {surface:06x}"
+                );
+            }
+            let raised = p.surface_raised.unwrap_or(p.ground);
+            // Rune paints a hover overlay over the element's own fill (`.hover`), so the
+            // focused picker under the pointer is 20% accent over 14% accent over the card.
+            let resting = mix(p.accent, p.card, 0.14);
+            let focused = [resting, mix(p.accent, resting, 0.20)];
+            assert_eq!(
+                slot_picker_surfaces(true),
+                focused,
+                "{name}: focused picker"
+            );
+            let tone = if p.dark { 0xffffff } else { p.ink };
+            let track = p
+                .surface_raised
+                .unwrap_or_else(|| mix(tone, p.ground, 0.055));
+            let active = mix(tone, track, 0.11);
+            assert_eq!(
+                pinned_pill_surfaces()[..4],
+                [
+                    track,
+                    mix(tone, track, 0.09),
+                    active,
+                    mix(tone, active, 0.09)
+                ],
+                "{name}: pinned pill in the toolbar's row"
+            );
+            let groups: [(&str, Vec<u32>); 6] = [
+                ("base", vec![p.card, p.popover, raised]),
+                ("focused slot picker", focused.to_vec()),
+                ("slot picker", slot_picker_surfaces(false).to_vec()),
+                ("pinned pill", pinned_pill_surfaces().to_vec()),
+                ("list row", list_row_surfaces().to_vec()),
+                (
+                    "every surface",
+                    [p.card, p.popover, raised]
+                        .into_iter()
+                        .chain(focused)
+                        .chain(slot_picker_surfaces(false))
+                        .chain(pinned_pill_surfaces())
+                        .chain(list_row_surfaces())
+                        .collect(),
+                ),
+            ];
+            for i in 0..64 {
+                let endpoint = format!("ssh://host-{i}");
+                for surface in [p.card, p.popover, raised] {
+                    assert!(
+                        contrast(host_dot_color_on(&endpoint, &[surface]), surface) >= 3.,
+                        "{name}: host dot for {endpoint}"
+                    );
+                }
+                for (group, surfaces) in &groups {
+                    let dot = host_dot_color_on(&endpoint, surfaces);
+                    for &surface in surfaces {
+                        assert!(
+                            contrast(dot, surface) >= 3.,
+                            "{name}: host dot for {endpoint} on the {group} ({surface:06x})"
+                        );
+                    }
                 }
             }
             let gap = (hue(p.warning) - hue(p.danger)).abs();

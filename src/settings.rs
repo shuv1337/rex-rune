@@ -1,3 +1,4 @@
+pub mod experimental;
 pub mod interface;
 pub mod recent_paths;
 pub mod recorded;
@@ -5,12 +6,13 @@ pub mod shortcuts;
 pub mod ssh;
 pub mod terminal;
 pub mod typography;
+pub mod workspaces;
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     fs::OpenOptions,
     io::Write,
     path::{Path, PathBuf},
@@ -53,6 +55,18 @@ pub struct MutedTab {
     pub session: String,
     /// The Rex window id, unique on its server.
     pub window: String,
+}
+
+pub const MAX_PINNED_TABS: usize = 9;
+
+/// A local shortcut to a whole Rex tab, even when it lives on another host.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedTab {
+    pub endpoint: String,
+    pub session: String,
+    pub window: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
 }
 
 /// The window corner in-app notices stack in.
@@ -409,6 +423,24 @@ pub struct Settings {
     /// Tabs muted from their menu, until unmuted or closed.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub muted_tabs: Vec<MutedTab>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_tabs: Vec<PinnedTab>,
+    #[serde(skip_serializing_if = "experimental::ExperimentalConfig::is_default")]
+    pub experimental: experimental::ExperimentalConfig,
+    /// Named multi-server workspaces, in the sidebar's order. Kept while the preview is off.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "workspaces::lenient"
+    )]
+    pub workspaces: Vec<workspaces::SavedWorkspace>,
+    /// The workspace open when this window last saved, opened again at launch.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "workspaces::lenient_id"
+    )]
+    pub last_workspace: Option<String>,
     /// Recently pasted paths on this computer, newest first per saved host endpoint.
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     pub recent_paths: HashMap<String, Vec<recent_paths::RecentPath>>,
@@ -527,6 +559,10 @@ impl Default for Settings {
             generated_titles: false,
             prompt_cancel_cooldown: true,
             muted_tabs: Vec::new(),
+            pinned_tabs: Vec::new(),
+            experimental: experimental::ExperimentalConfig::default(),
+            workspaces: Vec::new(),
+            last_workspace: None,
             recent_paths: HashMap::new(),
             recorded_shortcuts: recorded::Recorded::default(),
             shortcut_file: shortcuts::Shortcuts::default(),
@@ -649,6 +685,21 @@ impl Settings {
         settings.pane_padding = settings.pane_padding.clamp(0., 32.);
         settings.interface.normalize();
         settings.normalize_recent_paths();
+        let mut seen = HashSet::new();
+        settings.pinned_tabs.retain(|p| {
+            !p.endpoint.trim().is_empty()
+                && !p.session.trim().is_empty()
+                && !p.window.trim().is_empty()
+                && settings.hosts.iter().any(|h| h.endpoint == p.endpoint)
+                && seen.insert((p.endpoint.clone(), p.session.clone(), p.window.clone()))
+        });
+        settings.pinned_tabs.truncate(MAX_PINNED_TABS);
+        let endpoints: HashSet<&str> = settings.hosts.iter().map(|h| h.endpoint.as_str()).collect();
+        workspaces::sanitize(
+            &mut settings.workspaces,
+            &mut settings.last_workspace,
+            &endpoints,
+        );
         settings.sidebar_width = settings.sidebar_width.clamp(200., 360.);
         settings.ui_scale = normalize_ui_scale(settings.ui_scale);
         // Import before the first save loses nivox's unknown keybindings field.
@@ -733,8 +784,8 @@ fn read_object(path: &Path) -> Result<Option<Map<String, Value>>> {
 type Identity = fn(&Value) -> Option<Value>;
 
 /// Lists merged item by item: `hosts` by endpoint, so another window's consent changes stay,
-/// and `muted_tabs` by endpoint and window, as `Workspace::tab_muted` matches them.
-const KEYED_LISTS: [(&str, Identity); 2] = [
+/// `muted_tabs` by endpoint and window, and `pinned_tabs` by their full target.
+const KEYED_LISTS: [(&str, Identity); 4] = [
     ("hosts", |host| {
         host.get("endpoint").filter(|e| e.is_string()).cloned()
     }),
@@ -742,18 +793,94 @@ const KEYED_LISTS: [(&str, Identity); 2] = [
         let field = |name| tab.get(name).filter(|v| v.is_string()).cloned();
         Some(Value::Array(vec![field("endpoint")?, field("window")?]))
     }),
+    ("pinned_tabs", pin_identity),
+    ("workspaces", workspaces::identity),
 ];
+
+fn pin_identity(tab: &Value) -> Option<Value> {
+    let field = |name| {
+        tab.get(name)
+            .filter(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+            .cloned()
+    };
+    Some(Value::Array(vec![
+        field("endpoint")?,
+        field("session")?,
+        field("window")?,
+    ]))
+}
+
+/// The endpoints of the file's hosts, or the default host's when it lists none.
+fn disk_endpoints(disk: &Map<String, Value>) -> HashSet<String> {
+    disk.get("hosts")
+        .and_then(Value::as_array)
+        .map(|hosts| {
+            hosts
+                .iter()
+                .filter_map(|host| host["endpoint"].as_str().map(str::to_owned))
+                .collect::<HashSet<_>>()
+        })
+        .unwrap_or_else(|| {
+            Settings::default()
+                .hosts
+                .into_iter()
+                .map(|h| h.endpoint)
+                .collect()
+        })
+}
+
+fn normalize_disk_workspaces(disk: &mut Map<String, Value>) {
+    if !disk.contains_key("workspaces") && !disk.contains_key("last_workspace") {
+        return;
+    }
+    let endpoints = disk_endpoints(disk);
+    let endpoints: HashSet<&str> = endpoints.iter().map(String::as_str).collect();
+    workspaces::normalize_disk(disk, &endpoints);
+}
+
+fn normalize_disk_pins(disk: &mut Map<String, Value>) {
+    if !disk.contains_key("pinned_tabs") {
+        return;
+    }
+    let endpoints = disk_endpoints(disk);
+    if let Some(Value::Array(pins)) = disk.get_mut("pinned_tabs") {
+        let mut seen = HashSet::new();
+        pins.retain(|p| {
+            pin_identity(p).is_some_and(|id| {
+                p["endpoint"]
+                    .as_str()
+                    .is_some_and(|endpoint| endpoints.contains(endpoint))
+                    && seen.insert(id)
+            })
+        });
+        pins.truncate(MAX_PINNED_TABS);
+        if pins.is_empty() {
+            disk.remove("pinned_tabs");
+        }
+    }
+}
 
 fn merge_settings(
     disk: &mut Map<String, Value>,
     base: &Map<String, Value>,
     next: &Map<String, Value>,
 ) -> Result<()> {
+    // Saved workspaces are held to their hosts only by a save that changes them, the last
+    // one open or the hosts; any other save leaves the file's copy exactly as it is.
+    let workspaces_touched = ["workspaces", "last_workspace", "hosts"]
+        .iter()
+        .any(|key| base.get(*key) != next.get(*key));
     let (mut base, mut next) = (base.clone(), next.clone());
     for (key, identity) in KEYED_LISTS {
         let (old, new) = (base.remove(key), next.remove(key));
         if old == new {
             continue;
+        }
+        if key == "pinned_tabs" {
+            normalize_disk_pins(disk);
+        }
+        if key == "workspaces" {
+            normalize_disk_workspaces(disk);
         }
         // `load` reads a file without hosts as the default local host.
         if key == "hosts"
@@ -778,6 +905,10 @@ fn merge_settings(
         }
     }
     merge_object(disk, &base, &next);
+    normalize_disk_pins(disk);
+    if workspaces_touched {
+        normalize_disk_workspaces(disk);
+    }
     // History off anywhere means none on disk, whoever turned it off and whatever a stale
     // window still holds.
     if disk
@@ -868,6 +999,34 @@ fn merge_list(
             .find_map(|(before, _)| merged.iter().position(|(seen, _)| seen == before))
             .map_or(0, |position| position + 1);
         merged.insert(at, (id.clone(), (*item).clone()));
+    }
+    // A list this window reordered (Move up and down) keeps its order for the items it had
+    // before and still has; where another window's additions sit stays theirs.
+    let reordered = |list: &[(Value, &Value)]| {
+        list.iter()
+            .filter(|(id, _)| find(&base, id).is_some() && find(&next, id).is_some())
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>()
+    };
+    let (before, after) = (reordered(&base), reordered(&next));
+    if before != after {
+        let places: Vec<usize> = merged
+            .iter()
+            .enumerate()
+            .filter(|(_, (id, _))| after.contains(id))
+            .map(|(place, _)| place)
+            .collect();
+        let mut moved: Vec<(Value, Value)> = Vec::new();
+        for id in &after {
+            if let Some(place) = merged.iter().position(|(seen, _)| seen == id) {
+                moved.push(merged[place].clone());
+            }
+        }
+        if moved.len() == places.len() {
+            for (place, item) in places.into_iter().zip(moved) {
+                merged[place] = item;
+            }
+        }
     }
     let merged: Vec<Value> = merged.into_iter().map(|(_, item)| item).collect();
     if merged.is_empty() {
@@ -2199,6 +2358,323 @@ mod tests {
             json!([{"endpoint": E1, "session": "work", "window": "kept", "future": true}]),
             "unmuting matches by endpoint and window, whatever else a newer client wrote"
         );
+    }
+
+    #[test]
+    fn pinned_tabs_omit_round_trip_and_normalize() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let mut settings = two_hosts();
+        settings.save(&path).unwrap();
+        assert!(on_disk(&path).get("pinned_tabs").is_none());
+        let pin = |endpoint: &str, session: &str, window: &str| PinnedTab {
+            endpoint: endpoint.into(),
+            session: session.into(),
+            window: window.into(),
+            label: String::new(),
+        };
+        let first = pin(E1, "work", "1");
+        settings.pinned_tabs = vec![
+            first.clone(),
+            first.clone(),
+            pin("ssh://missing", "work", "2"),
+            pin(E2, " ", "2"),
+            pin(E2, "work", ""),
+            pin("", "work", "2"),
+        ];
+        settings
+            .pinned_tabs
+            .extend((2..13).map(|i| pin(E2, "other", &i.to_string())));
+        settings.save(&path).unwrap();
+        let loaded = Settings::load(&path).unwrap();
+        assert_eq!(loaded.pinned_tabs.len(), 9);
+        assert_eq!(loaded.pinned_tabs[0], first);
+        assert_eq!(loaded.pinned_tabs[8].window, "9");
+        assert!(on_disk(&path)["pinned_tabs"][0].get("label").is_none());
+    }
+
+    #[test]
+    fn pinned_tabs_merge_add_remove_and_label_edits_by_full_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let pin = |endpoint: &str, session: &str, window: &str| PinnedTab {
+            endpoint: endpoint.into(),
+            session: session.into(),
+            window: window.into(),
+            label: "Initial".into(),
+        };
+        let old = pin(E1, "work", "shared");
+        let mut other = pin(E1, "different", "shared");
+        let remote = pin(E2, "work", "shared");
+        Settings {
+            pinned_tabs: vec![old.clone(), other.clone()],
+            ..two_hosts()
+        }
+        .save(&path)
+        .unwrap();
+        let mut a = Settings::load(&path).unwrap();
+        let mut b = Settings::load(&path).unwrap();
+        a.pinned_tabs.push(remote.clone());
+        a.save_merged(&path).unwrap();
+        b.pinned_tabs.remove(0);
+        other.label = "Renamed".into();
+        b.pinned_tabs[0] = other.clone();
+        b.save_merged(&path).unwrap();
+        assert_eq!(
+            Settings::load(&path).unwrap().pinned_tabs,
+            [other.clone(), remote]
+        );
+        a.hosts.retain(|host| host.endpoint != E2);
+        a.save_merged(&path).unwrap();
+        assert_eq!(Settings::load(&path).unwrap().pinned_tabs, [other]);
+    }
+
+    #[test]
+    fn pinned_tab_merge_preserves_unknown_fields_and_omits_the_last_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let settings = two_hosts();
+        settings.save(&path).unwrap();
+        let mut raw = on_disk(&path);
+        raw["pinned_tabs"] = json!([{
+            "endpoint": E1, "session": "work", "window": "tab",
+            "label": "Before", "future": {"keep": true},
+        }]);
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+
+        let mut window = Settings::load(&path).unwrap();
+        window.pinned_tabs[0].label = "After".into();
+        window.save_merged(&path).unwrap();
+        assert_eq!(
+            on_disk(&path)["pinned_tabs"],
+            json!([{
+                "endpoint": E1, "session": "work", "window": "tab",
+                "label": "After", "future": {"keep": true},
+            }])
+        );
+
+        window.pinned_tabs.clear();
+        window.save_merged(&path).unwrap();
+        assert!(on_disk(&path).get("pinned_tabs").is_none());
+    }
+
+    #[test]
+    fn experimental_multi_server_workspaces_defaults_off_omits_and_merges() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        assert!(!Settings::default().experimental.multi_server_workspaces);
+        two_hosts().save(&path).unwrap();
+        assert!(on_disk(&path).get("experimental").is_none());
+
+        let mut a = Settings::load(&path).unwrap();
+        a.experimental.multi_server_workspaces = true;
+        a.save_merged(&path).unwrap();
+        assert_eq!(
+            on_disk(&path)["experimental"],
+            json!({"multi_server_workspaces": true})
+        );
+        assert!(
+            Settings::load(&path)
+                .unwrap()
+                .experimental
+                .multi_server_workspaces
+        );
+
+        a.experimental.multi_server_workspaces = false;
+        a.save_merged(&path).unwrap();
+        assert!(on_disk(&path).get("experimental").is_none());
+
+        let mut raw = on_disk(&path);
+        raw["experimental"] = json!({"from_the_future": 1});
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let mut b = Settings::load(&path).unwrap();
+        b.experimental.multi_server_workspaces = true;
+        b.save_merged(&path).unwrap();
+        assert_eq!(
+            on_disk(&path)["experimental"],
+            json!({"from_the_future": 1, "multi_server_workspaces": true})
+        );
+        b.experimental.multi_server_workspaces = false;
+        b.save_merged(&path).unwrap();
+        assert_eq!(
+            on_disk(&path)["experimental"],
+            json!({"from_the_future": 1})
+        );
+    }
+
+    fn named(id: &str, name: &str, layout: Option<Value>) -> workspaces::SavedWorkspace {
+        serde_json::from_value(json!({"id": id, "name": name, "layout": layout})).unwrap()
+    }
+
+    #[test]
+    fn workspaces_omit_round_trip_and_survive_hand_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let mut settings = two_hosts();
+        settings.save(&path).unwrap();
+        let raw = on_disk(&path);
+        assert!(raw.get("workspaces").is_none() && raw.get("last_workspace").is_none());
+        settings.workspaces = vec![named(
+            "a",
+            "Build",
+            Some(json!({"split":"right","ratio":0.25,
+                "first":{"endpoint":E1,"session":"s","window":"w","label":"S"},
+                "second":{"endpoint":E2,"session":"t"}})),
+        )];
+        settings.last_workspace = Some("a".into());
+        settings.save(&path).unwrap();
+        let loaded = Settings::load(&path).unwrap();
+        assert_eq!(loaded.workspaces, settings.workspaces);
+        assert_eq!(loaded.last_workspace.as_deref(), Some("a"));
+        assert_eq!(
+            on_disk(&path)["workspaces"][0]["layout"]["second"],
+            json!({"endpoint":E2,"session":"t"})
+        );
+
+        // Nothing a hand edit or another version writes there stops the file loading.
+        for (workspaces, last) in [
+            (json!("nonsense"), json!(7)),
+            (
+                json!([1, {"name":"no id"}, {"id":"b","name":"B","layout":"x"}]),
+                json!("b"),
+            ),
+        ] {
+            let mut raw = on_disk(&path);
+            raw["workspaces"] = workspaces;
+            raw["last_workspace"] = last;
+            std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+            let loaded = Settings::load(&path).unwrap();
+            assert!(
+                loaded
+                    .workspaces
+                    .iter()
+                    .all(|ws| ws.id == "b" && ws.layout.is_none())
+            );
+            assert_eq!(
+                loaded.last_workspace.is_some(),
+                !loaded.workspaces.is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn workspaces_merge_by_id_across_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let one = json!({"endpoint":E1,"session":"s"});
+        let two = json!({"split":"down","ratio":0.5,"first":{"endpoint":E1,"session":"s"},
+            "second":{"endpoint":E2,"session":"t"}});
+        Settings {
+            workspaces: vec![
+                named("a", "Alpha", Some(one.clone())),
+                named("b", "Beta", None),
+            ],
+            ..two_hosts()
+        }
+        .save(&path)
+        .unwrap();
+        let mut a = Settings::load(&path).unwrap();
+        let mut b = Settings::load(&path).unwrap();
+        // A renames Alpha and adds Gamma; B changes Alpha's layout and deletes Beta.
+        a.workspaces[0].name = "Renamed".into();
+        a.workspaces.push(named("c", "Gamma", None));
+        a.last_workspace = Some("c".into());
+        a.save_merged(&path).unwrap();
+        b.workspaces[0].layout = serde_json::from_value(two.clone()).unwrap();
+        b.workspaces.remove(1);
+        b.save_merged(&path).unwrap();
+        let merged = Settings::load(&path).unwrap();
+        assert_eq!(
+            merged
+                .workspaces
+                .iter()
+                .map(|ws| (ws.id.as_str(), ws.name.as_str(), ws.slot_count()))
+                .collect::<Vec<_>>(),
+            [("a", "Renamed", 2), ("c", "Gamma", 0)]
+        );
+        assert_eq!(merged.last_workspace.as_deref(), Some("c"));
+
+        // A still holds Beta in memory, unchanged since its save: it does not come back.
+        a.save_merged(&path).unwrap();
+        assert_eq!(Settings::load(&path).unwrap().workspaces.len(), 2);
+
+        // A deletes Gamma; its stale last_workspace goes with it.
+        a.workspaces.retain(|ws| ws.id != "c");
+        a.save_merged(&path).unwrap();
+        let raw = on_disk(&path);
+        assert!(raw.get("last_workspace").is_none());
+        assert_eq!(raw["workspaces"][0]["layout"], two);
+
+        // Removing a host drops its slots from every saved workspace.
+        a.hosts.retain(|host| host.endpoint != E2);
+        a.save_merged(&path).unwrap();
+        assert_eq!(on_disk(&path)["workspaces"][0]["layout"], one);
+    }
+
+    #[test]
+    fn a_moved_workspace_keeps_its_place_beside_other_windows_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        Settings {
+            workspaces: vec![
+                named("a", "A", None),
+                named("b", "B", None),
+                named("c", "C", None),
+            ],
+            ..two_hosts()
+        }
+        .save(&path)
+        .unwrap();
+        let mut a = Settings::load(&path).unwrap();
+        let mut b = Settings::load(&path).unwrap();
+        // Window B renames A, deletes C and adds D.
+        b.workspaces[0].name = "Renamed".into();
+        b.workspaces.retain(|ws| ws.id != "c");
+        b.workspaces.push(named("d", "D", None));
+        b.save_merged(&path).unwrap();
+        // Window A moves B above A, as Move up does.
+        a.workspaces.swap(0, 1);
+        a.save_merged(&path).unwrap();
+        let ids = |s: &Settings| {
+            s.workspaces
+                .iter()
+                .map(|ws| (ws.id.clone(), ws.name.clone()))
+                .collect::<Vec<_>>()
+        };
+        let merged = Settings::load(&path).unwrap();
+        assert_eq!(
+            ids(&merged),
+            [("b", "B"), ("a", "Renamed"), ("d", "D")].map(|(i, n)| (i.into(), n.into()))
+        );
+        // An unrelated save in either window keeps that order.
+        b.sidebar_width = 300.;
+        b.save_merged(&path).unwrap();
+        a.sidebar_width = 250.;
+        a.save_merged(&path).unwrap();
+        assert_eq!(ids(&Settings::load(&path).unwrap()), ids(&merged));
+    }
+
+    #[test]
+    fn an_unrelated_save_leaves_the_files_workspaces_exactly_as_they_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        two_hosts().save(&path).unwrap();
+        let mut raw = on_disk(&path);
+        // A future version's nested field, and a last workspace this one would drop.
+        raw["workspaces"] = json!([{"id":"w","name":"W","future":{"x":1},
+            "layout":{"split":"right","ratio":0.5,"tilt":3,
+                "first":{"endpoint":E1,"session":"s","glow":true},
+                "second":{"endpoint":"ssh://gone","session":"t"}}}]);
+        raw["last_workspace"] = json!("w");
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let mut settings = Settings::load(&path).unwrap();
+        assert!(!settings.experimental.multi_server_workspaces);
+        settings.sidebar_width = 300.;
+        settings.save_merged(&path).unwrap();
+        let after = on_disk(&path);
+        assert_eq!(after["workspaces"], raw["workspaces"]);
+        assert_eq!(after["last_workspace"], raw["last_workspace"]);
+        assert_eq!(after["sidebar_width"], json!(300.0));
     }
 
     #[test]

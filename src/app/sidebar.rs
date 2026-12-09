@@ -127,10 +127,232 @@ fn host_header(s: &Workspace, index: usize) -> El {
         .child(plus)
 }
 
+/// The sidebar's Workspaces header: its glyph and caps, and New workspace.
+fn workspaces_header() -> El {
+    row()
+        .key("workspaces-header")
+        .h(HOST_ROW)
+        .pl(2.)
+        .pr(1.)
+        .gap(4.)
+        .center_y()
+        .child(
+            el().size(18., 22.)
+                .center()
+                .child(glyph(&SPLIT_RIGHT, 13., rgb(muted_on_rail()))),
+        )
+        .child(
+            text("Workspaces")
+                .font(label_caps())
+                .text_case(rune::TextCase::Uppercase)
+                .color(rgb(muted_on_rail()))
+                .truncate()
+                .grow(1.)
+                .shrink(),
+        )
+        .child(
+            el().key("workspace-new")
+                .role("button")
+                .label("New workspace")
+                .help("New workspace")
+                .size(22., 22.)
+                .center()
+                .radius(6.)
+                .hover(tint(0.06))
+                .press(tint(0.1))
+                .cursor(Cursor::Pointer)
+                .preserve_focus_on_press(true)
+                .tab_index(-1)
+                .on_press(|s: &mut Workspace, tx: &mut Tx| {
+                    s.new_workspace(tx);
+                    tx.blur();
+                })
+                .child(glyph(&PLUS, 13., rgb(muted_on_rail()))),
+        )
+}
+
+/// With no workspaces yet, the way to make one, as a host with no sessions offers one.
+fn new_workspace_row() -> El {
+    row()
+        .key("workspace-new-row")
+        .role("button")
+        .label("New workspace")
+        .h(SESSION_ROW)
+        .px(10.)
+        .gap(10.)
+        .center_y()
+        .radius(8.)
+        .continuous_corners()
+        .fill(tint(0.04))
+        .box_shadow(inset(1., rune::Color::WHITE.alpha(0.06)))
+        .hover(tint(0.08))
+        .press(tint(0.12))
+        .cursor(Cursor::Pointer)
+        .preserve_focus_on_press(true)
+        .tab_index(-1)
+        .on_press(|s: &mut Workspace, tx: &mut Tx| {
+            s.new_workspace(tx);
+            tx.blur();
+        })
+        .child(glyph(&PLUS, 14., rgb(accent())))
+        .child(
+            text("New workspace")
+                .font(medium(12.5))
+                .color(rgb(accent()))
+                .truncate(),
+        )
+}
+
+/// How many slots of workspace `ws` show something: the open one as it is now.
+fn workspace_slots(s: &Workspace, ws: &rex_rune::settings::workspaces::SavedWorkspace) -> usize {
+    if s.slots.workspace_id() == Some(ws.id.as_str()) {
+        s.slots
+            .leaves
+            .iter()
+            .filter(|slot| slot.session.is_some() || slot.saved.is_some())
+            .count()
+    } else {
+        ws.slot_count()
+    }
+}
+
+fn workspace_row(s: &Workspace, ws: &rex_rune::settings::workspaces::SavedWorkspace) -> El {
+    use super::{panel::PanelKind, slots::WorkspaceAction};
+    let open = s.slots.workspace_id() == Some(ws.id.as_str());
+    let count = workspace_slots(s, ws);
+    let targeted = s.panel.as_ref().is_some_and(|p| match &p.kind {
+        PanelKind::WorkspaceRow(id) | PanelKind::DeleteWorkspace(id) => *id == ws.id,
+        PanelKind::Form(super::panel::Form::RenameWorkspace(id)) => *id == ws.id,
+        _ => false,
+    });
+    let (go, rename, menu) = (ws.id.clone(), ws.id.clone(), ws.id.clone());
+    let mut e = row()
+        .key(format!("workspace-row:{}", ws.id))
+        .role("button")
+        .label(if open {
+            format!("{} (current)", ws.name)
+        } else {
+            ws.name.clone()
+        })
+        .h(SESSION_ROW)
+        .px(10.)
+        .gap(10.)
+        .center_y()
+        .radius(8.)
+        .continuous_corners()
+        .cursor(Cursor::Pointer)
+        .preserve_focus_on_press(true)
+        .on_press(move |s: &mut Workspace, tx: &mut Tx| {
+            s.perform(Intent::WorkspaceRow(go.clone(), WorkspaceAction::Open), tx);
+            tx.blur();
+        })
+        .on_double_press(move |s: &mut Workspace, tx: &mut Tx| {
+            s.perform(
+                Intent::WorkspaceRow(rename.clone(), WorkspaceAction::Rename),
+                tx,
+            );
+        })
+        .on_secondary_press(move |s: &mut Workspace, p, _| {
+            s.open_workspace_row_menu(&menu, (p.x, p.y))
+        });
+    if open {
+        e = e.child(current_fill());
+    } else {
+        e = e.hover(tint(0.05));
+    }
+    e = e
+        .child(glyph(
+            &SPLIT_RIGHT,
+            14.,
+            rgb(if open { ink() } else { muted_on_rail() }),
+        ))
+        .child(
+            text(ws.name.clone())
+                .font(if open { medium(13.) } else { ui(13.) })
+                .color(rgb(if open { ink() } else { muted_on_rail() }))
+                .truncate()
+                .help_when_truncated(ws.name.clone())
+                .grow(1.)
+                .shrink(),
+        );
+    if count > 0 {
+        e = e.child(
+            text(count.to_string())
+                .key(format!("workspace-count:{}", ws.id))
+                .label(super::slots::workspaces::slot_count_words(count).to_lowercase())
+                .font(medium(10.5))
+                .color(rgb(muted_on_rail())),
+        );
+    }
+    if targeted {
+        e = e.child(
+            el().key(format!("workspace-target:{}", ws.id))
+                .pin(Some(0.), Some(0.), Some(0.), Some(0.))
+                .radius(8.)
+                .continuous_corners()
+                .border(1.5, rgb(accent()))
+                .inert()
+                .motion(STILL),
+        );
+    }
+    e
+}
+
+/// The raised fill of the row on screen, which moves from row to row.
+fn current_fill() -> El {
+    el().pin(Some(0.), Some(0.), Some(0.), Some(0.))
+        .radius(8.)
+        .continuous_corners()
+        .fill(
+            palette()
+                .surface_raised
+                .map_or_else(|| tint(0.1), |c| rgb(mix(accent(), c, 0.045))),
+        )
+        .border(1., palette().border_strong.map_or_else(|| tint(0.12), rgb))
+        .matched("sb-current")
+        .transition(no_presence())
+        .motion(SNAPPY)
+}
+
+/// The Workspaces group at the top of the list, with the height it adds.
+fn workspaces_group(s: &Workspace) -> (El, f32) {
+    let mut group = col()
+        .key("group:workspaces")
+        .gap(2.)
+        .child(workspaces_header());
+    let mut height = HOST_ROW;
+    if s.settings.workspaces.is_empty() {
+        group = group.child(new_workspace_row());
+        height += SESSION_ROW + 2.;
+    }
+    for ws in &s.settings.workspaces {
+        group = group.child(workspace_row(s, ws));
+        height += SESSION_ROW + 2.;
+    }
+    let group = group.pb(GROUP_GAP).child(
+        el().key("workspaces-separator")
+            .h(1.)
+            .mx(4.)
+            .mt(GROUP_GAP - 2.)
+            .fill(tint(0.07))
+            .inert(),
+    );
+    // The group's own gap of 2 sits before the separator, which starts GROUP_GAP - 2 below.
+    (group, height + 2. * GROUP_GAP + 1.)
+}
+
 fn session_row(s: &Workspace, index: usize, id: &str, label: &str) -> El {
     use super::drag::{self, Cue, Item};
     let host = &s.hosts[index];
-    let selected = index == s.active && host.model.selected.as_deref() == Some(id);
+    // In a workspace, the workspace is what is on screen; a session one of its slots shows
+    // is named in ink.
+    let selected =
+        !s.slots.in_workspace() && index == s.active && host.model.selected.as_deref() == Some(id);
+    let in_slot = s.slots.in_workspace()
+        && s.slots
+            .leaves
+            .iter()
+            .any(|slot| slot.host == host.id && slot.session.as_deref() == Some(id));
     // A count earns its place only when it says something: a session has one tab unless
     // told otherwise.
     let count = host
@@ -168,6 +390,7 @@ fn session_row(s: &Workspace, index: usize, id: &str, label: &str) -> El {
         .cursor(Cursor::Pointer)
         .preserve_focus_on_press(true)
         .on_press(move |s: &mut Workspace, tx: &mut Tx| {
+            s.leave_for_server(tx);
             s.select(index, target.clone(), tx);
             tx.blur();
         })
@@ -175,20 +398,7 @@ fn session_row(s: &Workspace, index: usize, id: &str, label: &str) -> El {
             s.session_menu(index, menu_id.clone(), (p.x, p.y))
         });
     if selected && !s.settings.vertical_tabs {
-        e = e.child(
-            el().pin(Some(0.), Some(0.), Some(0.), Some(0.))
-                .radius(8.)
-                .continuous_corners()
-                .fill(
-                    palette()
-                        .surface_raised
-                        .map_or_else(|| tint(0.1), |c| rgb(mix(accent(), c, 0.045))),
-                )
-                .border(1., palette().border_strong.map_or_else(|| tint(0.12), rgb))
-                .matched("sb-current")
-                .transition(no_presence())
-                .motion(SNAPPY),
-        );
+        e = e.child(current_fill());
     } else {
         e = e.hover(tint(0.05));
     }
@@ -207,7 +417,7 @@ fn session_row(s: &Workspace, index: usize, id: &str, label: &str) -> El {
                 } else {
                     ui(13.)
                 })
-                .color(rgb(if selected && !s.settings.vertical_tabs {
+                .color(rgb(if selected && !s.settings.vertical_tabs || in_slot {
                     ink()
                 } else {
                     muted_on_rail()
@@ -280,9 +490,21 @@ fn window_row(
         return el();
     };
     let model = &s.hosts[index].model;
-    let active = index == s.active
+    let host_id = s.hosts[index].id;
+    // In a workspace no tab row is the one on screen; those its slots show are in ink.
+    let active = !s.slots.in_workspace()
+        && index == s.active
         && model.selected.as_deref() == Some(session)
         && model.is_active_window(session, id);
+    let in_slot = s.slots.in_workspace()
+        && s.slots.leaves.iter().any(|slot| {
+            slot.host == host_id
+                && slot.session.as_deref() == Some(session)
+                && s.slot_ctx(Some(slot.id))
+                    .and_then(|cx| cx.window)
+                    .and_then(|w| w.window_id.as_deref())
+                    == Some(id)
+        });
     let activity = tab_activity(model, tab);
     let label = tab_name(model, tab, s.generated_titles());
     let (target_session, target_window) = (session.to_owned(), id.to_owned());
@@ -329,6 +551,7 @@ fn window_row(
                     s.perform(Intent::Window(target, TabAction::Close), tx);
                 }
             } else {
+                s.leave_for_server(tx);
                 s.select_window(index, target_session.clone(), target_window.clone(), tx);
                 tx.blur();
             }
@@ -364,7 +587,11 @@ fn window_row(
         text(label)
             .key(format!("sidebar-tab-name:{index}:{session}:{id}"))
             .font(if active { medium(12.5) } else { ui(12.5) })
-            .color(rgb(if active { ink() } else { muted_on_rail() }))
+            .color(rgb(if active || in_slot {
+                ink()
+            } else {
+                muted_on_rail()
+            }))
             .truncate()
             .grow(1.)
             .min_w(0.),
@@ -552,6 +779,11 @@ pub fn sidebar(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
     let mut list = col().key("sidebar-content").px(8.);
     let mut hidden = 0;
     let mut height = 0.;
+    if s.multi_server_enabled() {
+        let (group, tall) = workspaces_group(s);
+        list = list.child(group);
+        height += tall;
+    }
     for (index, host) in s.hosts.iter().enumerate() {
         if !s.host_visible_in_sidebar(index) {
             hidden += 1;

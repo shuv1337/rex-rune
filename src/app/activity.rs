@@ -318,6 +318,19 @@ fn finished(before: ProgramState, now: ProgramState) -> bool {
 impl Workspace {
     /// The tab this window shows, whether or not the window has focus.
     pub fn tab_in_front(&self, index: usize, session: &str, window: &str) -> bool {
+        if self.slots.in_workspace() {
+            return self
+                .slots
+                .leaves
+                .iter()
+                .filter_map(|s| self.slot_ctx(Some(s.id)))
+                .any(|cx| {
+                    cx.host == index
+                        && cx.model.connected
+                        && cx.session == Some(session)
+                        && cx.window.and_then(|w| w.window_id.as_deref()) == Some(window)
+                });
+        }
         let model = &self.hosts[index].model;
         index == self.active
             && model.selected.as_deref() == Some(session)

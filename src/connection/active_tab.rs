@@ -53,9 +53,14 @@ impl HostModel {
             .or(view.windows.first())
     }
 
-    /// The tab this client shows in the selected session.
+    /// The tab this client shows in the selected session: the foreground workspace slot's
+    /// own tab while one is set, else this client's tab there.
     pub fn window(&self) -> Option<&session::Window> {
-        self.window_of(self.selected.as_deref()?)
+        let session = self.selected.as_deref()?;
+        self.foreground_window
+            .as_deref()
+            .and_then(|id| self.window_in(session, Some(id)))
+            .or_else(|| self.window_of(session))
     }
 
     /// Whether `window` is the tab this client shows in `session`.

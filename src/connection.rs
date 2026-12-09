@@ -387,12 +387,32 @@ pub const ACTION_NOT_ALIGNED: &str =
 /// What the person is told when the server took a stop request.
 const STOP_ACCEPTED: &str = "Server stop accepted. Rex Rune will not start it again.";
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct VisibleWindow {
+    pub session: String,
+    /// None follows the session's active window.
+    pub window: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Visible {
+    Hidden,
+    Selected,
+    /// Exact windows in workspace slots, foreground first for this host.
+    Windows(Vec<VisibleWindow>),
+}
+
 #[derive(Clone, Default)]
 pub struct HostModel {
     pub rtt: Arc<Rtt>,
     /// Setup problems from the last read-only SSH lookup.
     pub ssh_problem: Option<crate::ssh::Problem>,
     pub visible: bool,
+    pub visible_windows: Vec<VisibleWindow>,
+    /// The selection from before workspace slots took over this host, which mirror the
+    /// foreground slot into `selected`. Some while `visible_windows` is in use.
+    pub pre_split_selected: Option<Option<String>>,
+    pub foreground_window: Option<String>,
     pub connected: bool,
     pub status: String,
     pub notice: Option<String>,
@@ -457,6 +477,8 @@ pub struct HostModel {
     pub bells: Vec<(String, String)>,
     /// Latest terminal-initiated copy, consumed once by the foreground UI.
     pub clipboard: Option<clipboard::ClipboardCopy>,
+    #[doc(hidden)]
+    pub clipboard_background: bool,
     /// Bumped whenever `activity` is dropped wholesale (on reconnect), so the UI starts its
     /// before-and-after comparison over instead of reading the gap as programs finishing.
     pub activity_epoch: u64,
@@ -650,6 +672,60 @@ impl HostModel {
     pub fn view(&self) -> Option<&session::ViewResponse> {
         self.views.get(self.selected.as_ref()?)
     }
+
+    /// `window` in `session`, or with none the tab this client shows there.
+    pub fn window_in(&self, session: &str, window: Option<&str>) -> Option<&session::Window> {
+        let Some(id) = window else {
+            return self.window_of(session);
+        };
+        self.views
+            .get(session)?
+            .windows
+            .iter()
+            .find(|w| w.window_id.as_deref() == Some(id))
+    }
+
+    /// What a worker does to its model on a `Visibility` or `VisibleWindows` command, for the
+    /// app's tests to stand in for one.
+    #[doc(hidden)]
+    pub fn store_visibility(&mut self, visible: Visible) {
+        store_visibility(self, visible);
+    }
+
+    fn visible_targets(&self) -> Vec<(&str, &session::Window)> {
+        if !self.visible {
+            return Vec::new();
+        }
+        if self.visible_windows.is_empty() {
+            return self
+                .selected
+                .as_deref()
+                .zip(self.window())
+                .into_iter()
+                .collect();
+        }
+        self.visible_windows
+            .iter()
+            .filter_map(|target| {
+                let session = target.session.as_str();
+                self.window_in(session, target.window.as_deref())
+                    .map(|window| (session, window))
+            })
+            .collect()
+    }
+
+    pub fn block_on_screen(&self, session: &str, block: &str) -> bool {
+        self.visible_targets().into_iter().any(|(id, window)| {
+            id == session
+                && window.layers.iter().any(|layer| {
+                    layer
+                        .blocks
+                        .iter()
+                        .any(|b| b.block_id.as_deref() == Some(block))
+                        && crate::layout::block_visible(window, layer, block)
+                })
+        })
+    }
     pub fn focused(&self) -> Option<&str> {
         self.window()?.focused_block_id.as_deref()
     }
@@ -728,6 +804,21 @@ impl HumanClose {
             Self::Pane => "block.close",
             Self::Tab => "session.close_window",
             Self::Session => "session.destroy",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnMode {
+    Take,
+    Request,
+}
+
+impl OwnMode {
+    fn wire(self) -> &'static str {
+        match self {
+            Self::Take => "take",
+            Self::Request => "request",
         }
     }
 }
@@ -819,11 +910,15 @@ pub enum HostCommand {
         request: Box<rexrs::api::client::Action>,
     },
     Visibility(bool),
+    VisibleWindows(Visible),
+    /// False for a visible host whose slot does not have workspace focus.
+    ClipboardFocus(bool),
     /// Take size ownership of these blocks, as the native Rex clients do when they attach or
     /// come forward. Failures are silent: another client may have closed a block meanwhile.
     Claim {
         session: String,
         blocks: Vec<String>,
+        mode: OwnMode,
     },
     Select(String),
     /// Read the session list and the selected session's layout again, on request. Read-only:
@@ -931,6 +1026,11 @@ struct PendingTicket {
 
 #[derive(Default)]
 struct ControlState {
+    slot_attach_failed: HashSet<String>,
+    /// Back to one view after slots on this connection: the selection restored from before
+    /// the split may never have been attached (a reconnect while split attaches none), so
+    /// it is attached once the host is visible. Cleared by that attempt or a Select.
+    attach_restored_selection: bool,
     // Earliest possible arrival of events buffered during the preceding busy step.
     performs_since: Option<Instant>,
     prompts_enabled: bool,
@@ -1704,8 +1804,18 @@ async fn refresh_for_event(
     sweep: &mut status_sweep::Reader,
     id: &str,
 ) -> Result<()> {
-    if control.welcome().api_revision >= FOCUS_HISTORY_MIN_API_REVISION
-        && state.attached.contains(id)
+    let slot = shared
+        .model
+        .lock()
+        .expect("host model")
+        .visible_windows
+        .iter()
+        .any(|w| w.session == id);
+    if slot && !state.attached.contains(id) {
+        return Ok(());
+    }
+    if state.attached.contains(id)
+        && (slot || control.welcome().api_revision >= FOCUS_HISTORY_MIN_API_REVISION)
     {
         refresh_background(control, shared, state, sweep, id).await
     } else {
@@ -1784,6 +1894,8 @@ fn reconcile(
     shared: &Shared,
     sender: &flume::Sender<HostCommand>,
     workers: &mut HashMap<String, PaneWorker>,
+    attached: &HashSet<String>,
+    prune_hidden: bool,
 ) {
     let model = shared.model.lock().expect("host model").clone();
     // A block can disappear while control is disconnected, or before its
@@ -1813,9 +1925,10 @@ fn reconcile(
         });
     }
     let mut visible = HashSet::new();
-    if model.visible
-        && let (Some(session_id), Some(window)) = (&model.selected, model.window())
-    {
+    for (session_id, window) in model.visible_targets() {
+        if !model.visible_windows.is_empty() && !attached.contains(session_id) {
+            continue;
+        }
         for layer in &window.layers {
             for block in &layer.blocks {
                 let Some(id) = &block.block_id else {
@@ -1834,7 +1947,7 @@ fn reconcile(
                 let state = Arc::new(Mutex::new(Model {
                     rtt: model.rtt.clone(),
                     status: "Restoring terminal…".into(),
-                    session: session_id.clone(),
+                    session: session_id.to_owned(),
                     block: id.clone(),
                     owner: block.owner.as_deref() == Some(&model.client_id),
                     control_connected: model.connected,
@@ -1843,7 +1956,11 @@ fn reconcile(
                 let (wake, receiver) = flume::bounded(1);
                 let connection = Connection {
                     model: state.clone(),
-                    commands: TerminalSender::new(sender.clone(), session_id.clone(), id.clone()),
+                    commands: TerminalSender::new(
+                        sender.clone(),
+                        session_id.to_owned(),
+                        id.clone(),
+                    ),
                     wake: receiver,
                 };
                 shared.update(|m| {
@@ -1857,7 +1974,7 @@ fn reconcile(
                 let (commands, data_commands) = flume::unbounded();
                 let task = tokio::task::spawn_local(run_data(
                     endpoint.to_owned(),
-                    session_id.clone(),
+                    session_id.to_owned(),
                     id.clone(),
                     sender.clone(),
                     data_commands,
@@ -1866,7 +1983,7 @@ fn reconcile(
                 workers.insert(
                     id.clone(),
                     PaneWorker {
-                        session: session_id.clone(),
+                        session: session_id.to_owned(),
                         commands,
                         task,
                         size: None,
@@ -1875,27 +1992,156 @@ fn reconcile(
             }
         }
     }
-    for (id, worker) in workers {
+    for (id, worker) in workers.iter() {
         let _ = worker
             .commands
             .send(DataCommand::Visible(visible.contains(id)));
+    }
+    if prune_hidden || !model.visible_windows.is_empty() {
+        retain_visible_workers(shared, workers, &visible);
+    }
+}
+
+fn retain_visible_workers(
+    shared: &Shared,
+    workers: &mut HashMap<String, PaneWorker>,
+    visible: &HashSet<String>,
+) {
+    let before = workers.len();
+    workers.retain(|id, _| visible.contains(id));
+    if workers.len() != before {
+        shared.update(|m| m.terminals.retain(|id, _| workers.contains_key(id)));
     }
 }
 
 /// A host switch publishes pending titles and updates pane workers without a control RPC.
 fn apply_visibility(
-    visible: bool,
+    visible: Visible,
     endpoint: &str,
     shared: &Shared,
     sender: &flume::Sender<HostCommand>,
     workers: &mut HashMap<String, PaneWorker>,
     state: &mut ControlState,
 ) {
-    shared.update(|m| m.visible = visible);
+    let prune_hidden = !shared
+        .model
+        .lock()
+        .expect("host model")
+        .visible_windows
+        .is_empty();
+    shared.update(|m| {
+        store_visibility(m, visible);
+        mirror_visible_foreground(m, state);
+        if prune_hidden && m.visible_windows.is_empty() {
+            state.attach_restored_selection = m
+                .selected
+                .as_deref()
+                .is_some_and(|id| !state.attached.contains(id));
+        } else if !m.visible_windows.is_empty() {
+            state.attach_restored_selection = false;
+        }
+    });
+    state.slot_attach_failed.retain(|id| {
+        shared
+            .model
+            .lock()
+            .expect("host model")
+            .visible_windows
+            .iter()
+            .any(|w| &w.session == id)
+    });
     ports::reconcile_selected(shared, state);
     program_resume::reconcile_selected(shared, state);
     state.prune(&shared.model.lock().expect("host model"));
-    reconcile(endpoint, shared, sender, workers);
+    reconcile(
+        endpoint,
+        shared,
+        sender,
+        workers,
+        &state.attached,
+        prune_hidden,
+    );
+}
+
+fn selected_visibility(visible: bool) -> Visible {
+    if visible {
+        Visible::Selected
+    } else {
+        Visible::Hidden
+    }
+}
+
+fn store_visibility(m: &mut HostModel, visible: Visible) {
+    let split = matches!(visible, Visible::Windows(_));
+    let was_split = !m.visible_windows.is_empty();
+    if split || was_split {
+        m.clipboard = None;
+    }
+    if split && !was_split {
+        m.pre_split_selected = Some(m.selected.clone());
+    } else if !split && let Some(saved) = m.pre_split_selected.take() {
+        let known = |id: &String| m.sessions.iter().any(|s| &s.session_id == id);
+        match visible {
+            // A background host goes back to the selection it had before the split, none
+            // included; a saved session that has gone leaves the mirrored one.
+            Visible::Hidden => match saved {
+                None => m.selected = None,
+                Some(session) if known(&session) => m.selected = Some(session),
+                Some(_) => {}
+            },
+            // The host left on screen keeps the focused slot's session, which the slots
+            // mirrored into `selected`: its streams stay and nothing flashes. Only a host
+            // with nothing usable selected falls back to the pre-split one.
+            _ => {
+                if !m.selected.as_ref().is_some_and(known) {
+                    m.selected = saved.filter(known);
+                }
+            }
+        }
+    }
+    m.visible = !matches!(visible, Visible::Hidden);
+    m.visible_windows = match visible {
+        Visible::Windows(windows) => windows,
+        _ => Vec::new(),
+    };
+    m.foreground_window = None;
+}
+
+fn mirror_visible_foreground(m: &mut HostModel, state: &ControlState) {
+    let Some(target) = m.visible_windows.first() else {
+        return;
+    };
+    if state.attached.contains(&target.session)
+        && m.sessions.iter().any(|s| s.session_id == target.session)
+    {
+        m.selected = Some(target.session.clone());
+        m.background_views.remove(&target.session);
+        m.foreground_window.clone_from(&target.window);
+    }
+}
+
+/// The next session a visible host shows but has not attached: a slot's, or after a
+/// reconnect while split, the one view's selection restored from before the split (the
+/// bootstrap attached no selection then). Hidden hosts attach nothing eagerly.
+fn next_slot_attach(m: &HostModel, state: &ControlState) -> Option<String> {
+    let wanted = |id: &&String| {
+        !state.attached.contains(*id)
+            && !state.slot_attach_failed.contains(*id)
+            && m.sessions.iter().any(|s| &s.session_id == *id)
+    };
+    if m.visible_windows.is_empty() {
+        return m
+            .selected
+            .as_ref()
+            .filter(|_| m.visible && state.attach_restored_selection)
+            .filter(wanted)
+            .cloned();
+    }
+    m.visible_windows
+        .iter()
+        .map(|w| &w.session)
+        .find(wanted)
+        .cloned()
 }
 
 fn view_blocks(view: &session::ViewResponse) -> impl Iterator<Item = String> + '_ {
@@ -2482,8 +2728,17 @@ async fn run_host(
             .await?;
             let identity = control.welcome().client.as_ref().context("Rex client identity")?;
             token = Some(identity.reconnect_token.clone());
-            let wanted = preferred.clone().or_else(|| shared.model.lock().expect("host model").selected.clone());
+            let (wanted, split_visibility) = {
+                let m = shared.model.lock().expect("host model");
+                (preferred.clone().or_else(|| m.selected.clone()), !m.visible_windows.is_empty())
+            };
             shared.update(|m| {
+                if split_visibility {
+                    for target in &m.visible_windows {
+                        m.views.remove(&target.session);
+                    }
+                    m.foreground_window = None;
+                }
                 m.connection_epoch += 1;
                 m.themes_unsupported = false;
                 m.performs.clear();
@@ -2526,12 +2781,13 @@ async fn run_host(
             let mut downloads = downloads::Downloads::default();
             let mut inputs = input::Queue::new(shared.model.lock().expect("host model").rtt.clone());
             let mut busy_since = Some(Instant::now());
-            let boot = bootstrap_request(
-                wanted.as_deref(),
-                create.is_some(),
-                workers.values().map(|w| w.session.clone()),
-                control.welcome().api_revision >= BOOTSTRAP_DATA_TICKETS_MIN_API_REVISION,
-            );
+            let bundle_tickets = control.welcome().api_revision >= BOOTSTRAP_DATA_TICKETS_MIN_API_REVISION;
+            let boot = if split_visibility {
+                // A slot can outlive a session. Bootstrap must succeed before we validate it.
+                bootstrap_request(None, true, std::iter::empty(), bundle_tickets)
+            } else {
+                bootstrap_request(wanted.as_deref(), create.is_some(), workers.values().map(|w| w.session.clone()), bundle_tickets)
+            };
             let started = Instant::now();
             shared.update(|m| m.protocol.bootstrap_requests += 1);
             let mut deferred_events = VecDeque::new();
@@ -2558,7 +2814,11 @@ async fn run_host(
             let selected = {
                 let model = shared.model.lock().expect("host model");
                 let wanted = preferred.clone().or(wanted);
-                select_session(&model.sessions, wanted.as_deref())
+                if split_visibility && preferred.is_none() {
+                    None
+                } else {
+                    select_session(&model.sessions, wanted.as_deref())
+                }
             };
             if selected.is_some() { preferred = None; }
             shared.update(|m| {
@@ -2570,7 +2830,8 @@ async fn run_host(
             let session_ids: HashSet<_> = shared.model.lock().expect("host model").sessions.iter().map(|s| s.session_id.clone()).collect();
             let stale: HashSet<_> = workers.values().filter(|w| !session_ids.contains(&w.session)).map(|w| w.session.clone()).collect();
             for id in stale { remove_session(shared, &mut workers, &mut state, &mut sweep, &id); }
-            let mut attached: HashSet<String> = workers.values().map(|w| w.session.clone()).collect();
+            let mut attached: HashSet<String> = workers.values()
+                .filter(|_| !split_visibility).map(|w| w.session.clone()).collect();
             if let Some(id) = &selected { attached.insert(id.clone()); }
             for id in attached {
                 if !state.view_seq.contains_key(&id) { attach(&mut control, shared, &mut state, &mut sweep, &id).await?; }
@@ -2605,13 +2866,13 @@ async fn run_host(
             state.prune(&shared.model.lock().expect("host model"));
             shared.update(|m| m.ssh_problem = None);
             shared.status("Connected", true);
-            reconcile(&endpoint, shared, &sender, &mut workers);
+            reconcile(&endpoint, shared, &sender, &mut workers, &state.attached, false);
             for (block, worker) in &workers {
                 if let Some((cols, rows, w, h)) = worker.size {
                     resize(&mut control, &worker.session, block, cols, rows, w, h).await?;
                 }
             }
-            reconcile(&endpoint, shared, &sender, &mut workers);
+            reconcile(&endpoint, shared, &sender, &mut workers, &state.attached, false);
             declare_themes(&mut control, shared, &mut state, &workers, theme.as_ref(), &mut deferred_events).await?;
             query_activity(&mut control, shared, &mut state, &mut deferred_events).await?;
             // Restore terminal sizes and state before a best-effort keymap can wait.
@@ -2661,11 +2922,46 @@ async fn run_host(
                         )
                         .await?;
                         state.prune(&shared.model.lock().expect("host model"));
-                        reconcile(&endpoint, shared, &sender, &mut workers);
+                        reconcile(&endpoint, shared, &sender, &mut workers, &state.attached, false);
                         metadata_due = true;
                         continue;
                     }
                     state.performs_since = None;
+                }
+                if !exclusive && inputs.in_flight() == 0
+                    && deferred_commands.is_empty() && commands.is_empty()
+                {
+                    let next = next_slot_attach(&shared.model.lock().expect("host model"), &state);
+                    if let Some(id) = next {
+                        let (foreground, restored) = {
+                            let m = shared.model.lock().expect("host model");
+                            (m.visible_windows.first().is_some_and(|w| w.session == id), m.visible_windows.is_empty())
+                        };
+                        if restored {
+                            state.attach_restored_selection = false;
+                        }
+                        busy_since = Some(Instant::now());
+                        match attach(&mut control, shared, &mut state, &mut sweep, &id).await {
+                            Ok(()) => {
+                                state.viewed.insert(id.clone());
+                                shared.update(|m| {
+                                    m.background_views.remove(&id);
+                                    if foreground {
+                                        mirror_visible_foreground(m, &state);
+                                    }
+                                });
+                                ports::reconcile_selected(shared, &mut state);
+                                program_resume::reconcile_selected(shared, &mut state);
+                                reconcile(&endpoint, shared, &sender, &mut workers, &state.attached, false);
+                                metadata_due = true;
+                            }
+                            Err(error) if matches!(error.downcast_ref::<rexrs::Error>(), Some(rexrs::Error::Api(_))) => {
+                                state.slot_attach_failed.insert(id);
+                            }
+                            Err(error) => return Err(error),
+                        }
+                        continue;
+                    }
                 }
                 if !exclusive && state.ports_reads.can_pump() {
                     state.ports_reads.pump(&mut control, shared).await?;
@@ -2673,13 +2969,14 @@ async fn run_host(
                 if !exclusive && state.resume_reads.can_pump() {
                     state.resume_reads.pump(&mut control, shared).await?;
                 }
+                let idle_for_reads = !exclusive && commands.is_empty() && deferred_commands.is_empty();
                 let next = (!exclusive).then(|| status_sweep::next(shared, &state)).flatten();
                 let out = sweep.in_flight() + usize::from(prefetch.in_flight());
                 if !exclusive {
                     status_sweep::coverage(shared, &state, next.is_some() || out > 0);
                 }
                 // A few reads at once, at most one of them a layout; starts stay paced.
-                let room = !exclusive && out < status_sweep::IN_FLIGHT;
+                let room = idle_for_reads && out < status_sweep::IN_FLIGHT;
                 let due = match &next {
                     Some(status_sweep::Work::Status(..)) => room.then(Instant::now),
                     Some(status_sweep::Work::View(_)) => {
@@ -2711,7 +3008,7 @@ async fn run_host(
                                 match refresh_for_event(&mut control, shared, &mut state, &mut sweep, &session).await {
                                     Ok(()) => {
                                         adopt_server_tab(shared, &session, before.as_deref(), None);
-                                        reconcile(&endpoint, shared, &sender, &mut workers);
+                                        reconcile(&endpoint, shared, &sender, &mut workers, &state.attached, false);
                                         metadata_due = true;
                                         Ok(())
                                     }
@@ -2877,7 +3174,7 @@ async fn run_host(
                         )
                         .await?;
                         state.prune(&shared.model.lock().expect("host model"));
-                        reconcile(&endpoint, shared, &sender, &mut workers);
+                        reconcile(&endpoint, shared, &sender, &mut workers, &state.attached, false);
                         metadata_due = true;
                     }
                     error = crate::ssh::closed(&mut tunnel) => return Err(error),
@@ -2903,10 +3200,24 @@ async fn run_host(
                             state.prompts.answer(&mut control, shared, epoch, call_id, answer).await?;
                             continue;
                         }
-                        if let HostCommand::Visibility(visible) = command {
-                            if exclusive {
-                                deferred_commands.push_back(HostCommand::Visibility(visible));
+                        if let HostCommand::ClipboardFocus(focused) = command {
+                            shared.update(|m| {
+                                m.clipboard_background = !focused;
+                                m.clipboard = None;
+                            });
+                            continue;
+                        }
+                        if matches!(command, HostCommand::Visibility(_) | HostCommand::VisibleWindows(_)) {
+                            // Visibility does not wait on input itself, but may not overtake an older
+                            // value already queued behind an input fence.
+                            if exclusive || blocked_front {
+                                deferred_commands.push_back(command);
                             } else {
+                                let visible = match command {
+                                    HostCommand::Visibility(visible) => selected_visibility(visible),
+                                    HostCommand::VisibleWindows(visible) => visible,
+                                    _ => unreachable!(),
+                                };
                                 apply_visibility(
                                     visible,
                                     &endpoint,
@@ -3058,7 +3369,7 @@ async fn run_host(
                                 }
                             }
                             state.prune(&shared.model.lock().expect("host model"));
-                            reconcile(&endpoint, shared, &sender, &mut workers);
+                            reconcile(&endpoint, shared, &sender, &mut workers, &state.attached, false);
                             metadata_due = true;
                             continue;
                         }
@@ -3231,7 +3542,7 @@ async fn run_host(
                                 ports::reconcile_selected(shared, &mut state);
                                 program_resume::reconcile_selected(shared, &mut state);
                                 state.prune(&shared.model.lock().expect("host model"));
-                                reconcile(&endpoint, shared, &sender, &mut workers);
+                                reconcile(&endpoint, shared, &sender, &mut workers, &state.attached, false);
                                 metadata_due = true;
                             }
                         }
@@ -3263,6 +3574,15 @@ async fn run_host(
             },
             false,
         );
+        if !shared
+            .model
+            .lock()
+            .expect("host model")
+            .visible_windows
+            .is_empty()
+        {
+            retain_visible_workers(shared, &mut workers, &HashSet::new());
+        }
         let mut retry_now = false;
         let mut delay = None;
         loop {
@@ -3296,9 +3616,23 @@ async fn run_host(
             match command {
                 HostCommand::Shutdown => return Ok(()),
                 HostCommand::Reconnect => retry_now = true,
-                HostCommand::Select(id) => preferred = Some(id),
+                HostCommand::Select(id) => {
+                    // Shown now, attached on reconnect: a later wake must not bring back the
+                    // selection this replaced.
+                    shared.update(|m| {
+                        if m.sessions.iter().any(|s| s.session_id == id) {
+                            m.selected = Some(id.clone());
+                        }
+                    });
+                    preferred = Some(id);
+                }
                 HostCommand::Navigate { id, .. } => reject_navigation(shared, id),
-                HostCommand::Visibility(visible) => shared.update(|m| m.visible = visible),
+                HostCommand::Visibility(visible) => shared.update(|m| store_visibility(m, selected_visibility(visible))),
+                HostCommand::VisibleWindows(visible) => shared.update(|m| store_visibility(m, visible)),
+                HostCommand::ClipboardFocus(focused) => shared.update(|m| {
+                    m.clipboard_background = !focused;
+                    m.clipboard = None;
+                }),
                 HostCommand::PrefetchViews(sessions) => prefetch.set_eligible(sessions),
                 HostCommand::Theme(new) => theme = new,
                 HostCommand::SshAgent { socket, wake_auth_retry } => {
@@ -3863,14 +4197,18 @@ async fn handle_command(
         }
         // Declared to every block it is due for right after this command.
         HostCommand::Theme(new) => *theme = new,
-        HostCommand::Claim { session, blocks } => {
+        HostCommand::Claim {
+            session,
+            blocks,
+            mode,
+        } => {
             if blocks.is_empty() {
                 return Ok(CommandEffect::Full);
             }
             let Ok(result) = request(
                 control,
                 "session.own_block",
-                json!({"session_id":session,"block_ids":blocks,"mode":"take"}),
+                json!({"session_id":session,"block_ids":blocks,"mode":mode.wire()}),
             )
             .await
             else {
@@ -3887,6 +4225,7 @@ async fn handle_command(
         HostCommand::Navigate {
             session, window, ..
         } => {
+            state.attach_restored_selection = false;
             let selected = shared.model.lock().expect("host model").selected.clone();
             let api19 = control.welcome().api_revision >= FOCUS_HISTORY_MIN_API_REVISION;
             if selected.as_ref() != Some(&session) {
@@ -3916,6 +4255,7 @@ async fn handle_command(
             });
         }
         HostCommand::Select(id) => {
+            state.attach_restored_selection = false;
             let api19 = control.welcome().api_revision >= FOCUS_HISTORY_MIN_API_REVISION;
             if !(api19 && state.attached.contains(&id)) {
                 attach(control, shared, state, sweep, &id).await?;
@@ -3934,6 +4274,7 @@ async fn handle_command(
             after_request(control, shared, workers, state, sweep, selected.as_deref()).await?;
         }
         HostCommand::CreateSession { label, shell } => {
+            state.attach_restored_selection = false;
             let layout = crate::layout::shell_layout(
                 shell.as_deref(),
                 new_block_theme(shared, theme.as_ref()),
@@ -4047,6 +4388,7 @@ async fn handle_command(
             translate_request_for_revision(control.welcome().api_revision, &method, &mut payload);
             let reply = request(control, &method, payload).await?;
             let after_session = if method == "session.detach" {
+                state.attach_restored_selection = false;
                 if let Some(detached) = session_id.as_deref() {
                     state.attached.remove(detached);
                 }
@@ -4083,6 +4425,19 @@ async fn handle_command(
             block,
             reply,
         } => {
+            if !shared
+                .model
+                .lock()
+                .expect("host model")
+                .visible_windows
+                .is_empty()
+                && !workers
+                    .get(&block)
+                    .is_some_and(|worker| worker.session == session)
+            {
+                let _ = reply.send(Err("Terminal is no longer visible".into()));
+                return Ok(CommandEffect::None);
+            }
             state.prune(&shared.model.lock().expect("host model"));
             if let Some(ticket) = state.take_ticket(&session, &block) {
                 if reply.send(Ok(ticket)).is_ok() {
@@ -4256,6 +4611,8 @@ async fn handle_command(
         HostCommand::ListDir(_)
         | HostCommand::CheckEmptySession { .. }
         | HostCommand::Visibility(_)
+        | HostCommand::VisibleWindows(_)
+        | HostCommand::ClipboardFocus(_)
         | HostCommand::Action { .. }
         | HostCommand::Prompts(_)
         | HostCommand::PromptReply { .. }
