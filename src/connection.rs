@@ -3265,6 +3265,10 @@ async fn run_host(
                             window,
                         } = command
                         {
+                            if matches!(window, ActionWindow::Unresolved) {
+                                shared.update(|m| m.notice = Some(ACTION_NOT_ALIGNED.into()));
+                                continue;
+                            }
                             // A config action acts on the server's active tab and may switch it:
                             // show the server this client's tab first (or the focused workspace
                             // slot's tab when one is on screen), and note where it was.
@@ -3273,12 +3277,7 @@ async fn run_host(
                             let tab = match request.session_id.clone() {
                                 Some(session) if !request.action.contains('.') => {
                                     let target = match window {
-                                        ActionWindow::Unresolved => {
-                                            shared.update(|m| {
-                                                m.notice = Some(ACTION_NOT_ALIGNED.into());
-                                            });
-                                            continue;
-                                        }
+                                        ActionWindow::Unresolved => unreachable!(),
                                         ActionWindow::Tab(target_window) => Some(target_window),
                                         ActionWindow::Session => {
                                             let m = shared.model.lock().expect("host model");

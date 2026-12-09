@@ -817,6 +817,21 @@ async fn configured_action_aligns_to_slot_window_or_refuses() {
         })
         .unwrap();
     until(&host, |m| m.notice.as_deref() == Some(ACTION_NOT_ALIGNED)).await;
+    {
+        host.model.lock().unwrap().notice = None;
+    }
+    // A vacant workspace slot has `session_id: None` and `ActionWindow::Unresolved`; it must
+    // also refuse with ACTION_NOT_ALIGNED and send zero `client.action` requests.
+    host.commands
+        .send(HostCommand::Action {
+            generation: 1,
+            request: Box::new(
+                rexrs::api::client::Action::new("never_sent_vacant").origin("palette"),
+            ),
+            window: ActionWindow::Unresolved,
+        })
+        .unwrap();
+    until(&host, |m| m.notice.as_deref() == Some(ACTION_NOT_ALIGNED)).await;
     host.commands
         .send(HostCommand::Request {
             method: "test.done".into(),

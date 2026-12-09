@@ -918,10 +918,18 @@ fn align_pruned_workspace_layouts(
         let Ok(old_layout) = serde_json::from_value::<workspaces::SavedLayout>(old_raw) else {
             continue;
         };
-        let pruned = workspaces::clean_layout(old_layout, &endpoints)
-            .and_then(|layout| serde_json::to_value(layout).ok());
-        if pruned.as_ref() == new_obj.get("layout") {
-            match pruned {
+        let pruned = workspaces::clean_layout(old_layout, &endpoints);
+        let new_layout = match new_obj.get("layout") {
+            Some(raw) => match serde_json::from_value::<workspaces::SavedLayout>(raw.clone()) {
+                Ok(layout) => Some(layout),
+                Err(_) => continue,
+            },
+            None => None,
+        };
+        // Compare typed layouts so `f32` ratios (e.g. `0.3`) match regardless of whether
+        // the baseline was round-tripped through JSON text or `serde_json::to_value`.
+        if pruned == new_layout {
+            match new_obj.get("layout").cloned() {
                 Some(layout) => {
                     old_obj.insert("layout".into(), layout);
                 }
@@ -2780,8 +2788,21 @@ mod tests {
     fn removing_a_host_preserves_unknown_fields_on_surviving_workspace_slots() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("workspace.json");
-        two_hosts().save(&path).unwrap();
+        let e3 = "ssh://gamma.example";
+        let mut initial = two_hosts();
+        initial.hosts.push(Host {
+            label: "Gamma".into(),
+            endpoint: e3.into(),
+            collapsed: false,
+            shell: None,
+            remote_control: false,
+            prompts: true,
+            shared: None,
+        });
+        initial.save(&path).unwrap();
         let mut raw = on_disk(&path);
+        // Three-slot split with a non-binary-exact ratio (0.3) so removing E1 leaves a
+        // surviving split (`E2 | E3`) carrying unknown fields on both split and slot nodes.
         raw["workspaces"] = json!([{
             "id": "w",
             "name": "W",
@@ -2789,7 +2810,13 @@ mod tests {
                 "split": "right",
                 "ratio": 0.5,
                 "first": {"endpoint": E1, "session": "s1"},
-                "second": {"endpoint": E2, "session": "s2", "glow": true}
+                "second": {
+                    "split": "down",
+                    "ratio": 0.3,
+                    "tilt": 3,
+                    "first": {"endpoint": E2, "session": "s2", "glow": true},
+                    "second": {"endpoint": e3, "session": "s3", "tag": "keep"}
+                }
             }
         }]);
         std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
@@ -2806,9 +2833,16 @@ mod tests {
         }
         settings.save_merged(&path).unwrap();
         let after = on_disk(&path);
+        let surviving = &after["workspaces"][0]["layout"];
+        assert_eq!(surviving["split"], json!("down"));
+        assert_eq!(surviving["tilt"], json!(3));
         assert_eq!(
-            after["workspaces"][0]["layout"],
+            surviving["first"],
             json!({"endpoint": E2, "session": "s2", "glow": true})
+        );
+        assert_eq!(
+            surviving["second"],
+            json!({"endpoint": e3, "session": "s3", "tag": "keep"})
         );
     }
 
