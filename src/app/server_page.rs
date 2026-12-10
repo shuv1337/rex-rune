@@ -40,7 +40,8 @@ pub(super) fn uptime(
     })
 }
 
-fn endpoint_supports_stop(endpoint: &str) -> bool {
+/// Rex accepts server changes only over its own Unix socket: here, or forwarded over SSH.
+pub(super) fn endpoint_is_local_or_ssh(endpoint: &str) -> bool {
     endpoint.starts_with("unix://") || endpoint.starts_with("ssh://")
 }
 
@@ -55,7 +56,7 @@ impl Workspace {
             .settings
             .hosts
             .get(self.active)
-            .is_some_and(|h| endpoint_supports_stop(&h.endpoint))
+            .is_some_and(|h| endpoint_is_local_or_ssh(&h.endpoint))
     }
 
     pub fn stop_server(&mut self) {
@@ -147,7 +148,7 @@ fn controls(s: &Workspace) -> El {
         .settings
         .hosts
         .get(s.active)
-        .is_some_and(|h| endpoint_supports_stop(&h.endpoint));
+        .is_some_and(|h| endpoint_is_local_or_ssh(&h.endpoint));
     rows.push(kit::setting(
         "Stop server…",
         if s.can_stop_server() {
@@ -216,7 +217,7 @@ fn absent<T>(answer: &Answer<T>, connected: bool) -> &'static str {
 
 /// Stacked values leave room for long addresses at 640 pt. Search indexes the actual label,
 /// not the host's private values. The whole value remains selectable and in its tooltip.
-fn fact(label: &str, value: impl Into<String>, control: Option<El>) -> El {
+pub(super) fn fact(label: &str, value: impl Into<String>, control: Option<El>) -> El {
     let value = value.into();
     let words = col()
         .grow(1.)
@@ -237,7 +238,7 @@ fn fact(label: &str, value: impl Into<String>, control: Option<El>) -> El {
     row
 }
 
-fn address_row(key: &str, label: &str, address: Option<String>, fallback: &str) -> El {
+pub(super) fn address_row(key: &str, label: &str, address: Option<String>, fallback: &str) -> El {
     let control = address.as_ref().map(|address| {
         let address = address.clone();
         button(key, "Copy", Pill::Neutral, move |s, tx| {
@@ -252,7 +253,7 @@ fn address_row(key: &str, label: &str, address: Option<String>, fallback: &str) 
 /// Its own row, so it can be found by name and says why it is not offered: pairing shows
 /// only an address this server reports now, never one last heard from a host that has
 /// since dropped.
-fn pair_row(available: bool, reported: bool) -> El {
+pub(super) fn pair_row(available: bool, reported: bool) -> El {
     fact(
         "Pair device",
         if available {
@@ -284,7 +285,7 @@ pub(super) fn tailscale_address(model: &rex_rune::connection::HostModel) -> Opti
         .filter(|url| url.starts_with("https://"))
 }
 
-fn last_state(state: &str, connected: bool) -> String {
+pub(super) fn last_state(state: &str, connected: bool) -> String {
     if connected || state == MISSING {
         state.into()
     } else {
@@ -419,51 +420,8 @@ pub fn section(s: &Workspace) -> El {
             ),
         ],
     );
-    let tailscale = process.and_then(|p| p.tailscale.as_ref());
-    let state = tailscale.map_or(p_missing, |t| match t.state.as_str() {
-        "disabled" => "Disabled",
-        "starting" => "Starting",
-        "needs_login" => "Needs sign-in",
-        "needs_machine_approval" => "Needs machine approval",
-        "running" => "Running",
-        _ => "Unknown (starting)",
-    });
-    let https = tailscale.and_then(|t| t.https.as_ref());
-    let https_state = https.map_or(p_missing, |h| {
-        if h.state == "available" {
-            "Available"
-        } else {
-            "Pending"
-        }
-    });
-    let remote = tailscale_address(model);
-    let tailscale = kit::section(
-        "Server built-in Tailscale",
-        [
-            card([
-                fact(
-                    "Built-in Tailscale",
-                    last_state(state, model.connected),
-                    None,
-                ),
-                fact(
-                    "Tailscale HTTPS",
-                    last_state(https_state, model.connected),
-                    None,
-                ),
-                address_row(
-                    "server-copy-tailnet",
-                    "Tailscale address",
-                    remote.clone(),
-                    p_missing,
-                ),
-                pair_row(model.connected && remote.is_some(), remote.is_some()),
-            ]),
-            footnote(
-                "Last reported by this Rex server, not this client's local Tailscale. Missing data does not mean disabled.",
-            ),
-        ],
-    );
+    let tailscale =
+        super::server_tailscale::section(s, model, &saved.label, &saved.endpoint, p_missing);
     page([
         current,
         footnote(if model.connected {

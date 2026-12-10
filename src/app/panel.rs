@@ -557,6 +557,8 @@ pub struct Panel {
     pub activity_refresh: Option<std::time::Instant>,
     pub server_refresh: Option<std::time::Instant>,
     pub stop_server: Option<super::server_page::StopTarget>,
+    /// The built-in Tailscale change a confirmation was opened for.
+    pub tailscale: Option<super::server_tailscale::TailscaleTarget>,
     pub error: Option<String>,
     pub target: Option<PaneTarget>,
     pub session: Option<SessionTarget>,
@@ -602,6 +604,7 @@ impl Panel {
             activity_refresh: None,
             server_refresh: None,
             stop_server: None,
+            tailscale: None,
             error: None,
             target: None,
             session: None,

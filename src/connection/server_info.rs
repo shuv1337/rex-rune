@@ -122,6 +122,14 @@ impl ServerInfo {
         self.process = Answer::Reported(process(payload));
     }
 
+    /// The Tailscale status a `server.tailscale.*` reply returned, until the next status read.
+    /// Nothing to update when no status was reported on this connection.
+    pub(super) fn tailscale_changed(&mut self, tailscale: Tailscale) {
+        if let Answer::Reported(process) = &mut self.process {
+            process.tailscale = Some(tailscale);
+        }
+    }
+
     /// The server's version, when it reported one.
     pub fn rex_version(&self) -> Option<&str> {
         self.build.reported()?.rex_version.as_deref()

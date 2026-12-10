@@ -2928,7 +2928,12 @@ impl Workspace {
             .take_panel()
             .filter(|p| {
                 matches!(p.kind, PanelKind::Picker(true))
-                    || method == "server.stop" && matches!(p.kind, PanelKind::Settings)
+                    || matches!(
+                        method,
+                        "server.stop"
+                            | super::server_tailscale::DISABLE
+                            | super::server_tailscale::LOGOUT
+                    ) && matches!(p.kind, PanelKind::Settings)
             })
             .map(|mut p| {
                 p.rename = None;
@@ -3573,6 +3578,16 @@ impl Workspace {
                     self.cancel_panel(tx);
                     if let Some(target) = target {
                         self.confirm_stop_server(target);
+                    }
+                    return;
+                }
+                if method == super::server_tailscale::DISABLE
+                    || method == super::server_tailscale::LOGOUT
+                {
+                    let target = self.panel.as_ref().and_then(|p| p.tailscale.clone());
+                    self.cancel_panel(tx);
+                    if let Some(target) = target {
+                        self.confirmed_tailscale(target);
                     }
                     return;
                 }

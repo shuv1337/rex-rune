@@ -323,6 +323,20 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> Option<El> {
         } if method == "server.stop" => {
             confirm_with(&panel.title, description, "Cancel", "Stop server")
         }
+        PanelKind::Confirm {
+            method,
+            description,
+            ..
+        } if method == super::server_tailscale::DISABLE => {
+            confirm_with(&panel.title, description, "Cancel", "Turn off")
+        }
+        PanelKind::Confirm {
+            method,
+            description,
+            ..
+        } if method == super::server_tailscale::LOGOUT => {
+            confirm_with(&panel.title, description, "Cancel", "Sign out")
+        }
         PanelKind::Confirm { description, .. } => confirm(
             &panel.title,
             description,

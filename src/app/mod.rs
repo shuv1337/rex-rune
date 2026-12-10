@@ -33,6 +33,7 @@ mod matching;
 mod navigation;
 mod notify;
 mod server_page;
+mod server_tailscale;
 mod sounds;
 pub use notify::notify_restart_failure;
 mod host_key;
