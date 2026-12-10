@@ -46,6 +46,7 @@ fn reported(version: &str) -> ServerInfo {
                 ..Default::default()
             }),
         }),
+        tailscale_stale: false,
     }
 }
 

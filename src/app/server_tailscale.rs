@@ -131,8 +131,8 @@ impl Workspace {
 
     /// While built-in Tailscale is on, change only who may connect, without restarting it or
     /// dropping connections. A tagged device has no owner, so it keeps member access; while
-    /// it is off nothing is sent, so this never turns it on. The host worker checks its own
-    /// latest report again before sending, and echoes that report's `outbound`.
+    /// it is off nothing is sent. The host worker sends it only on a fresh report that says
+    /// on and untagged, and echoes that report's `outbound`.
     pub fn toggle_tailnet_members(&mut self) {
         let Ok(reported) = self.tailscale_here() else {
             return;
@@ -448,7 +448,7 @@ pub fn section(
             "Last reported by this Rex server, not this client's local Tailscale. Missing data does not mean disabled.",
         ),
     ];
-    if manage.is_ok() {
+    if manage.is_ok_and(|t| !Phase::of(t).is_on()) {
         contents.push(
             footnote("Turning built-in Tailscale on uses Rex's default outbound setting.")
                 .key("server-tailscale-outbound"),

@@ -2373,7 +2373,7 @@ async fn handle_event(
         return Ok(());
     }
     if event.name == "tailscale_status_changed" {
-        server_reads.reread_status(control).await?;
+        tailscale_changed(control, shared, server_reads).await?;
         return Ok(());
     }
     if event.name == "event_dropped" && event.payload["session_id"].as_str().is_none() {
@@ -2396,7 +2396,7 @@ async fn handle_event(
                 return Ok(());
             }
             Some("tailscale_status_changed") => {
-                server_reads.reread_status(control).await?;
+                tailscale_changed(control, shared, server_reads).await?;
                 return Ok(());
             }
             _ => {}
@@ -3918,6 +3918,19 @@ async fn run_host(
             }
         }
     }
+}
+
+/// Rex says its Tailscale status changed: read it again, and until that read answers, treat
+/// the cached Tailscale status as out of date for changes that depend on it.
+async fn tailscale_changed(
+    control: &mut Client,
+    shared: &Shared,
+    server_reads: &mut server_info::Reader,
+) -> Result<()> {
+    if server_reads.reread_status(control).await? {
+        shared.update(|m| m.server_info.tailscale_stale = true);
+    }
+    Ok(())
 }
 
 fn reject_navigation(shared: &Shared, id: u64) {

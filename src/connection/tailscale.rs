@@ -24,8 +24,9 @@ const MAX_TEXT: usize = 240;
 const MAX_AUTH_URL: usize = 2048;
 
 /// One change to built-in Tailscale. Turning it on and changing member access are both
-/// `server.tailscale.enable` on the wire, but stay apart until they are sent: a member change
-/// must never start Tailscale.
+/// `server.tailscale.enable` on the wire, which has no state precondition, so they stay apart
+/// until they are sent: the worker sends a member change only on a fresh report that says
+/// Tailscale is on and untagged.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TailscaleAction {
     /// Turn it on with this member access. `outbound` is left out, so Rex uses its own
@@ -75,15 +76,22 @@ impl TailscaleAction {
         }
     }
 
-    /// Why `latest` rules this change out now, if it does.
-    fn refused_by(&self, latest: &Tailscale) -> Option<&'static str> {
+    /// Why `latest` means this change is not sent now, if it does. `stale` says Rex reported
+    /// a change since `latest` and the status read for it has not answered.
+    fn skipped_by(&self, latest: &Tailscale, stale: bool) -> Option<Skip> {
         match self {
-            Self::SetMemberAccess { .. } if !Phase::of(latest).is_on() => Some(
-                "Not sent: built-in Tailscale is off now, and changing member access never turns it on.",
-            ),
-            Self::SetMemberAccess { .. } if !latest.tags.is_empty() => {
-                Some("Not sent: this device is tagged now, so it keeps tailnet member access.")
-            }
+            Self::SetMemberAccess { .. } if stale => Some(Skip::Refused(
+                "Not sent: Rex reported a built-in Tailscale change that has not been read yet. Try again once the new status shows.",
+            )),
+            Self::SetMemberAccess { .. } if !Phase::of(latest).is_on() => Some(Skip::Refused(
+                "Not sent: built-in Tailscale is off now, and a member access change is only sent while it is on.",
+            )),
+            Self::SetMemberAccess { .. } if !latest.tags.is_empty() => Some(Skip::Refused(
+                "Not sent: this device is tagged now, so it keeps tailnet member access.",
+            )),
+            Self::Enable { .. } if Phase::of(latest).is_on() => Some(Skip::Satisfied(
+                "Built-in Tailscale is already on. Nothing was sent.",
+            )),
             _ => None,
         }
     }
@@ -98,6 +106,15 @@ impl TailscaleAction {
             Self::Logout => "Could not sign out of Tailscale",
         }
     }
+}
+
+/// A change the worker does not send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Skip {
+    /// It cannot be sent now; the person is told why.
+    Refused(&'static str),
+    /// Rex is already where the change would put it.
+    Satisfied(&'static str),
 }
 
 /// Built-in Tailscale's state, as `Tailscale::state` names it.
@@ -297,26 +314,41 @@ impl Writer {
         epoch: u64,
         action: TailscaleAction,
     ) -> rexrs::Result<()> {
-        let (live, latest) = {
+        let (live, latest, stale) = {
             let m = shared.model.lock().expect("host model");
-            (m.connection_epoch, reported(&m.server_info).cloned())
+            (
+                m.connection_epoch,
+                reported(&m.server_info).cloned(),
+                m.server_info.tailscale_stale,
+            )
         };
-        let refused = if epoch != live {
-            Some("Not sent: the connection changed. Review built-in Tailscale again.")
+        let skip = if epoch != live {
+            Some(Skip::Refused(
+                "Not sent: the connection changed. Review built-in Tailscale again.",
+            ))
         } else if self.in_flight.is_some() {
-            Some("Not sent: another built-in Tailscale change is still waiting for Rex.")
+            Some(Skip::Refused(
+                "Not sent: another built-in Tailscale change is still waiting for Rex.",
+            ))
         } else {
             match &latest {
-                None => Some("Not sent: this server does not report built-in Tailscale."),
-                Some(latest) => action.refused_by(latest),
+                None => Some(Skip::Refused(
+                    "Not sent: this server does not report built-in Tailscale.",
+                )),
+                Some(latest) => action.skipped_by(latest, stale),
             }
         };
-        let Some(latest) = latest.filter(|_| refused.is_none()) else {
-            let refused = refused.expect("a refusal");
+        let Some(latest) = latest.filter(|_| skip.is_none()) else {
+            let (line, notice) = match skip.expect("a reason") {
+                Skip::Refused(line) => (line, true),
+                Skip::Satisfied(line) => (line, false),
+            };
             shared.update(|m| {
-                m.notice = Some(refused.into());
+                if notice {
+                    m.notice = Some(line.into());
+                }
                 if epoch == m.connection_epoch {
-                    m.tailscale_result = Some(refused.into());
+                    m.tailscale_result = Some(line.into());
                 }
             });
             return Ok(());
@@ -411,7 +443,7 @@ impl Writer {
         reads: &mut server_info::Reader,
     ) -> rexrs::Result<()> {
         self.reread_due = false;
-        reads.reread_status(control).await
+        reads.reread_status(control).await.map(drop)
     }
 }
 
@@ -465,7 +497,11 @@ mod tests {
             json!({"allow_tailnet_members": true}),
             "outbound is left to Rex's default"
         );
-        assert_eq!(enable.refused_by(&tailscale("disabled")), None);
+        assert_eq!(enable.skipped_by(&tailscale("disabled"), false), None);
+        assert!(matches!(
+            enable.skipped_by(&running, false),
+            Some(Skip::Satisfied(_))
+        ));
         let members = TailscaleAction::SetMemberAccess {
             allow_tailnet_members: false,
         };
@@ -478,16 +514,16 @@ mod tests {
             members.payload(&tailscale("running")),
             json!({"allow_tailnet_members": false})
         );
-        assert_eq!(members.refused_by(&running), None);
-        assert!(
-            members
-                .refused_by(&tailscale("disabled"))
-                .unwrap()
-                .contains("never turns it on")
-        );
+        assert_eq!(members.skipped_by(&running, false), None);
+        let refused = |latest: &Tailscale, stale: bool| match members.skipped_by(latest, stale) {
+            Some(Skip::Refused(line)) => line,
+            other => panic!("{other:?}"),
+        };
+        assert!(refused(&tailscale("disabled"), false).contains("only sent while it is on"));
+        assert!(refused(&running, true).contains("has not been read yet"));
         let mut tagged = tailscale("running");
         tagged.tags = vec!["tag:rex".into()];
-        assert!(members.refused_by(&tagged).unwrap().contains("tagged"));
+        assert!(refused(&tagged, false).contains("tagged"));
         for (action, method) in [
             (TailscaleAction::Disable, "server.tailscale.disable"),
             (TailscaleAction::Login, "server.tailscale.login"),
@@ -495,7 +531,7 @@ mod tests {
         ] {
             assert_eq!(action.method(), method);
             assert_eq!(action.payload(&running), json!({}));
-            assert_eq!(action.refused_by(&running), None);
+            assert_eq!(action.skipped_by(&running, true), None);
         }
     }
 

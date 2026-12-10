@@ -479,7 +479,7 @@ async fn a_member_change_after_an_off_or_tagged_report_never_reaches_the_wire() 
     until(&host, |m| m.server_info.build.settled()).await;
     let epoch = host.model.lock().unwrap().connection_epoch;
     for (expected, words) in [
-        ((false, false), "never turns it on"),
+        ((false, false), "only sent while it is on"),
         ((true, true), "tagged"),
     ] {
         until(&host, |m| {
@@ -613,6 +613,149 @@ async fn a_late_reply_after_the_deadline_changes_nothing_and_nothing_is_resent()
         assert_eq!(m.tailscale_result.as_deref(), Some(result.as_str()));
         assert!(m.connected && !m.tailscale_in_flight);
     }
+    drop(host);
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_member_change_waits_for_the_status_read_a_change_event_starts() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (asked, read_asked) = tokio::sync::oneshot::channel::<()>();
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let (failed, read_failed) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let mut ws = accept(&listener, "rex.control.v1").await;
+        identified(&mut ws, status("running", false)).await;
+        send(
+            &mut ws,
+            json!({"type":"event","seq":2,"payload":{"type":"tailscale_status_changed","payload":{}}}),
+        )
+        .await;
+        // Withhold the read's answer while the member change is asked for.
+        let read = next(&mut ws).await;
+        assert_eq!(read["method"], "server.status");
+        asked.send(()).unwrap();
+        barrier(&mut ws).await;
+        released.await.unwrap();
+        send(
+            &mut ws,
+            json!({"type":"response","id":read["id"],"payload":{"pid":7,
+                "tailscale":status("running", false)}}),
+        )
+        .await;
+        // On the fresh report, the member change goes out.
+        let members = next(&mut ws).await;
+        assert_eq!(members["method"], "server.tailscale.enable");
+        assert_eq!(members["payload"], json!({"allow_tailnet_members": true}));
+        answer(&mut ws, &members, status("running", true)).await;
+        status_read(&mut ws, status("running", true)).await;
+        // A refresh that fails leaves the report out of date.
+        send(
+            &mut ws,
+            json!({"type":"event","seq":3,"payload":{"type":"tailscale_status_changed","payload":{}}}),
+        )
+        .await;
+        let read = next(&mut ws).await;
+        assert_eq!(read["method"], "server.status");
+        send(
+            &mut ws,
+            json!({"type":"response","id":read["id"],
+                "error":{"code":"internal","status":500,"message":"no"}}),
+        )
+        .await;
+        failed.send(()).unwrap();
+        barrier(&mut ws).await;
+        assert!(matches!(ws.next().await, Some(Ok(Message::Close(_)))));
+    });
+    let host = spawn_identified(endpoint, None);
+    connected(&host).await;
+    until(&host, |m| m.server_info.build.settled()).await;
+    let epoch = host.model.lock().unwrap().connection_epoch;
+    let members = |allow| TailscaleAction::SetMemberAccess {
+        allow_tailnet_members: allow,
+    };
+    read_asked.await.unwrap();
+    until(&host, |m| m.server_info.tailscale_stale).await;
+    change(&host, epoch, members(true));
+    until(&host, |m| m.notice.is_some()).await;
+    {
+        let m = host.model.lock().unwrap();
+        let result = m.tailscale_result.as_deref().unwrap();
+        assert!(result.contains("has not been read yet"), "{result}");
+        assert!(!m.tailscale_in_flight);
+    }
+    send_barrier(&host);
+    until(&host, |m| m.notice.is_none()).await;
+    release.send(()).unwrap();
+    until(&host, |m| !m.server_info.tailscale_stale).await;
+    host.model.lock().unwrap().tailscale_result = None;
+    change(&host, epoch, members(true));
+    let m = settled(&host).await;
+    assert!(m.tailscale_result.as_deref().unwrap().starts_with("Done."));
+    assert!(
+        tailscale::reported(&m.server_info)
+            .unwrap()
+            .allow_tailnet_members
+    );
+    read_failed.await.unwrap();
+    until(&host, |m| m.server_info.tailscale_stale).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(host.model.lock().unwrap().server_info.tailscale_stale);
+    change(&host, epoch, members(false));
+    until(&host, |m| m.notice.is_some()).await;
+    assert!(
+        host.model
+            .lock()
+            .unwrap()
+            .tailscale_result
+            .as_deref()
+            .unwrap()
+            .contains("has not been read yet")
+    );
+    send_barrier(&host);
+    until(&host, |m| m.notice.is_none()).await;
+    drop(host);
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn turning_on_when_the_latest_report_is_on_sends_nothing() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut ws = accept(&listener, "rex.control.v1").await;
+        ready(&mut ws, Some(status("running", false))).await;
+        barrier(&mut ws).await;
+        assert!(matches!(ws.next().await, Some(Ok(Message::Close(_)))));
+    });
+    let host = HostConnection::spawn(endpoint, None, None, None, false, None);
+    connected(&host).await;
+    let epoch = host.model.lock().unwrap().connection_epoch;
+    change(
+        &host,
+        epoch,
+        TailscaleAction::Enable {
+            allow_tailnet_members: false,
+        },
+    );
+    until(&host, |m| m.tailscale_result.is_some()).await;
+    {
+        let m = host.model.lock().unwrap();
+        assert_eq!(
+            m.tailscale_result.as_deref(),
+            Some("Built-in Tailscale is already on. Nothing was sent.")
+        );
+        assert_eq!(m.notice, None, "not an error");
+        assert!(!m.tailscale_in_flight);
+    }
+    send_barrier(&host);
     drop(host);
     tokio::time::timeout(Duration::from_secs(5), server)
         .await

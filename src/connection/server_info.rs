@@ -86,6 +86,9 @@ pub struct ServerInfo {
     pub api_revisions: Option<(u32, u32)>,
     pub build: Answer<Build>,
     pub process: Answer<Process>,
+    /// Rex said its Tailscale status changed and the status read for it has not answered
+    /// yet, or failed: the reported Tailscale status may be out of date.
+    pub tailscale_stale: bool,
 }
 
 impl ServerInfo {
@@ -120,6 +123,7 @@ impl ServerInfo {
     fn status(&mut self, payload: &Value) {
         self.revisions(payload);
         self.process = Answer::Reported(process(payload));
+        self.tailscale_stale = false;
     }
 
     /// The Tailscale status a `server.tailscale.*` reply returned, until the next status read.
@@ -127,6 +131,7 @@ impl ServerInfo {
     pub(super) fn tailscale_changed(&mut self, tailscale: Tailscale) {
         if let Answer::Reported(process) = &mut self.process {
             process.tailscale = Some(tailscale);
+            self.tailscale_stale = false;
         }
     }
 
@@ -266,17 +271,17 @@ impl Reader {
     }
 
     /// Read the status again after the server said it changed. An answer still on its way
-    /// is dropped for the newer one.
-    pub async fn reread_status(&mut self, control: &mut Client) -> rexrs::Result<()> {
+    /// is dropped for the newer one. True when a read was sent.
+    pub async fn reread_status(&mut self, control: &mut Client) -> rexrs::Result<bool> {
         if !self.asked {
-            return Ok(());
+            return Ok(false);
         }
         let reply = control
             .transport()
             .detach(Status::NAME, Status::new())
             .await?;
         self.status = Some(InFlight::new(reply));
-        Ok(())
+        Ok(true)
     }
 
     pub fn in_flight(&self) -> bool {

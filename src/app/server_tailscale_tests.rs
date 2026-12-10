@@ -274,6 +274,13 @@ fn member_access_changes_only_while_on_untagged_and_manageable() {
         reported(&mut ws).outbound = Some(true);
         let sent = capture_host(&mut ws, 0);
         let mut rt = open(ws, (1024., 700.));
+        assert!(
+            !shows(
+                &rt,
+                "Turning built-in Tailscale on uses Rex's default outbound setting."
+            ),
+            "only while it is off"
+        );
         assert!(shows(
             &rt,
             if allow {
@@ -325,7 +332,7 @@ fn member_access_changes_only_while_on_untagged_and_manageable() {
         assert!(changes(&sent).is_empty(), "{state} {endpoint}");
         assert!(
             state != "disabled" || shows(&rt, "Disabled"),
-            "flipping members never turns Tailscale on"
+            "flipping members while off sends nothing"
         );
     }
 }

@@ -174,6 +174,7 @@ fn debug_info_names_no_host_address_session_or_client() {
             }),
             ..Process::default()
         }),
+        ..ServerInfo::default()
     };
     let remote = &mut ws.hosts[1].model;
     remote.connection_epoch = 1;
