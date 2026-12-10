@@ -11,8 +11,8 @@ use super::{
 };
 use rex_rune::{
     connection::{
-        Command, DEFAULT_TAB_LABEL, HostCommand, HostConnection, HostModel, HumanClose, Options,
-        OwnMode,
+        Command, DEFAULT_TAB_LABEL, HostCommand, HostConnection, HostModel, HumanClose, NewSession,
+        Options, OwnMode,
         session_close::{self, Blocks},
     },
     layout::{Divider, shell_layout},
@@ -55,7 +55,7 @@ pub struct HostState {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct StartupSession {
     pub preferred: Option<String>,
-    pub create: Option<(String, Option<String>)>,
+    pub create: Option<NewSession>,
 }
 
 pub struct DividerDrag {
@@ -301,7 +301,7 @@ impl Workspace {
         let fonts = super::font_picker::FontState::new(&options, &settings);
         let explicit_endpoint = options.endpoint.as_deref().or(env_endpoint);
         let explicit_launch =
-            explicit_endpoint.is_some() || options.session.is_some() || options.new.is_some();
+            explicit_endpoint.is_some() || options.session.is_some() || options.creates_session();
         let local = default_socket_endpoint();
         let added_endpoint = match explicit_endpoint {
             Some(ep) if !settings.hosts.iter().any(|h| h.endpoint == ep) => Some(ep.to_owned()),
@@ -547,11 +547,7 @@ impl Workspace {
         if explicit && index == self.active {
             StartupSession {
                 preferred: self.options.session.clone(),
-                create: self
-                    .options
-                    .new
-                    .as_ref()
-                    .map(|label| (label.clone(), host.shell.clone())),
+                create: self.options.new_session(host.shell.clone()),
             }
         } else {
             StartupSession {

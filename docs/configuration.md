@@ -16,6 +16,11 @@ rex-rune --session work --font 'JetBrainsMono Nerd Font' --font-size 15
 | `--session <LABEL\|ID>` | Select a session by exact label or ID. Missing or ambiguous names never pick an arbitrary session. |
 | `--new <LABEL>` | Explicitly create a persistent session (conflicts with `--session`). Ordinary attachment never creates or destroys sessions. |
 | `--block <ID>` | Initially focus this terminal block. |
+| `-e, --exec <COMMAND> [ARGS]…` | Create a session on the active host whose terminal runs `COMMAND` with `ARGS` instead of an interactive shell, in the login environment of the host's shell. It must come last: every argument after it, `--` and words starting with `-` included, belongs to the command, so Rune's own flags must come before it, after a `--`. The arguments must be valid UTF-8. Without `--hold`, Rex closes the terminal and its tab when the command exits; the session stays on the server, empty, and the Rex Rune window stays open. |
+| `--dir <DIR>` | Create a session whose terminal starts in `DIR`. `DIR` names a folder on the server's machine; a relative `DIR` is taken from the folder Rex Rune was started in, and Rex starts in the home folder when `DIR` does not exist there. |
+| `--title <TITLE>` | Create a session labelled `TITLE`, with `TITLE` as its first tab's name. With `--new`, `--new` names the session and `--title` the tab. A title longer than 128 characters is cut short. |
+| `--hold` | With `--exec`, keep the terminal open after the command exits. Without `--exec` it does nothing, since a shell stays open anyway. |
+| `--app-id <APP>` | The app id (Wayland) or window class (X11) the window carries, instead of `dev.shuv.rex-rune`. One that is empty, has control characters or is longer than 255 bytes is ignored with a warning on stderr. macOS and Windows ignore it. |
 | `--font <FAMILY>` | Override the saved terminal family for this launch. Fonts are resolved through the system's font list (fontconfig on Linux, Core Text on macOS, DirectWrite on Windows); an unavailable primary family uses the platform's monospaced font (SF Mono, else Menlo, on macOS; Cascadia Mono, else Consolas, on Windows) or else bundled IBM Plex Mono, and reports it on stderr. |
 | `--font-fallback <FAMILY>` | Override the saved fallback list for this launch. Repeat for an ordered list. System script/symbol fallbacks remain available. |
 | `--font-size <PT>` | Override the saved terminal size (8–48 pt; default 11 pt off macOS, 15 pt on macOS, about 15 logical px either way). |
@@ -29,6 +34,11 @@ when `XDG_RUNTIME_DIR` is unset). On macOS the socket is at
 `unix://$HOME/Library/Application Support/rex/server.sock`. On Windows, set
 `REX_SERVER` or pass a network endpoint; the local placeholder reports that Unix
 sockets are unavailable and can be removed once another host is saved.
+
+`--exec`, `--dir`, `--title` and `--hold` conflict with `--session` and `--block`.
+Any of `--new`, `--exec`, `--dir` or `--title` creates exactly one session on
+first connect, never again on a reconnect or a restart after an update, and
+opens it instead of the saved session or multi-server workspace.
 
 Without an endpoint override, a plain launch also restores the active host's
 saved session. If there is no saved session, it selects the first listed session.

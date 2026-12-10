@@ -52,6 +52,45 @@ pub use view_fetch::ViewFetchOutcome;
 /// The label new tabs get. A tab that still has it shows its program's terminal title.
 pub const DEFAULT_TAB_LABEL: &str = "Shell";
 
+/// A session to create, with one tab holding one terminal.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NewSession {
+    /// The session's label; with none the server picks a unique one.
+    pub label: Option<String>,
+    /// The tab's label; with none the server picks it.
+    pub tab_label: Option<String>,
+    /// The shell the terminal starts, else the server user's login shell.
+    pub shell: Option<String>,
+    /// A program and its arguments to run instead of an interactive shell; empty for none.
+    pub command: Vec<String>,
+    /// The terminal's starting directory on the server's machine.
+    pub cwd: Option<String>,
+    /// Keep the terminal open after `command` exits.
+    pub hold: bool,
+}
+
+impl NewSession {
+    /// The `session.create` parameters, declaring `theme` for the new terminal.
+    pub fn params(&self, theme: Option<&SetTheme>) -> Value {
+        let layout = crate::layout::terminal_layout(
+            self.shell.as_deref(),
+            theme,
+            &self.command,
+            self.cwd.as_deref(),
+            self.hold,
+        );
+        let mut window = json!({"layout": layout});
+        if let Some(tab) = &self.tab_label {
+            window["window_label"] = json!(tab);
+        }
+        let mut params = json!({"initial_windows": [window]});
+        if let Some(label) = &self.label {
+            params["label"] = json!(label);
+        }
+        params
+    }
+}
+
 #[derive(Clone, Debug, clap::Parser)]
 #[command(
     version,
@@ -71,6 +110,33 @@ pub struct Options {
     /// Explicitly create a persistent session.
     #[arg(long, conflicts_with = "session")]
     pub new: Option<String>,
+    /// Create a session whose terminal runs COMMAND with ARGS instead of a shell. Must come
+    /// last: every argument after it belongs to the command, as given.
+    #[arg(
+        short = 'e',
+        long,
+        value_name = "COMMAND",
+        num_args = 1..,
+        allow_hyphen_values = true,
+        value_parser = clap::builder::NonEmptyStringValueParser::new(),
+        conflicts_with_all = ["session", "block"]
+    )]
+    pub exec: Vec<String>,
+    /// Create a session whose terminal starts in DIR, a folder on the server's machine (a
+    /// relative DIR is taken from this folder; Rex starts in home if it is missing there).
+    #[arg(long, value_name = "DIR", value_parser = parse_dir, conflicts_with_all = ["session", "block"])]
+    pub dir: Option<String>,
+    /// Create a session named TITLE, with TITLE as its first tab's name (with --new, the
+    /// tab's name only). Longer than 128 characters, it is cut short.
+    #[arg(long, value_name = "TITLE", value_parser = parse_title, conflicts_with_all = ["session", "block"])]
+    pub title: Option<String>,
+    /// With --exec, keep the terminal open after the command exits.
+    #[arg(long, conflicts_with_all = ["session", "block"])]
+    pub hold: bool,
+    /// The app id the window carries, which desktops match to launchers and window rules
+    /// (Linux and BSD; other systems ignore it).
+    #[arg(long, value_name = "APP")]
+    pub app_id: Option<String>,
     /// Override the saved terminal family for this launch.
     #[arg(long, value_parser = crate::settings::parse_font_family)]
     pub font: Option<String>,
@@ -106,13 +172,42 @@ impl Options {
         arguments: impl IntoIterator<Item = std::ffi::OsString>,
         legacy_name: bool,
     ) -> Self {
+        Self::try_from_arguments(arguments, legacy_name).unwrap_or_else(|error| error.exit())
+    }
+
+    /// A command line (program name first) as this process reads it. Everything after the
+    /// first `-e` or `--exec` is the command, word for word, so clap never parses it: an
+    /// argument such as `--`, `-x` or `--help` there is the command's. Rune's own flags are
+    /// only those after a `--` that comes before it.
+    pub fn try_from_arguments(
+        arguments: impl IntoIterator<Item = impl Into<std::ffi::OsString>>,
+        legacy_name: bool,
+    ) -> std::result::Result<Self, clap::Error> {
         use clap::{CommandFactory as _, FromArgMatches as _};
         let mut command = Self::command();
         if legacy_name {
             command = command.name(crate::legacy::NAME);
         }
-        let matches = command.get_matches_from(arguments);
-        Self::from_arg_matches(&matches).unwrap_or_else(|error| error.exit())
+        let mut arguments: Vec<std::ffi::OsString> =
+            arguments.into_iter().map(Into::into).collect();
+        let exec = split_exec(&mut arguments);
+        let matches = command.try_get_matches_from_mut(arguments)?;
+        let mut options = Self::from_arg_matches(&matches).map_err(|e| e.with_cmd(&command))?;
+        if let Some(exec) = exec {
+            options.exec = exec
+                .into_iter()
+                .map(|argument| {
+                    argument.into_string().map_err(|_| {
+                        clap::Error::raw(
+                            clap::error::ErrorKind::InvalidUtf8,
+                            "every argument after '--exec' must be valid UTF-8\n",
+                        )
+                        .with_cmd(&command)
+                    })
+                })
+                .collect::<std::result::Result<_, _>>()?;
+        }
+        Ok(options)
     }
 
     /// What `--version` prints, under the current name or the old one.
@@ -128,6 +223,28 @@ impl Options {
 }
 
 impl Options {
+    /// Whether this launch creates a session: `--new`, `--exec`, `--dir` or `--title`.
+    pub fn creates_session(&self) -> bool {
+        self.new.is_some() || !self.exec.is_empty() || self.dir.is_some() || self.title.is_some()
+    }
+
+    /// The session this launch creates on the active host, whose terminal starts `shell`.
+    /// `--new` names the session, else `--title` does; `--title` also names its tab.
+    pub fn new_session(&self, shell: Option<String>) -> Option<NewSession> {
+        if !self.creates_session() {
+            return None;
+        }
+        let title = self.title.clone().filter(|t| !t.trim().is_empty());
+        Some(NewSession {
+            label: self.new.clone().or_else(|| title.clone()),
+            tab_label: title,
+            shell,
+            command: self.exec.clone(),
+            cwd: self.dir.clone(),
+            hold: self.hold,
+        })
+    }
+
     pub fn startup_size(&self, settings: &crate::settings::Settings) -> (f32, f32) {
         self.window_size
             .as_deref()
@@ -149,6 +266,60 @@ impl Options {
             },
         )
     }
+}
+
+/// Takes the command off a command line: everything after its first `-e`, `--exec` or
+/// `--exec=PROGRAM` that comes before any `--`. What is left ends with `--exec=PROGRAM` (or a
+/// bare `--exec` when no command follows), so clap still checks the option's conflicts and
+/// that a command was given.
+fn split_exec(arguments: &mut Vec<std::ffi::OsString>) -> Option<Vec<std::ffi::OsString>> {
+    let at = arguments
+        .iter()
+        .skip(1)
+        .take_while(|argument| *argument != "--")
+        .position(|argument| {
+            argument == "-e"
+                || argument == "--exec"
+                || argument.to_str().is_some_and(|a| a.starts_with("--exec="))
+        })?
+        + 1;
+    let mut command = arguments.split_off(at + 1);
+    let flag = arguments.pop().expect("the flag");
+    if let Some(program) = flag.to_str().and_then(|f| f.strip_prefix("--exec=")) {
+        command.insert(0, program.into());
+    }
+    let mut marker = std::ffi::OsString::from("--exec");
+    if let Some(program) = command.first() {
+        marker.push("=");
+        marker.push(program);
+    }
+    arguments.push(marker);
+    Some(command)
+}
+
+/// A starting directory, absolute: a relative one is taken from this process's folder.
+fn parse_dir(value: &str) -> std::result::Result<String, String> {
+    if value.is_empty() {
+        return Err("Enter a directory.".into());
+    }
+    let path = std::path::Path::new(value);
+    if path.is_absolute() {
+        return Ok(value.to_owned());
+    }
+    let here = std::env::current_dir()
+        .map_err(|error| format!("Could not read the current directory: {error}"))?;
+    here.join(path)
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "The current directory's path is not valid UTF-8.".into())
+}
+
+/// The most a session or tab label may hold, in characters.
+pub const MAX_LABEL_CHARS: usize = 128;
+
+/// A title cut to [`MAX_LABEL_CHARS`], so a long one never stops the launch.
+fn parse_title(value: &str) -> std::result::Result<String, String> {
+    Ok(value.chars().take(MAX_LABEL_CHARS).collect())
 }
 
 fn parse_font_size(value: &str) -> std::result::Result<f32, String> {
@@ -1476,8 +1647,8 @@ impl HostConnection {
     pub fn spawn(
         endpoint: String,
         preferred: Option<String>,
-        // A session to create on first connect: its label and the shell it starts.
-        create: Option<(String, Option<String>)>,
+        // A session to create on first connect, never again on a reconnect.
+        create: Option<NewSession>,
         block: Option<String>,
         visible: bool,
         // The terminal theme to declare; none declares nothing.
@@ -1497,7 +1668,7 @@ impl HostConnection {
     pub fn spawn_labeled(
         endpoint: String,
         preferred: Option<String>,
-        create: Option<(String, Option<String>)>,
+        create: Option<NewSession>,
         block: Option<String>,
         visible: bool,
         theme: Option<SetTheme>,
@@ -1512,7 +1683,7 @@ impl HostConnection {
     pub fn spawn_with_ssh_agent(
         endpoint: String,
         preferred: Option<String>,
-        create: Option<(String, Option<String>)>,
+        create: Option<NewSession>,
         block: Option<String>,
         visible: bool,
         theme: Option<SetTheme>,
@@ -1536,7 +1707,7 @@ impl HostConnection {
     pub fn spawn_with_prompts(
         endpoint: String,
         preferred: Option<String>,
-        create: Option<(String, Option<String>)>,
+        create: Option<NewSession>,
         block: Option<String>,
         visible: bool,
         theme: Option<SetTheme>,
@@ -1570,7 +1741,7 @@ impl HostConnection {
     pub fn spawn_with_max_revision(
         endpoint: String,
         preferred: Option<String>,
-        create: Option<(String, Option<String>)>,
+        create: Option<NewSession>,
         block: Option<String>,
         visible: bool,
         theme: Option<SetTheme>,
@@ -2717,7 +2888,7 @@ async fn handle_event(
 struct Startup {
     label: String,
     preferred: Option<String>,
-    create: Option<(String, Option<String>)>,
+    create: Option<NewSession>,
     block: Option<String>,
     theme: Option<SetTheme>,
     ssh_auth_sock: Option<PathBuf>,
@@ -2893,10 +3064,10 @@ async fn run_host(
             };
             if inputs.rtt.enabled() { inputs.rtt.record(started.elapsed()); }
             apply_bootstrap(shared, &mut state, reply, started);
-            if let Some((label, shell)) = create.take() {
+            if let Some(new) = create.take() {
                 // Take before calling: an uncertain response must never create twice.
-                let layout = crate::layout::shell_layout(shell.as_deref(), new_block_theme(shared, theme.as_ref()));
-                let created = request(&mut control, "session.create", json!({"label":label,"initial_windows":[{"layout":layout}]})).await?;
+                let params = new.params(new_block_theme(shared, theme.as_ref()));
+                let created = request(&mut control, "session.create", params).await?;
                 preferred = created["session_id"].as_str().map(str::to_owned);
                 list(&mut control, shared, &mut state, &mut sweep).await?;
             }
@@ -4597,15 +4768,13 @@ async fn handle_command(
         }
         HostCommand::CreateSession { label, shell } => {
             state.attach_restored_selection = false;
-            let layout = crate::layout::shell_layout(
-                shell.as_deref(),
-                new_block_theme(shared, theme.as_ref()),
-            );
-            let mut payload =
-                json!({"initial_windows":[{"window_label":DEFAULT_TAB_LABEL,"layout":layout}]});
-            if let Some(label) = label.filter(|l| !l.trim().is_empty()) {
-                payload["label"] = json!(label);
-            }
+            let new = NewSession {
+                label: label.filter(|l| !l.trim().is_empty()),
+                tab_label: Some(DEFAULT_TAB_LABEL.into()),
+                shell,
+                ..Default::default()
+            };
+            let payload = new.params(new_block_theme(shared, theme.as_ref()));
             let created = request(control, "session.create", payload).await?;
             let id = created["session_id"].as_str().context("new session ID")?;
             list(control, shared, state, sweep).await?;

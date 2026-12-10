@@ -48,6 +48,8 @@ mod ime_tests;
 mod independent_tab_tests;
 #[path = "key_mode_tests.rs"]
 mod key_mode_tests;
+#[path = "launch_tests.rs"]
+mod launch_tests;
 #[path = "menu_tests.rs"]
 mod menu_tests;
 #[path = "navigation_tests.rs"]
@@ -143,7 +145,7 @@ use super::{
 };
 use clap::Parser;
 use rex_rune::{
-    connection::{HostCommand, HostConnection, Options},
+    connection::{HostCommand, HostConnection, NewSession, Options},
     settings::{Host, Settings, TerminalThemeChoice},
     terminal_theme::ThemeDirs,
 };
@@ -242,7 +244,7 @@ fn offline_launch(
     let handle = rune::App::new(AppSpec::new("Rex", (1024., 700.), placeholder, view)).handle();
     let mut startup = Vec::new();
     let ws = Workspace::new_with_connector(
-        Options::parse_from(args),
+        Options::try_from_arguments(args, false).unwrap(),
         settings,
         path,
         handle,
@@ -304,7 +306,11 @@ fn launch_after_removing_local_host_uses_the_saved_ssh_host_unless_overridden() 
             &["rex-rune", "--new", "foo"][..],
             StartupSession {
                 preferred: None,
-                create: Some(("foo".into(), Some("fish".into()))),
+                create: Some(NewSession {
+                    label: Some("foo".into()),
+                    shell: Some("fish".into()),
+                    ..Default::default()
+                }),
             },
         ),
     ] {
@@ -361,7 +367,10 @@ fn rex_server_overrides_the_saved_host_and_endpoint_flag_overrides_rex_server() 
             selecting("previous"),
             StartupSession {
                 preferred: None,
-                create: Some(("foo".into(), None)),
+                create: Some(NewSession {
+                    label: Some("foo".into()),
+                    ..Default::default()
+                }),
             },
         ]
     );

@@ -157,6 +157,9 @@ rex-rune --endpoint https://my-host.example.ts.net --session work
 
 # Attach to the Rex server on another machine through its SSH login.
 rex-rune --endpoint ssh://me@my-host.example.ts.net --session work
+
+# Run a command in a new session, starting in a folder; keep it open after it exits.
+rex-rune --title Logs --dir ~/app --hold -e tail -f log/dev.log
 ```
 
 `--endpoint` overrides a nonblank `REX_SERVER`, which overrides the last active
@@ -164,6 +167,28 @@ saved host. With neither override, a plain launch also restores that host's save
 session. Missing or ambiguous session names never pick an arbitrary session.
 `--check-update` verifies the signed manifest and exits without starting the UI.
 The full option table is in [Configuration and settings](docs/configuration.md#command-line-options).
+
+`-e`/`--exec` must come last: everything after it is the command, as given.
+`--exec`, `--dir` and `--title` each create one new session, like `--new`, and
+open it instead of the saved session. `--dir` names a folder on the server's
+machine (a relative one is taken from the current folder; Rex starts in home
+if it is missing). Without `--hold`, Rex closes the command's terminal when it
+exits, but the session stays on the server, empty, and the Rex Rune window
+stays open. `--app-id` sets the window's app id or X11 class on Linux and the
+BSDs; macOS and Windows ignore it.
+
+### Use as the default terminal (xdg-terminal-exec)
+
+The desktop entry declares the [xdg-terminal-exec](https://gitlab.freedesktop.org/terminal-wg/specifications/-/merge_requests/3)
+arguments (`X-TerminalArgExec=-e`, `--app-id=`, `--title=`, `--dir=` and
+`--hold`), so launchers that use `xdg-terminal-exec` can open terminal apps in
+Rex Rune. Make it the default by putting `dev.shuv.rex-rune.desktop` on the
+first line of `~/.config/xdg-terminals.list` (create the file if needed).
+
+Each launch opens a new Rex Rune window with its own new session on the
+active host; it does not reuse an open window. When the program exits, its
+terminal closes (or stays, with `--hold`), and the empty session and the window
+stay until you close them.
 
 ## Configuration
 

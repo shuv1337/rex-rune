@@ -27,6 +27,66 @@ pub fn with_cwd(layout: &mut Value, cwd: &str) {
     }
 }
 
+/// [`shell_layout`] whose terminal runs `command` (a program and its arguments, as given)
+/// instead of an interactive shell when it is not empty, and starts in `cwd` when one is set.
+/// `hold` keeps the terminal open after the command exits; a shell stays open anyway.
+pub fn terminal_layout(
+    shell: Option<&str>,
+    theme: Option<&SetTheme>,
+    command: &[String],
+    cwd: Option<&str>,
+    hold: bool,
+) -> Value {
+    let mut layout = shell_layout(shell, theme);
+    if !command.is_empty() {
+        layout["block"]["options"]["command"] = json!(command);
+        if hold {
+            layout["block"]["options"]["exit"] = json!({"on_completion": false});
+        }
+    }
+    if let Some(cwd) = cwd {
+        with_cwd(&mut layout, cwd);
+    }
+    layout
+}
+
+#[cfg(test)]
+#[test]
+fn terminal_layout_adds_only_what_it_is_given() {
+    let theme = SetTheme::new().background("#001528");
+    assert_eq!(
+        terminal_layout(Some("zsh"), Some(&theme), &[], None, false),
+        shell_layout(Some("zsh"), Some(&theme))
+    );
+    assert_eq!(
+        terminal_layout(None, None, &[], None, true),
+        shell_layout(None, None),
+        "an interactive shell stays open without being held"
+    );
+    let command = ["nano", "a b", "-x", "--", "--y"].map(String::from);
+    assert_eq!(
+        terminal_layout(
+            Some("fish"),
+            Some(&theme),
+            &command,
+            Some("/srv/app"),
+            false
+        ),
+        json!({"block":{"flavor":"com.superlogical.terminal.shell","options":{
+            "shell":"fish","theme":{"background":"#001528"},
+            "command":["nano","a b","-x","--","--y"],"cwd":"/srv/app"}}})
+    );
+    assert_eq!(
+        terminal_layout(None, None, &command[..1], None, true),
+        json!({"block":{"flavor":"com.superlogical.terminal.shell","options":{
+            "command":["nano"],"exit":{"on_completion":false}}}})
+    );
+    assert_eq!(
+        terminal_layout(None, None, &[], Some("/srv/app"), false),
+        json!({"block":{"flavor":"com.superlogical.terminal.shell","options":{"cwd":"/srv/app"}}})
+    );
+}
+
 #[cfg(test)]
 #[test]
 fn with_cwd_keeps_the_shell_and_theme_and_leaves_splits_alone() {

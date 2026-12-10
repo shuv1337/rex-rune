@@ -141,7 +141,11 @@ fn main() -> Result<()> {
     let a = HostConnection::spawn(
         endpoint.clone(),
         None,
-        Some(("tabs".into(), Some("/bin/sh".into()))),
+        Some(rex_rune::connection::NewSession {
+            label: Some("tabs".into()),
+            shell: Some("/bin/sh".into()),
+            ..Default::default()
+        }),
         None,
         true,
         None,

@@ -21,6 +21,8 @@ mod independent_tab_tests;
 mod input_tests;
 #[path = "keymap_tests.rs"]
 mod keymap_tests;
+#[path = "launch_tests.rs"]
+mod launch_tests;
 #[path = "layout_drop_tests.rs"]
 mod layout_drop_tests;
 #[path = "navigation_tests.rs"]

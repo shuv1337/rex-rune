@@ -91,6 +91,28 @@ use workspace::Workspace;
 
 const APP_ICON: &[u8] = include_bytes!("../../resources/icons/256x256/apps/dev.shuv.rex-rune.png");
 
+/// The app id windows carry unless `--app-id` names another; the launcher's name and
+/// `StartupWMClass`.
+const APP_ID: &str = "dev.shuv.rex-rune";
+
+/// The app id for this launch: `requested` when a desktop can use it (not empty, no control
+/// characters, at most 255 bytes), else [`APP_ID`], saying why on `log`.
+fn app_id(requested: Option<&str>, log: &mut impl std::io::Write) -> String {
+    match requested {
+        None => APP_ID.into(),
+        Some(id) if !id.is_empty() && id.len() <= 255 && !id.chars().any(char::is_control) => {
+            id.into()
+        }
+        Some(id) => {
+            let _ = writeln!(
+                log,
+                "Ignoring --app-id {id:?}: it must be 1 to 255 bytes with no control characters. Using {APP_ID}."
+            );
+            APP_ID.into()
+        }
+    }
+}
+
 fn resize_band(e: ResizeEdge) -> El {
     let b = 6.;
     let corner = 12.;
@@ -444,7 +466,8 @@ pub fn run(
     let size = options.startup_size(&settings);
     let (family, fallbacks) = options.fonts(&settings);
     let fonts = fonts::launch(family, fallbacks);
-    rune::set_app_id("dev.shuv.rex-rune");
+    // Before any window exists: Rune keeps the first id it is given.
+    rune::set_app_id(app_id(options.app_id.as_deref(), &mut std::io::stderr()));
     if let Err(error) = rune::set_app_icon(APP_ICON) {
         eprintln!("Could not load the Rex window icon: {error}");
     }
