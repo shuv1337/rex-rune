@@ -67,8 +67,9 @@ now holds the clipboard and drag-out transport and with it `arboard` and
 brings `arboard` and the clipboard's `x11rb`, still loading `libxcb` at run
 time), and `rune-present` ([#5039](https://github.com/anomalyco/rune/pull/5039)),
 the presentation engine and frame pacing state machines, with no GPU or window
-code. Neither has a build script or needs a system library, so the Nix
-`postPatch` shader staging is unchanged. `ogg-audio`, which Rex enables, now
+code. `rune-present` has no build script, and `rune-transfer`'s build script
+only emits `x11` / `wayland_only` cfg flags (no asset staging); neither needs a
+new system library, so the Nix `postPatch` shader staging is unchanged. `ogg-audio`, which Rex enables, now
 also turns on upstream's new `macos-media` feature
 ([#5108](https://github.com/anomalyco/rune/pull/5108)), so a Mac build keeps
 linking AVFoundation and CoreMedia as before; it has no effect elsewhere.
