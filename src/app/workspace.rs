@@ -111,7 +111,14 @@ pub struct Workspace {
     pub navigation: super::navigation::History,
     pub pending_pin: Option<super::pinned_tabs::PendingPin>,
     pub focus_history: super::focus_history::State,
+    /// The last key in the main view or edit of a terminal's search field, shortcuts and
+    /// other keys that never reach a terminal included. `rex.ui` prompts wait for a pause
+    /// in it before they open.
     pub last_keypress: Option<std::time::Instant>,
+    /// When a live terminal last took typing from this window (`typed_into_terminal`).
+    /// Remote navigation waits for a pause in this alone, so the shortcut that opened a
+    /// picker does not hold up the picker's own `session.select`.
+    pub last_terminal_input: Option<std::time::Instant>,
     pub remote_off_notices: HashSet<HostId>,
     pub remote_navigation: Option<super::remote::Navigation>,
     pub remote_mutes: Vec<super::remote::PendingMute>,
@@ -395,6 +402,7 @@ impl Workspace {
             pending_pin: None,
             focus_history: Default::default(),
             last_keypress: None,
+            last_terminal_input: None,
             remote_off_notices: HashSet::new(),
             remote_navigation: None,
             remote_mutes: Vec::new(),
@@ -1840,6 +1848,20 @@ impl Workspace {
                 rex_rune::terminal_theme::builtin(id).map_or(id, |b| b.name)
             }
         }
+    }
+
+    /// A live terminal just took typing from this window: a key press or repeat sent as
+    /// `client.key`, a `pane.send_key` key, composed text, or a paste (the clipboard, the
+    /// primary selection, Insert path and Go to directory). Call it only once the terminal
+    /// accepted the input. It starts the pause remote navigation waits for.
+    ///
+    /// Not typing, and never recorded here: a key a shortcut, popup or field took; a key's
+    /// release, which follows a press that was recorded; Caps Lock and Num Lock, which
+    /// switch a lock; pointer input (mouse reports and wheel turns, including the arrow
+    /// keys a wheel turn becomes on the alternate screen); and dropped or pasted files,
+    /// whose paths Rex types itself into the pane the upload named.
+    pub(super) fn typed_into_terminal(&mut self) {
+        self.last_terminal_input = Some(std::time::Instant::now());
     }
 
     pub fn terminal_command(&mut self, key: &(HostId, String), command: Command) {

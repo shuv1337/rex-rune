@@ -76,6 +76,8 @@ mod recorder_tests;
 mod remote_session_tests;
 #[path = "remote_tests.rs"]
 mod remote_tests;
+#[path = "remote_typing_tests.rs"]
+mod remote_typing_tests;
 #[path = "server_page_tests.rs"]
 mod server_page_tests;
 #[path = "session_close_tests.rs"]
@@ -3892,6 +3894,7 @@ fn a_clipboard_paste_reaches_only_the_pane_that_asked_while_it_stays_focused() {
                 .collect::<Vec<_>>(),
             "focus moved: {move_focus}"
         );
+        assert_eq!(rt.state.last_terminal_input.is_some(), expected.is_some());
         std::fs::remove_file(&rt.state.settings_path).ok();
     }
 }
@@ -4390,6 +4393,10 @@ fn files_dropped_on_a_pane_upload_there_and_focus_it() {
             .any(|c| matches!(c, HostCommand::Request { method, payload }
             if method == "session.focus_block" && payload["block_id"] == "block:c")),
         "the pane a file is dropped on takes focus"
+    );
+    assert!(
+        rt.state.last_terminal_input.is_none(),
+        "Rex types the paths, not this window"
     );
     std::fs::remove_file(&rt.state.settings_path).ok();
 }

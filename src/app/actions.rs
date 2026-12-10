@@ -1127,8 +1127,13 @@ pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) -> bool {
             if let Some(payloads) = args["key"].as_str().and_then(super::keys::synthesize)
                 && let Some(term) = s.active_terminal_mut()
             {
+                let live = term.status().live;
+                let mut accepted = false;
                 for payload in payloads {
-                    term.send(Command::SendKey(payload));
+                    accepted |= term.try_send(Command::SendKey(payload));
+                }
+                if live && accepted {
+                    s.typed_into_terminal();
                 }
             }
         }

@@ -429,6 +429,10 @@ fn enter_uses_captured_panes_paste_once_without_enter_or_space() {
     assert!(rt.state.panel.is_none());
     let sent: Vec<_> = rx.try_iter().collect();
     assert_eq!(sent.len(), 1);
+    assert!(
+        rt.state.last_terminal_input.is_some(),
+        "an inserted path is typing a terminal took"
+    );
     match &sent[0] {
         HostCommand::Terminal {
             block,
@@ -495,6 +499,7 @@ fn go_to_directory_lists_folders_and_types_cd_without_enter() {
     assert!(rt.state.panel.is_none());
     let sent: Vec<_> = rx.try_iter().collect();
     assert_eq!(sent.len(), 1, "one paste: no Enter, no other key, no claim");
+    assert!(rt.state.last_terminal_input.is_some());
     match &sent[0] {
         HostCommand::Terminal {
             block,
@@ -607,6 +612,7 @@ fn typed_directory_enter_and_paused_refusal() {
         .lock()
         .unwrap()
         .connected = false;
+    ws.last_terminal_input = None;
     ws.submit(&mut rune::Tx::default());
     assert!(rx.is_empty());
     assert!(ws.panel.is_none());
@@ -614,6 +620,7 @@ fn typed_directory_enter_and_paused_refusal() {
         ws.notices.last().unwrap().text,
         "Nothing was typed: the terminal is not live."
     );
+    assert!(ws.last_terminal_input.is_none());
 }
 #[test]
 fn disappearing_target_dismisses_instead_of_retargeting() {

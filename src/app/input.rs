@@ -539,8 +539,9 @@ pub struct Forwarded {
 
 /// Send a Caps Lock or Num Lock press or repeat to the focused live terminal, named after
 /// what the key does (`caps:swapescape` makes Escape's key Caps Lock). Unlike `forward` it
-/// leaves the selection, copy mode, the focus history walk and the prompt idle clock alone:
-/// switching a lock is not typing. A repeat goes only where its press went.
+/// leaves the selection, copy mode, the focus history walk, the prompt idle clock and the
+/// pause remote navigation waits for (`Workspace::typed_into_terminal`) alone: switching a
+/// lock is not typing. A repeat goes only where its press went.
 fn forward_lock_key(s: &mut Workspace, ev: &KeyEvent, tx: &Tx) -> bool {
     let code = tx.physical_key();
     let base = tx.key_base();
@@ -731,7 +732,7 @@ fn forward(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, prefix: Vec<String>) -
         if composes {
             keys::option_composed(&mut payload);
         }
-        term.send(if prefix.is_empty() {
+        let accepted = term.try_send(if prefix.is_empty() {
             Command::Key(payload)
         } else {
             Command::KeyWithPrefix {
@@ -740,6 +741,9 @@ fn forward(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, prefix: Vec<String>) -
             }
         });
         s.last_keypress = Some(std::time::Instant::now());
+        if accepted {
+            s.typed_into_terminal();
+        }
         if !repeat {
             let held = Forwarded {
                 composed: composes,
@@ -752,7 +756,8 @@ fn forward(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, prefix: Vec<String>) -
 }
 
 /// A release reaches the PTY only when its press did: keys a shortcut, popup or field took
-/// keep their releases local, even when the popup closed in between.
+/// keep their releases local, even when the popup closed in between. A release is not typing
+/// of its own (`Workspace::typed_into_terminal`): its press already was.
 pub fn on_key_up(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let code = tx.physical_key();
     let base = tx.key_base();
@@ -853,9 +858,12 @@ pub fn on_ime(s: &mut Workspace, ime: &Ime, _: &mut Tx) -> bool {
         Ime::Commit(text) => {
             term.preedit.clear();
             if term.status().live && !text.is_empty() {
-                term.send(Command::Paste(text.clone()));
+                let accepted = term.try_send(Command::Paste(text.clone()));
                 s.clear_focus_history_walk();
                 s.last_keypress = Some(std::time::Instant::now());
+                if accepted {
+                    s.typed_into_terminal();
+                }
             }
         }
         Ime::Disabled => term.preedit.clear(),

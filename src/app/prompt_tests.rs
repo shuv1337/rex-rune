@@ -755,6 +755,91 @@ fn session_select_can_follow_picker_dismissal_in_the_same_update() {
     );
 }
 
+/// #314: a shortcut runs a Lua action that opens a picker, and the picker's script selects a
+/// session as soon as the person chooses. The shortcut's own key reached no terminal, so it
+/// is not typing that navigation waits out, while it still counts for the prompt idle rule.
+#[test]
+fn a_picker_opened_by_a_shortcut_can_select_a_session_at_once() {
+    use rexrs::api::client::{Binding, InspectResponseAction, KeymapResponse};
+    let (mut ws, rxs) = connected_ws(1);
+    ws.settings.hosts[0].remote_control = true;
+    ws.hosts[0].connection.model.lock().unwrap().selected = None;
+    let reply = KeymapResponse {
+        bindings: vec![Binding::new(["ctrl+j"], "pick_session")],
+        actions: vec![InspectResponseAction::new("pick_session").kind("lua")],
+        ..Default::default()
+    };
+    let keymap = Arc::new(rex_rune::connection::keymap::Snapshot {
+        generation: ws.keymap_generation,
+        resolved: rex_rune::keymap::Resolved::from_server(
+            &reply,
+            &ws.settings.shortcut_file.overrides,
+        ),
+        reply,
+    });
+    ws.hosts[0].connection.model.lock().unwrap().keymap = Some(keymap);
+    let mut rt = runtime(ws);
+    rt.update(|s, tx| s.sync(0, tx));
+    rxs[0].drain();
+
+    // The shortcut: the action goes to the server and no terminal gets the key.
+    rt.key(KeyEvent {
+        key: Key::Command('j'),
+        mods: Mods {
+            ctrl: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1. / 60.);
+    assert!(
+        rxs[0].try_iter().any(|command| matches!(
+            command,
+            HostCommand::Action { request, .. } if request.action == "pick_session"
+        )),
+        "the shortcut ran the server's action"
+    );
+    let pressed = rt.state.last_keypress.expect("the shortcut is activity");
+    assert!(rt.state.last_terminal_input.is_none());
+    assert!(
+        !rt.state
+            .can_auto_open_prompt(0, pressed + IDLE_DELAY - Duration::from_millis(1)),
+        "another script's prompt still waits out the shortcut"
+    );
+
+    // The action's script opens its picker while the action is in flight.
+    {
+        let mut model = rt.state.hosts[0].connection.model.lock().unwrap();
+        model.actions_in_flight = 1;
+        let epoch = model.connection_epoch;
+        model.prompt_events.push_back(PromptEvent {
+            epoch,
+            kind: PromptEventKind::Requested(pick_prompt(
+                "picker",
+                "Pick session",
+                false,
+                false,
+                vec![pick_item("s", "Session", None, None, None, false)],
+            )),
+        });
+    }
+    rt.update(|s, tx| s.sync(0, tx));
+    rt.frame(1. / 60.);
+    assert!(rt.state.is_prompt_open());
+
+    // The person chooses at once: the script is answered and selects the session.
+    dismiss_and_request(
+        &mut rt,
+        "picker",
+        "session.select",
+        serde_json::json!({"session_id": "s"}),
+    );
+    rt.update(|s, tx| s.sync(0, tx));
+    assert!(
+        navigated(&rxs[0]),
+        "session.select must not wait out the shortcut that opened the picker"
+    );
+}
+
 #[test]
 fn session_select_can_follow_input_prompt_dismissal_in_the_same_update() {
     let (mut ws, rxs) = connected_ws(1);
