@@ -6,7 +6,7 @@
 //! Cards spring when the layout changes; the terminal grid inside never animates.
 use super::{
     activity::{PaneProgram, pane_activity, progress_bar, tab_progress, tab_word},
-    drag, find, floating_drag,
+    drag, find, floating_drag, pane_focus,
     pane_header::{self, Placement, full_bleed},
     panel::{Form, Intent, PanelKind},
     slots::{SLOT_HEADER, SlotCtx, SlotDrag, SlotState},
@@ -98,7 +98,7 @@ fn header(
     window: &Window,
     block: &str,
     width: f32,
-    focused: bool,
+    (focused, faded): (bool, bool),
     m: &Metrics,
     lead: f32,
 ) -> El {
@@ -108,7 +108,7 @@ fn header(
     let chip = pane_header::zoomed_chip(window, block);
     let id = block.to_owned();
     let menu_id = block.to_owned();
-    let fade = pane_header::header_opacity_in(s, &cx.key(block));
+    let fade = pane_header::header_opacity_in(s, &cx.key(block), faded);
     let slot = cx.id;
     let key = cx.key(block);
     let h = row()
@@ -228,7 +228,12 @@ fn header(
         None => h,
     };
     h.child(pane_header::actions_in(
-        s, cx, window, block, width, focused,
+        s,
+        cx,
+        window,
+        block,
+        width,
+        (focused, faded),
     ))
 }
 
@@ -355,6 +360,7 @@ pub(super) fn outlines(s: &Workspace, window: &Window, flat: bool) -> bool {
 }
 
 /// `card_bleed` fills the pane area. Compact density also draws flat, at its own bounds.
+/// `faded` is whether Fade inactive panes dims this pane, decided once for its slot.
 #[allow(clippy::too_many_arguments)]
 fn pane_card(
     s: &Workspace,
@@ -366,6 +372,7 @@ fn pane_card(
     state: CardState,
     input: bool,
     card_bleed: bool,
+    faded: bool,
 ) -> El {
     let bleed = card_bleed || s.settings.pane_density == PaneDensity::Compact;
     let lead = pane_header::lead(s, card_bleed);
@@ -412,6 +419,11 @@ fn pane_card(
             s.drop_hover = None;
             s.drop_files(&drop_id, paths);
         });
+    // Only the slot with the keyboard follows the pointer; another slot's panes wait for a
+    // click, which focuses their slot first.
+    if cx.focused {
+        c = pane_focus::follow(s, c, key.clone());
+    }
     // A flat single pane has no neighbour to distinguish; cards (including zoomed
     // cards) retain the existing density-following cue unless explicitly overridden.
     let outlined = focused && outlines(s, window, bleed);
@@ -446,7 +458,16 @@ fn pane_card(
         if clear > 0. {
             c = c.child(el().key("pane-header-clear").w_full().h(clear));
         }
-        c = c.child(header(s, cx, window, block, rect[2], focused, m, lead));
+        c = c.child(header(
+            s,
+            cx,
+            window,
+            block,
+            rect[2],
+            (focused, faded),
+            m,
+            lead,
+        ));
     }
     let c = match s.terminals.get(&key) {
         Some(t) => {
@@ -784,17 +805,27 @@ fn pane_card(
             let fill = t.body(&colors);
             // Keep each inset distinct: the find bar and its apron share the grid's
             // origin and available size, including a differently coloured body's border.
+            let (edge, radius) = if bleed {
+                (0., 0.)
+            } else {
+                (1., CARD_RADIUS - 1.)
+            };
+            // Under a header row the fill starts square, at the row; with none it has the
+            // card's top corners too and stays inside the top border.
+            let (above, crown) = if headed { (0., 0.) } else { (edge, radius) };
+            // An inactive pane's veil covers the terminal's fill and nothing of the card's
+            // border: the fill's own box, or the card's inside where the card is the fill.
+            let veil = faded.then(|| {
+                let inset = if fill == card() {
+                    [edge, above, edge, edge]
+                } else {
+                    [0.; 4]
+                };
+                pane_focus::veil(block, fill, inset, [crown, crown, radius, radius])
+            });
             let (body, top, side, lead, foot) = if fill == card() {
                 (col().w_full().px(pad_x).pb(pad_y), pad_y, pad_x, 0., pad_y)
             } else {
-                let (edge, radius) = if bleed {
-                    (0., 0.)
-                } else {
-                    (1., CARD_RADIUS - 1.)
-                };
-                // Under a header row the fill starts square, at the row; with none it has the
-                // card's top corners too and stays inside the top border.
-                let (above, crown) = if headed { (0., 0.) } else { (edge, radius) };
                 (
                     col()
                         .self_stretch()
@@ -838,7 +869,8 @@ fn pane_card(
                     .pt(top)
                     .instant_changes()
                     .motion(STILL)
-                    .child(content),
+                    .child(content)
+                    .children(veil),
             )
         }
         None => c.child(
@@ -875,7 +907,7 @@ fn pane_card(
     let top = pane_header::clearance_in(cx.area, rect);
     let floating = (placement == Placement::Floating).then(|| {
         pane_header::floating(
-            header(s, cx, window, block, rect[2], focused, m, lead),
+            header(s, cx, window, block, rect[2], (focused, faded), m, lead),
             !bleed,
             top,
         )
@@ -1567,6 +1599,11 @@ fn slot_area(s: &Workspace, cx: SlotCtx<'_>, mut area: El, m: &Metrics) -> El {
         layout::placements(current, preview.as_ref().map(|(k, r)| (k.as_str(), *r)));
     let bleed = full_bleed(s, current);
     let [ix, iy, iw, ih] = inner_in(s, cx.area);
+    // Whether inactive panes fade here, from the placements just made: once for the slot.
+    let fading = pane_focus::fading(s, panes.len());
+    if cx.focused {
+        area = pane_focus::watch(s, area);
+    }
 
     let emit_card = |placement: &layout::Placement| {
         let card_bleed = pane_header::placement_full_bleed(s, current, placement);
@@ -1595,6 +1632,7 @@ fn slot_area(s: &Workspace, cx: SlotCtx<'_>, mut area: El, m: &Metrics) -> El {
             state,
             is_focus && s.panel.is_none(),
             card_bleed,
+            pane_focus::fades(fading, cx, current, &placement.block),
         );
         let card = if cx.focused
             && drag::tiled_split(current)

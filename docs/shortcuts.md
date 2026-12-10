@@ -281,7 +281,12 @@ needed; an optional `window_id` selects a tab. It replies only after navigation 
 acknowledged, or fails after five seconds. Unknown sessions/tabs return
 `not_found`. All other view-only requests must match the host, session and pane on
 screen. Navigation runs only after a pause in typing, and never while a text field
-has focus. The pause must last at least 1.5 seconds. All view-only remote actions
+has focus. The pause must last at least 1.5 seconds, counted from the last input a
+live terminal took: a key sent to it (typed, or by `pane.send_key`), composed text,
+or a paste (the clipboard, the primary selection, Insert path or Go to directory).
+Caps Lock and Num Lock do not count, and neither does a key that a shortcut, popup
+or field took, so a `rex.ui` picker opened by a shortcut can select a session as
+soon as the picker closes. All view-only remote actions
 are refused while a text field has focus, a panel is open or a key sequence is
 pending.
 
