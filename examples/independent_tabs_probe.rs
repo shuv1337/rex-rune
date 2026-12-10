@@ -114,6 +114,7 @@ fn close_tab(host: &HostConnection, session: &str, window: &str) -> Result<()> {
         kind: HumanClose::Tab,
         payload: json!({"session_id":session,"window_id":window}),
         epoch: None,
+        undo_for_secs: None,
     })?;
     Ok(())
 }

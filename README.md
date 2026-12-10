@@ -45,7 +45,9 @@ client, launcher and icons, never the `rex` server.
   optional tab numbers (each tab's position, the index **Go to tab** takes).
   Close confirmation defaults to **Always**. Choose **Never** under Settings →
   Interface → Closing to close captured panes, tabs, sessions and floating
-  layers without asking.
+  layers without asking, or **If a program is running** to skip the question
+  only when every pane that would close shows an idle shell (a best-effort
+  check on API 33+ servers, backed by 10 minutes of **Undo close**).
 - **Panes.** Splits right, left, down, up or best fit; resize, balance, move to a
   tab, zoom, swap, rename, copy the pane ID, close and focus by direction.
   Headers show the pane's own program icon before its name, its activity word

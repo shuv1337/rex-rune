@@ -198,6 +198,7 @@ fn main() -> Result<()> {
             kind,
             payload: fields,
             epoch: None,
+            undo_for_secs: None,
         })?;
         wait(&host, gone, |m| {
             let view = m.views.get(&sid);

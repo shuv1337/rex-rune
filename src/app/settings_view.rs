@@ -40,8 +40,17 @@ const TOOLBARS: [ToolbarBehavior; 3] = [
 ];
 
 /// The Close confirmation choices, in the order the control lists them.
-const CLOSE_CONFIRMS: [CloseConfirm; 2] = [CloseConfirm::Always, CloseConfirm::Never];
+const CLOSE_CONFIRMS: [CloseConfirm; 3] = [
+    CloseConfirm::Always,
+    CloseConfirm::IfProgram,
+    CloseConfirm::Never,
+];
 const NO_UNDO_CLOSE_NOTE: &str = "Closes without undo are permanent.";
+const IF_PROGRAM_CLOSE_NOTE: &str = "Best effort. Undo close can bring it back.";
+const IF_PROGRAM_CLOSE_FOOTNOTE: &str = "If a program is running is a best-effort check. A \
+     close goes ahead without asking only when every pane it ends shows its shell, with nothing \
+     working or waiting for you. Undo close in Commands brings such a close back for 10 \
+     minutes. Floating layers, and servers that cannot undo a close, always ask.";
 
 fn pane_switch(
     key: &str,
@@ -407,10 +416,11 @@ fn interface(s: &Workspace) -> El {
                 "Ask before closing",
                 match s.settings.interface.close_confirm {
                     CloseConfirm::Always => "Panes, tabs, sessions and floating layers.",
+                    CloseConfirm::IfProgram => "Unless every pane that closes is an idle shell.",
                     CloseConfirm::Never => NO_UNDO_CLOSE_NOTE,
                 },
-                &["Always", "Never"],
-                &[None, Some(NO_UNDO_CLOSE_NOTE)],
+                &["Always", "If a program is running", "Never"],
+                &[None, Some(IF_PROGRAM_CLOSE_NOTE), Some(NO_UNDO_CLOSE_NOTE)],
                 CLOSE_CONFIRMS
                     .iter()
                     .position(|c| *c == s.settings.interface.close_confirm)
@@ -420,7 +430,12 @@ fn interface(s: &Workspace) -> El {
                         CLOSE_CONFIRMS[i.min(CLOSE_CONFIRMS.len() - 1)];
                     s.save();
                 },
-            )])],
+            )])]
+            .into_iter()
+            .chain(
+                (s.settings.interface.close_confirm == CloseConfirm::IfProgram)
+                    .then(|| footnote(IF_PROGRAM_CLOSE_FOOTNOTE)),
+            ),
         ),
         section(
             "Downloads",

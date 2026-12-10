@@ -10,7 +10,7 @@ use super::{
     workspace::Workspace,
 };
 use rex_rune::{
-    connection::{DEFAULT_TAB_LABEL, HostCommand, HumanClose},
+    connection::{DEFAULT_TAB_LABEL, HostCommand, HumanClose, quiet_close::Closing},
     settings::MutedTab,
 };
 use rexrs::api::session;
@@ -645,9 +645,14 @@ impl Workspace {
                 }
                 // The tabs named now are the ones that close, not ones opened meanwhile.
                 let payload = json!({"window_ids": others});
-                if self.skip_close_confirmation() {
+                let windows: Vec<String> = others.iter().map(|id| (*id).clone()).collect();
+                let closing = Closing::Tabs {
+                    session: &target.session,
+                    windows: &windows,
+                };
+                if let Some(unasked) = self.unasked_close(target.host, closing) {
                     self.close_panel(tx);
-                    self.confirmed_tab_close(&target, payload);
+                    self.confirmed_tab_close(&target, payload, unasked.undo_for_secs);
                     return;
                 }
                 let session = self.session_label(target.host, &target.session);
@@ -670,9 +675,13 @@ impl Workspace {
             }
             TabAction::Close => {
                 let payload = json!({"window_id": target.window});
-                if self.skip_close_confirmation() {
+                let closing = Closing::Tabs {
+                    session: &target.session,
+                    windows: std::slice::from_ref(&target.window),
+                };
+                if let Some(unasked) = self.unasked_close(target.host, closing) {
                     self.close_panel(tx);
-                    self.confirmed_tab_close(&target, payload);
+                    self.confirmed_tab_close(&target, payload, unasked.undo_for_secs);
                     return;
                 }
                 let title = format!("Close {}?", target.name);
@@ -688,7 +697,12 @@ impl Workspace {
     /// A confirmed Close tab or Close other tabs. The other tabs close one request each;
     /// one that closed since the question was asked is skipped, and nothing closes when the
     /// tab that was to stay is gone.
-    pub(super) fn confirmed_tab_close(&mut self, target: &TabTarget, payload: Value) {
+    pub(super) fn confirmed_tab_close(
+        &mut self,
+        target: &TabTarget,
+        payload: Value,
+        undo_for_secs: Option<u32>,
+    ) {
         let close = |s: &mut Self, mut payload: Value| {
             payload["session_id"] = json!(target.session);
             s.send(
@@ -697,6 +711,7 @@ impl Workspace {
                     kind: HumanClose::Tab,
                     payload,
                     epoch: None,
+                    undo_for_secs,
                 },
             );
         };

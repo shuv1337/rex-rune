@@ -351,7 +351,11 @@ fn closing_preference_is_searchable_and_saves_each_choice_locally() {
         s.settings_search_changed();
     });
     scroll_to_close_setting(&mut rt);
-    for (index, saved) in [(1, CloseConfirm::Never), (0, CloseConfirm::Always)] {
+    for (index, saved) in [
+        (2, CloseConfirm::Never),
+        (1, CloseConfirm::IfProgram),
+        (0, CloseConfirm::Always),
+    ] {
         click(&mut rt, "close-confirm");
         settle(&mut rt);
         click(&mut rt, &format!("entry:{index}"));
@@ -413,20 +417,78 @@ fn close_confirmation_settings_draw() {
         .filter(|e| e.path.contains("menu-surface"))
         .filter_map(|e| e.text.map(|text| (text, e.text_cut)))
         .collect();
-    for label in ["Always", "Never", "Closes without undo are permanent."] {
+    for label in [
+        "Always",
+        "If a program is running",
+        "Best effort. Undo close can bring it back.",
+        "Never",
+        "Closes without undo are permanent.",
+    ] {
         assert!(
             options.iter().any(|(t, cut)| t == label && !cut),
             "{options:?}"
         );
     }
     camera.snap(&mut rt, &format!("close-confirm-popup-{suffix}"));
-    click(&mut rt, "entry:1");
+    for (entry, words, name) in [
+        (2, "Closes without undo are permanent.", "never"),
+        (
+            1,
+            "Unless every pane that closes is an idle shell.",
+            "if-program",
+        ),
+    ] {
+        if !rt
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("menu-surface"))
+        {
+            click(&mut rt, "close-confirm");
+            settle(&mut rt);
+        }
+        click(&mut rt, &format!("entry:{entry}"));
+        settle(&mut rt);
+        scroll_to_close_setting(&mut rt);
+        assert!(matches!(kind(&rt), Some(PanelKind::Settings)));
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some(words) && !e.text_cut),
+            "{name}"
+        );
+        camera.snap(&mut rt, &format!("close-confirm-row-{name}-{suffix}"));
+    }
+    // The best-effort footnote shows only with its choice, whole and wrapped.
+    let footnote = rt
+        .elements()
+        .into_iter()
+        .find(|e| {
+            e.text
+                .as_deref()
+                .is_some_and(|t| t.starts_with("If a program is running is a best-effort"))
+        })
+        .expect("the footnote");
+    assert!(!footnote.text_cut);
+}
+
+#[test]
+fn the_best_effort_footnote_follows_its_choice() {
+    let mut rt = settings_at(SettingsSection::Interface, 1., (1024., 700.));
+    let footnote = |rt: &Runtime<Workspace>| {
+        rt.elements().iter().any(|e| {
+            e.text
+                .as_deref()
+                .is_some_and(|t| t.contains("Undo close in Commands brings such a close back"))
+        })
+    };
+    scroll_to_close_setting(&mut rt);
+    assert!(!footnote(&rt));
+    rt.update(|s, _| s.settings.interface.close_confirm = CloseConfirm::IfProgram);
     settle(&mut rt);
-    assert!(matches!(kind(&rt), Some(PanelKind::Settings)));
-    assert!(rt.elements().iter().any(|e| {
-        e.text.as_deref() == Some("Closes without undo are permanent.") && !e.text_cut
-    }));
-    camera.snap(&mut rt, &format!("close-confirm-row-never-{suffix}"));
+    assert!(footnote(&rt));
+    rt.update(|s, _| s.settings.interface.close_confirm = CloseConfirm::Never);
+    settle(&mut rt);
+    assert!(!footnote(&rt));
 }
 
 #[test]

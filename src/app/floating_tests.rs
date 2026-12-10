@@ -633,6 +633,41 @@ fn a_returned_layer_close_still_asks_under_never() {
 }
 
 #[test]
+fn a_layer_close_asks_under_if_a_program_is_running_even_over_idle_shells() {
+    let (mut ws, rx) = floating_workspace(
+        37,
+        vec![tiled(&["block:a"]), layer("floating", None, &["block:f"])],
+        "block:f",
+    );
+    ws.settings.interface.close_confirm = rex_rune::settings::interface::CloseConfirm::IfProgram;
+    let model = &mut ws.hosts[0].model;
+    for (pid, block) in [(10, "block:a"), (11, "block:f"), (12, "block:o")] {
+        model.places.insert(
+            block.into(),
+            rex_rune::connection::titles::Place {
+                shell: Some(pid),
+                ..Default::default()
+            },
+        );
+        model.foreground.insert(block.into(), vec![pid]);
+        model.status_read.insert(block.into());
+    }
+    // `session.close_layer` cannot be undone, so it asks...
+    run(&mut ws, "pane.close_layer");
+    assert!(matches!(
+        &ws.panel.as_ref().unwrap().kind,
+        PanelKind::Confirm { method, .. } if method == "session.close_layer"
+    ));
+    assert!(rx.is_empty());
+    // ...while the same idle pane on its own closes without a question.
+    ws.cancel_panel(&mut tx());
+    let target = ws.target("block:f").unwrap();
+    ws.perform(Intent::Pane(target, PaneAction::Close), &mut tx());
+    assert!(ws.panel.is_none());
+    assert_eq!(requests(&rx)[0].0, "block.close");
+}
+
+#[test]
 fn a_changed_or_reconnected_layer_closes_nothing() {
     for change in ["pane", "layer", "epoch"] {
         let (mut ws, rx) = floating_workspace(

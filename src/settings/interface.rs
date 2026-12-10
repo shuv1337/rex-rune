@@ -29,6 +29,9 @@ pub enum TabIconColor {
 #[serde(rename_all = "snake_case")]
 pub enum CloseConfirm {
     Never,
+    /// Close without asking only when every pane that would end shows its idle shell, held
+    /// longer for Undo close; best effort (`connection::quiet_close`).
+    IfProgram,
     /// Keep the existing confirmation, including the verified-empty session exception.
     #[default]
     #[serde(other)]
@@ -414,6 +417,7 @@ mod tests {
             json!({"interface": {}}),
             json!({"interface": {"close_confirm": "always"}}),
             json!({"interface": {"close_confirm": "future_mode"}}),
+            json!({"interface": {"close_confirm": "If_Program"}}),
         ] {
             let settings: Settings = serde_json::from_value(value).unwrap();
             assert_eq!(settings.interface.close_confirm, CloseConfirm::Always);
@@ -422,6 +426,7 @@ mod tests {
         let path = dir.path().join("workspace.json");
         for (mode, serialized) in [
             (CloseConfirm::Never, Some("never")),
+            (CloseConfirm::IfProgram, Some("if_program")),
             (CloseConfirm::Always, None),
         ] {
             let mut settings = Settings::default();

@@ -189,8 +189,17 @@ titles](parity-2026-11/generated-titles.md).
 to panes, tabs, sessions and floating layers, including Close other panes/tabs.
 **Always** is the default: it keeps the existing confirmations and still closes
 a verified-empty session without asking. **Never** (`"never"`) closes the
-captured target without asking. Uncached tabs and close actions returned by a
-server still require confirmation when offered. Closes without undo are
+captured target without asking. **If a program is running** (`"if_program"`) is
+a best-effort check: a pane, tab or session closes without asking only when the
+host is connected on API 33 or later and every pane the close ends is known from
+the session's opened view, shows its own shell in the foreground, has had its
+program status read and reports nothing working or waiting for you. Anything else,
+a floating layer included, asks as **Always** does. Rex reports what runs in a pane
+after the fact and has no close-only-if-idle request, so a program started just
+before the close can still end with it; a close that skipped its question asks Rex
+to hold it for 600 seconds (`undoable_for_secs`, the server's maximum) instead of
+60, so **Undo close** in Commands brings it back for 10 minutes. Uncached tabs and
+close actions returned by a server still require confirmation when offered. Closes without undo are
 permanent. Closing the app leaves server programs running. The default is
 omitted from the settings file, and unknown values fall back to **Always**.
 

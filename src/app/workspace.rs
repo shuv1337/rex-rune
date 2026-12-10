@@ -13,6 +13,7 @@ use rex_rune::{
     connection::{
         Command, DEFAULT_TAB_LABEL, HostCommand, HostConnection, HostModel, HumanClose, NewSession,
         Options, OwnMode,
+        quiet_close::{self, Closing},
         session_close::{self, Blocks},
     },
     layout::{Divider, shell_layout},
@@ -50,6 +51,14 @@ pub struct HostState {
     pub(super) session_close_checks: HashSet<String>,
     /// Remote URL budget for this saved host, retained across connection epochs.
     pub(super) url_opens: super::remote::UrlOpenRate,
+}
+
+/// A close going ahead without its question.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Unasked {
+    /// Some when it skipped the question only because nothing looked to be running, so Rex
+    /// holds it longer for Undo close.
+    pub undo_for_secs: Option<u32>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -2497,9 +2506,35 @@ impl Workspace {
         panel.anchor = Some((anchor.0 / scale, anchor.1 / scale));
     }
 
-    pub(super) fn skip_close_confirmation(&self) -> bool {
+    /// Whether closing `closing` on `host` goes ahead without its question: always under
+    /// Never, and under If a program is running only when every pane it ends looks like an
+    /// idle shell. Some carries how long Rex is asked to hold the close for Undo close.
+    pub(super) fn unasked_close(&self, host: usize, closing: Closing) -> Option<Unasked> {
+        if self.force_close_confirmation {
+            return None;
+        }
+        match self.settings.interface.close_confirm {
+            CloseConfirm::Always => None,
+            CloseConfirm::Never => Some(Unasked {
+                undo_for_secs: None,
+            }),
+            CloseConfirm::IfProgram => quiet_close::quiet(&self.hosts[host].model, closing)
+                .then_some(Unasked {
+                    undo_for_secs: Some(rex_rune::connection::MAX_UNDO_CLOSE_SECS),
+                }),
+        }
+    }
+
+    /// Closing a floating layer cannot be undone, so only Never skips its question.
+    pub(super) fn unasked_layer_close(&self) -> bool {
         !self.force_close_confirmation
             && self.settings.interface.close_confirm == CloseConfirm::Never
+    }
+
+    /// Whether any close might skip its question, before its target is settled.
+    fn close_may_skip(&self) -> bool {
+        !self.force_close_confirmation
+            && self.settings.interface.close_confirm != CloseConfirm::Always
     }
 
     /// Returned actions and ambiguous keyboard targets keep the existing prompt.
@@ -2519,7 +2554,7 @@ impl Workspace {
         // Only bypass confirmation when the focused block belongs to this tab.
         if panes > 1
             && let Some(target) = self.focused_block().and_then(|b| self.target(&b))
-            && (!self.skip_close_confirmation()
+            && (!self.close_may_skip()
                 || rex_rune::layers::layer_of(window, &target.block).is_some())
         {
             self.perform(Intent::Pane(target, PaneAction::Close), tx);
@@ -2699,7 +2734,7 @@ impl Workspace {
         {
             return;
         }
-        if self.skip_close_confirmation() {
+        if let Some(unasked) = self.unasked_close(target.host, Closing::Session(&target.session)) {
             let epoch = self.hosts[target.host].model.connection_epoch;
             self.close_panel(tx);
             self.send(
@@ -2708,6 +2743,7 @@ impl Workspace {
                     kind: HumanClose::Session,
                     payload: json!({"session_id": target.session}),
                     epoch: Some(epoch),
+                    undo_for_secs: unasked.undo_for_secs,
                 },
             );
             return;
@@ -2786,6 +2822,7 @@ impl Workspace {
                     kind: HumanClose::Session,
                     payload: json!({"session_id": reply.session}),
                     epoch: Some(reply.epoch),
+                    undo_for_secs: None,
                 },
             );
         } else {
@@ -2874,7 +2911,11 @@ impl Workspace {
             }
             PaneAction::Close => {
                 let payload = json!({"session_id":target.session,"block_id":target.block});
-                if self.skip_close_confirmation() {
+                let closing = Closing::Panes {
+                    session: &target.session,
+                    blocks: std::slice::from_ref(&target.block),
+                };
+                if let Some(unasked) = self.unasked_close(target.host, closing) {
                     self.close_panel(tx);
                     self.send(
                         target.host,
@@ -2882,6 +2923,7 @@ impl Workspace {
                             kind: HumanClose::Pane,
                             payload,
                             epoch: None,
+                            undo_for_secs: unasked.undo_for_secs,
                         },
                     );
                     return;
@@ -3636,7 +3678,7 @@ impl Workspace {
                     return;
                 }
                 if let Some(tab) = tab {
-                    self.confirmed_tab_close(&tab, payload);
+                    self.confirmed_tab_close(&tab, payload, None);
                     return;
                 }
                 if let Some(session) = session {
@@ -3648,13 +3690,14 @@ impl Workspace {
                             kind: HumanClose::Session,
                             payload,
                             epoch: None,
+                            undo_for_secs: None,
                         },
                     );
                     return;
                 }
                 match target.filter(|_| method == "block.close") {
                     Some(target) if payload.get("block_ids").is_some() => {
-                        self.confirmed_pane_close(&target, &payload);
+                        self.confirmed_pane_close(&target, &payload, None);
                     }
                     Some(target) => {
                         self.send(
@@ -3663,6 +3706,7 @@ impl Workspace {
                                 kind: HumanClose::Pane,
                                 payload,
                                 epoch: None,
+                                undo_for_secs: None,
                             },
                         );
                     }
@@ -3681,6 +3725,7 @@ impl Workspace {
                                     kind,
                                     payload,
                                     epoch: None,
+                                    undo_for_secs: None,
                                 },
                             );
                         }

@@ -1027,7 +1027,7 @@ fn commands_close_exact_targets_without_asking_under_never() {
         assert!(
             matches!(
                 first.try_recv(),
-                Ok(HostCommand::Close { kind: actual, payload: sent, epoch })
+                Ok(HostCommand::Close { kind: actual, payload: sent, epoch, undo_for_secs: None })
                     if actual == kind && sent == payload && epoch == expected_epoch
             ),
             "{id}"

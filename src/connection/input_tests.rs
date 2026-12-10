@@ -600,6 +600,7 @@ async fn dependent_operations_wait_behind_held_keys() {
                 kind: HumanClose::Session,
                 payload: json!({"session_id":SESSION}),
                 epoch: None,
+                undo_for_secs: None,
             },
             "client.undo_close" => HostCommand::UndoClose { epoch },
             "focus_history.reverse" => HostCommand::ReverseFocusHistory {

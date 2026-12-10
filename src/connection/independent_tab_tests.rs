@@ -617,6 +617,7 @@ async fn closes_undo_and_focus_history_choose_this_clients_tab() {
             kind: HumanClose::Tab,
             payload: json!({"session_id": S, "window_id": "t2"}),
             epoch: None,
+            undo_for_secs: None,
         })
         .unwrap();
     until(&host, |m| {
@@ -654,6 +655,7 @@ async fn closes_undo_and_focus_history_choose_this_clients_tab() {
             kind: HumanClose::Session,
             payload: json!({"session_id": R}),
             epoch: None,
+            undo_for_secs: None,
         })
         .unwrap();
     until(&host, |m| {

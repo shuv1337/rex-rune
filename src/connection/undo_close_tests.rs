@@ -12,6 +12,7 @@ fn close(host: &HostConnection, kind: HumanClose, target: Value) {
             kind,
             payload,
             epoch: None,
+            undo_for_secs: None,
         })
         .unwrap();
 }
@@ -116,12 +117,77 @@ fn undo_member_follows_the_revision_33_rename() {
     assert_eq!(DEFAULT_UNDO_CLOSE_SECS, 60);
     for revision in [0, 13, 19, 20, 32, 33, 37] {
         let mut payload = json!({"session_id":SESSION,"undoable":true,"undoable_for_secs":5});
-        mark_close_undoable(revision, &mut payload);
+        mark_close_undoable(revision, None, &mut payload);
         let mut expected = json!({"session_id":SESSION});
         if let Some((key, value)) = undo_member(revision) {
             expected[key] = value;
         }
         assert_eq!(payload, expected, "API {revision}");
+
+        // A longer hold is only ever said where the server reads it.
+        let mut payload = json!({"session_id":SESSION,"undoable":true,"undoable_for_secs":5});
+        mark_close_undoable(revision, Some(MAX_UNDO_CLOSE_SECS), &mut payload);
+        if revision >= UNDO_CLOSE_SECS_MIN_API_REVISION {
+            expected["undoable_for_secs"] = json!(600);
+        }
+        assert_eq!(payload, expected, "API {revision}, held 600 s");
+    }
+}
+
+/// What the worker puts on the wire for a close that skipped its question (held for 600 s)
+/// and one that asked (the default), at revisions either side of the rename.
+#[tokio::test]
+async fn a_close_held_longer_says_so_only_on_api_33_and_later() {
+    for revision in [32, 33, 37] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut ws = accept(&listener, "rex.control.v1").await;
+            start_mock(revision, &mut ws).await;
+            let held = if revision >= UNDO_CLOSE_SECS_MIN_API_REVISION {
+                [
+                    ("undoable_for_secs", json!(600)),
+                    ("undoable_for_secs", json!(60)),
+                ]
+            } else {
+                [("undoable", json!(true)), ("undoable", json!(true))]
+            };
+            for (seq, (key, value)) in (2..).zip(held) {
+                let req = next(&mut ws).await;
+                assert_eq!(req["method"], "block.close");
+                let mut expected = json!({"session_id":SESSION,"block_id":BLOCK});
+                expected[key] = value;
+                assert_eq!(req["payload"], expected, "API {revision}");
+                reply(&mut ws, &req, seq, json!({})).await;
+                let view = next(&mut ws).await;
+                assert_eq!(view["method"], "session.attach");
+                reply(
+                    &mut ws,
+                    &view,
+                    seq,
+                    json!({"client_id": "client:test", "view": view_of(SESSION)}),
+                )
+                .await;
+            }
+            sentinel(&mut ws).await;
+        });
+        let host = HostConnection::spawn(endpoint, None, None, None, false, None);
+        connected(&host).await;
+        for undo_for_secs in [Some(MAX_UNDO_CLOSE_SECS), None] {
+            host.commands
+                .send(HostCommand::Close {
+                    kind: HumanClose::Pane,
+                    payload: json!({"session_id":SESSION,"block_id":BLOCK}),
+                    epoch: None,
+                    undo_for_secs,
+                })
+                .unwrap();
+        }
+        send_sentinel(&host);
+        tokio::time::timeout(Duration::from_secs(8), server)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }
 

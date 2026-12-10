@@ -31,6 +31,7 @@ mod input;
 pub mod ports;
 mod prefetch;
 mod program_resume;
+pub mod quiet_close;
 mod report_seq;
 pub mod server_info;
 pub mod session_close;
@@ -967,6 +968,9 @@ pub const UNDO_CLOSE_MIN_API_REVISION: u32 = 20;
 pub const UNDO_CLOSE_SECS_MIN_API_REVISION: u32 = 33;
 /// What revision 20 to 32 servers always held a close for.
 pub const DEFAULT_UNDO_CLOSE_SECS: u32 = 60;
+/// The longest a revision 33 server holds a close; a close that skipped its question for
+/// [`quiet_close`] asks for all of it.
+pub const MAX_UNDO_CLOSE_SECS: u32 = 600;
 pub const UNDO_CLOSE_REQUIRES_API: &str = "Requires Rex Server API 20 or later";
 pub const UNDO_CLOSE_DISCONNECTED: &str = "Connect to the host to undo a close";
 pub const TRANSFER_WINDOW_MIN_API_REVISION: u32 = 22;
@@ -993,15 +997,19 @@ impl LayoutDrop {
     }
 }
 
-/// Marks a human close as undoable in the form the negotiated revision reads.
-fn mark_close_undoable(revision: u32, payload: &mut Value) {
+/// Marks a human close as undoable in the form the negotiated revision reads, held for
+/// `secs` (or [`DEFAULT_UNDO_CLOSE_SECS`]) where the revision lets the client say.
+fn mark_close_undoable(revision: u32, secs: Option<u32>, payload: &mut Value) {
     let Some(object) = payload.as_object_mut() else {
         return;
     };
     object.remove("undoable");
     object.remove("undoable_for_secs");
     if revision >= UNDO_CLOSE_SECS_MIN_API_REVISION {
-        object.insert("undoable_for_secs".into(), json!(DEFAULT_UNDO_CLOSE_SECS));
+        object.insert(
+            "undoable_for_secs".into(),
+            json!(secs.unwrap_or(DEFAULT_UNDO_CLOSE_SECS)),
+        );
     } else if revision >= UNDO_CLOSE_MIN_API_REVISION {
         object.insert("undoable".into(), json!(true));
     }
@@ -1070,6 +1078,9 @@ pub enum HostCommand {
         payload: Value,
         /// Session closes without a prompt are only valid on the captured connection.
         epoch: Option<u64>,
+        /// How long an API 33+ server holds the close for Undo close; None is
+        /// [`DEFAULT_UNDO_CLOSE_SECS`]. Earlier servers choose for themselves.
+        undo_for_secs: Option<u32>,
     },
     /// Read all blocks of an apparently empty session once, including detached blocks.
     CheckEmptySession {
@@ -4889,13 +4900,18 @@ async fn handle_command(
                     kind,
                     mut payload,
                     epoch,
+                    undo_for_secs,
                 } => {
                     if epoch.is_some_and(|epoch| {
                         epoch != shared.model.lock().expect("host model").connection_epoch
                     }) {
                         return Ok(CommandEffect::None);
                     }
-                    mark_close_undoable(control.welcome().api_revision, &mut payload);
+                    mark_close_undoable(
+                        control.welcome().api_revision,
+                        undo_for_secs,
+                        &mut payload,
+                    );
                     (std::borrow::Cow::Borrowed(kind.method()), payload)
                 }
                 HostCommand::Request { method, payload } => {
