@@ -106,17 +106,16 @@ pub fn lead(s: &Workspace, full_bleed: bool) -> f32 {
 pub const FADE: f32 = 0.85;
 
 /// Only the name and ordinary enabled icons use this; never a header/container opacity. A
-/// pane Fade inactive panes dims fades its header the same way, once.
+/// pane Fade inactive panes dims (`faded`) fades its header the same way, once.
 pub fn header_opacity_in(
     s: &Workspace,
-    cx: super::slots::SlotCtx<'_>,
-    window: &Window,
-    block: &str,
+    key: &(super::workspace::HostId, String),
+    faded: bool,
 ) -> f32 {
     let i = &s.settings.interface;
-    if (i.fade_inactive_pane_headers && s.focused_key().as_ref() != Some(&cx.key(block)))
+    if faded
+        || (i.fade_inactive_pane_headers && s.focused_key().as_ref() != Some(key))
         || (i.fade_pane_headers_in_inactive_window && !s.window_focused)
-        || super::pane_focus::fades(s, cx, window, block)
     {
         FADE
     } else {
@@ -354,20 +353,23 @@ pub fn actions(s: &Workspace, window: &Window, block: &str, width: f32, lit: boo
         window,
         block,
         width,
-        lit,
+        // The title row's pane is its tab's only one, which never fades.
+        (lit, false),
     )
 }
 
+/// `look` is whether the header is the focused pane's (lit) and whether Fade inactive panes
+/// dims its pane.
 pub fn actions_in(
     s: &Workspace,
     cx: super::slots::SlotCtx<'_>,
     window: &Window,
     block: &str,
     width: f32,
-    lit: bool,
+    (lit, faded): (bool, bool),
 ) -> El {
     let rest = rgb(muted()).alpha(if lit { 1. } else { 0.7 });
-    let fade = header_opacity_in(s, cx, window, block);
+    let fade = header_opacity_in(s, &cx.key(block), faded);
     let hint = |label: &str, action: &str, args: Value| {
         let keys = s.shortcut_detail(action, &args);
         if keys.is_empty() {

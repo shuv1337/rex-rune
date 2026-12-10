@@ -173,7 +173,6 @@ fn both_switches_default_off_search_save_and_fit_at_minimum_size() {
         assert!(again.settings.interface.fade_inactive_panes);
         assert!(again.settings.interface.focus_follows_mouse);
         assert!(host.is_empty() && rt.state.claimed.is_empty());
-        std::fs::remove_file(&rt.state.settings_path).ok();
     }
 }
 
@@ -367,8 +366,6 @@ fn the_veil_covers_only_inactive_terminals_and_changes_nothing_they_draw() {
                     .all(|e| e.key.as_deref() != Some("pane-veil:block:c")),
                 "nothing fades out: {case}"
             );
-
-            std::fs::remove_file(&rt.state.settings_path).ok();
         }
     }
 }
@@ -395,7 +392,6 @@ fn a_lone_or_zoomed_pane_never_fades_and_a_light_or_themed_background_veils_in_i
         );
         sent.drain();
         nothing(&host, &sent, "a lone pane");
-        std::fs::remove_file(&rt.state.settings_path).ok();
     }
 
     // Zoomed over the whole tab: one pane on screen, focused or not.
@@ -423,7 +419,6 @@ fn a_lone_or_zoomed_pane_never_fades_and_a_light_or_themed_background_veils_in_i
             "block:b"
         };
         assert_eq!(veiled(&rt), [other]);
-        std::fs::remove_file(&rt.state.settings_path).ok();
     }
 
     // A program's light background (OSC 11) is veiled in that colour, more lightly; a
@@ -478,7 +473,6 @@ fn a_lone_or_zoomed_pane_never_fades_and_a_light_or_themed_background_veils_in_i
         element(&rt, "pane-veil:block:b").fill,
         rgb(0x30_20_28).alpha(VEIL_ON_DARK)
     );
-    std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
 /// Tab "dev": a tiled pane `block:a` with `block:f` floating over its middle.
@@ -565,7 +559,6 @@ fn floating_cards_and_a_tiled_zoom_behind_them_fade_each_on_its_own() {
     settle(&mut rt);
     assert_eq!(veiled(&rt), Vec::<String>::new());
     nothing(&host, &sent, "fading asks Rex for nothing");
-    std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
 #[test]
@@ -621,7 +614,6 @@ fn a_hover_focuses_once_after_its_delay_and_never_for_the_focused_pane() {
     // Hovering changed no state ahead of the server and took the keyboard from nothing.
     assert_eq!(rt.state.focused_block().as_deref(), Some("block:c"));
     assert_eq!(asked(&host), (vec![], vec![]));
-    std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
 #[test]
@@ -641,7 +633,6 @@ fn a_pass_over_a_pane_and_a_gutter_focus_nothing() {
     rt.pointer_move(dx, dy);
     frames(&mut rt, 60);
     nothing(&host, &sent, "the divider is not a pane");
-    std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
 #[test]
@@ -660,23 +651,78 @@ fn a_held_button_or_a_drag_never_lets_a_hover_focus() {
         other.iter().all(|kind| kind == "terminal"),
         "only the selection's own reports: {other:?}"
     );
+    // Released, and moved on inside the pane a frame later, before any delay could pass:
+    // the pane was entered with a button held, and stays that way until the pointer leaves.
     rt.pointer_up(x, y);
-    frames(&mut rt, 60);
-    assert_eq!(asked(&sent).0, Vec::<String>::new(), "released, at rest");
-    assert_eq!(asked(&host), (vec![], vec![]));
-    // The drag only overshot into the pane: moving on inside it focuses nothing either.
+    rt.frame(1. / 60.);
     rt.pointer_move(x + 4., y);
     frames(&mut rt, 30);
     assert_eq!(
         asked(&sent).0,
         Vec::<String>::new(),
-        "it was entered with a button held"
+        "an overshoot is not a crossing"
     );
-    // Crossing into it with no button held is an ordinary hover.
+    for step in 0..6 {
+        rt.pointer_move(x + 4. + step as f32, y + step as f32);
+        frames(&mut rt, 10);
+    }
+    assert_eq!(
+        asked(&sent).0,
+        Vec::<String>::new(),
+        "however it moves there"
+    );
+    assert_eq!(asked(&host), (vec![], vec![]));
+    // Out and back in with no button held is a crossing: exactly one request.
     rest_in(&mut rt, "grid:block:b");
     rest_in(&mut rt, "grid:block:c");
     assert_eq!(asked(&sent), (vec!["block:c".to_owned()], vec![]));
-    std::fs::remove_file(&rt.state.settings_path).ok();
+    frames(&mut rt, 60);
+    nothing(&host, &sent, "once");
+
+    // Leaving for the gutter, or for the toolbar, and coming back is a crossing too.
+    for outside in ["gutter", "toolbar"] {
+        let (mut rt, host, sent) = scene(follows);
+        rest_in(&mut rt, "grid:block:b");
+        let (bx, by) = centre(&rt, "grid:block:b");
+        let (x, y) = centre(&rt, "grid:block:c");
+        rt.pointer_down(bx, by);
+        rt.pointer_move(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1. / 60.);
+        rt.pointer_move(x + 4., y);
+        frames(&mut rt, 30);
+        assert_eq!(asked(&sent).0, Vec::<String>::new(), "{outside}: overshoot");
+        let (ox, oy) = if outside == "gutter" {
+            centre(&rt, "divider:block:b:block:c")
+        } else {
+            (x, 20.)
+        };
+        rt.pointer_move(ox, oy);
+        frames(&mut rt, 4);
+        rt.pointer_move(x, y);
+        frames(&mut rt, 30);
+        assert_eq!(asked(&sent).0, ["block:c"], "back from the {outside}");
+        assert_eq!(asked(&host), (vec![], vec![]));
+    }
+
+    // A quick pass over the pane into the gutter, then a divider dragged back into it and
+    // dropped: the earlier pass does not make the drag a crossing.
+    let (mut rt, host, sent) = scene(follows);
+    rest_in(&mut rt, "grid:block:b");
+    let (x, y) = centre(&rt, "grid:block:c");
+    let (dx, dy) = centre(&rt, "divider:block:b:block:c");
+    rt.pointer_move(x, y);
+    rt.frame(1. / 60.);
+    rt.pointer_move(dx, dy);
+    rt.frame(1. / 60.);
+    rt.pointer_down(dx, dy);
+    rt.pointer_move(dx + 40., dy);
+    rt.pointer_up(dx + 40., dy);
+    rt.frame(1. / 60.);
+    rt.pointer_move(dx + 44., dy);
+    frames(&mut rt, 60);
+    assert_eq!(asked(&sent).0, Vec::<String>::new(), "dropped in the pane");
+    assert_eq!(asked(&host).0, Vec::<String>::new());
 
     // The secondary button, held and moved across.
     let (mut rt, host, sent) = scene(follows);
@@ -690,7 +736,6 @@ fn a_held_button_or_a_drag_never_lets_a_hover_focus() {
     rt.secondary_up(x, y);
     frames(&mut rt, 60);
     nothing(&host, &sent, "and released at rest");
-    std::fs::remove_file(&rt.state.settings_path).ok();
 
     // The middle button, with PRIMARY paste taking middle presses.
     let (mut rt, host, sent) = scene(|ws| {
@@ -705,7 +750,6 @@ fn a_held_button_or_a_drag_never_lets_a_hover_focus() {
     frames(&mut rt, 60);
     assert_eq!(asked(&sent).0, Vec::<String>::new(), "middle held");
     assert_eq!(asked(&host), (vec![], vec![]));
-    std::fs::remove_file(&rt.state.settings_path).ok();
 
     // A split divider dragged into the other pane.
     let (mut rt, host, sent) = scene(follows);
@@ -721,7 +765,6 @@ fn a_held_button_or_a_drag_never_lets_a_hover_focus() {
     frames(&mut rt, 60);
     assert_eq!(asked(&sent).0, Vec::<String>::new());
     assert_eq!(asked(&host).0, Vec::<String>::new());
-    std::fs::remove_file(&rt.state.settings_path).ok();
 
     // A finger: dragged from one pane into the other and lifted there.
     let (mut rt, host, sent) = scene(follows);
@@ -750,14 +793,13 @@ fn a_held_button_or_a_drag_never_lets_a_hover_focus() {
         "a finger has no hover"
     );
     assert_eq!(asked(&host), (vec![], vec![]));
-    std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
 #[test]
 fn a_popup_dialog_prompt_copy_mode_find_bar_or_unfocused_window_keeps_focus_where_it_is() {
     use rex_rune::connection::prompt::{PromptEvent, PromptEventKind};
     type Open = fn(&mut Workspace, &mut rune::Tx);
-    let cases: [(&str, Open); 6] = [
+    let cases: [(&str, Open); 7] = [
         ("pane menu", |s, _| s.pane_menu("block:b".into(), None)),
         ("commands", |s, _| s.picker(false)),
         ("settings", |s, tx| s.perform(Intent::Settings, tx)),
@@ -784,6 +826,10 @@ fn a_popup_dialog_prompt_copy_mode_find_bar_or_unfocused_window_keeps_focus_wher
             s.open_search();
             assert!(s.active_terminal().unwrap().search.is_some());
         }),
+        // A file dragged in from another app, over the focused pane and on its way across.
+        ("file drag", |s, _| {
+            s.drop_hover = Some(s.term_key("block:b"))
+        }),
     ];
     for (name, open) in cases {
         let (mut rt, host, sent) = scene(follows);
@@ -805,9 +851,9 @@ fn a_popup_dialog_prompt_copy_mode_find_bar_or_unfocused_window_keeps_focus_wher
         match name {
             "copy mode" => assert!(rt.state.in_copy_mode()),
             "find bar" => assert!(rt.state.active_terminal().unwrap().search.is_some()),
+            "file drag" => assert!(rt.state.drop_hover.is_some()),
             _ => assert!(rt.state.panel.is_some(), "{name} is still open"),
         }
-        std::fs::remove_file(&rt.state.settings_path).ok();
     }
 
     // The window without focus: nothing, and coming back with the pointer where it was
@@ -836,7 +882,6 @@ fn a_popup_dialog_prompt_copy_mode_find_bar_or_unfocused_window_keeps_focus_wher
     rest_in(&mut rt, "grid:block:b");
     rest_in(&mut rt, "grid:block:c");
     assert_eq!(asked(&sent).0, ["block:c"]);
-    std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
 #[test]
@@ -855,7 +900,6 @@ fn a_resting_pointer_never_takes_focus_from_the_keyboard_or_a_new_layout() {
         frames(&mut rt, 10);
     }
     nothing(&host, &sent, "the keyboard's choice stands");
-    std::fs::remove_file(&rt.state.settings_path).ok();
 
     // A tab switched to under a resting pointer: the pane that appears there keeps the
     // focus Rex gave its tab.
@@ -901,7 +945,6 @@ fn a_resting_pointer_never_takes_focus_from_the_keyboard_or_a_new_layout() {
     rest_in(&mut rt, "grid:block:b");
     rest_in(&mut rt, "grid:block:c");
     assert_eq!(asked(&sent).0, ["block:c"]);
-    std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
 #[test]
@@ -970,7 +1013,46 @@ fn a_hover_sends_no_input_keeps_selections_and_ends_a_focus_walk_only_when_it_fo
         assert_same(before, &subtree(&rt, &format!("grid:{block}")));
     }
     assert!(rt.state.claimed.is_empty());
-    std::fs::remove_file(&rt.state.settings_path).ok();
+
+    // A request that could not be queued (the host's worker is gone) asked for nothing: the
+    // walk is not ended for it.
+    let (mut rt, host, sent) = scene(follows);
+    drop(sent);
+    rest_in(&mut rt, "grid:block:b");
+    rt.update(|s, _| s.focus_history.walk = Some(walk.clone()));
+    rest_in(&mut rt, "grid:block:c");
+    assert_eq!(rt.state.focus_history.walk, Some(walk));
+    assert_eq!(asked(&host), (vec![], vec![]));
+}
+
+#[test]
+fn a_hover_asks_only_the_connection_the_pointer_crossed_in_on() {
+    // The host reconnects during the delay and the pane comes back under the same id: the
+    // crossing was into the old connection's pane, and asks nothing of the new one.
+    let (mut rt, host, sent) = scene(follows);
+    rest_in(&mut rt, "grid:block:b");
+    let (x, y) = centre(&rt, "grid:block:c");
+    rt.pointer_move(x, y);
+    frames(&mut rt, 3);
+    rt.update(|s, _| s.hosts[0].model.connection_epoch += 1);
+    frames(&mut rt, 60);
+    nothing(&host, &sent, "a stale crossing");
+    rt.pointer_move(x + 4., y);
+    frames(&mut rt, 30);
+    nothing(&host, &sent, "still the same stay");
+    // Crossing in again is on the new connection.
+    rest_in(&mut rt, "grid:block:b");
+    rest_in(&mut rt, "grid:block:c");
+    assert_eq!(asked(&sent), (vec!["block:c".to_owned()], vec![]));
+    assert_eq!(asked(&host), (vec![], vec![]));
+
+    // The host drops during the delay: nothing is sent into a connection that is gone.
+    rest_in(&mut rt, "grid:block:b");
+    rt.pointer_move(x, y);
+    frames(&mut rt, 3);
+    rt.update(|s, _| s.hosts[0].model.connected = false);
+    frames(&mut rt, 60);
+    nothing(&host, &sent, "disconnected");
 }
 
 #[test]
@@ -998,7 +1080,6 @@ fn a_floating_pane_takes_a_hover_like_a_click_and_hides_the_pane_under_it() {
     frames(&mut rt, 30);
     assert_eq!(asked(&sent), (vec!["block:t".to_owned()], vec![]));
     assert_eq!(asked(&host), (vec![], vec![]));
-    std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
 /// Real-font evidence only when requested; run individually, never with parallel font loaders.
@@ -1081,5 +1162,4 @@ fn pane_fade_focus_draw() {
     });
     settle(&mut rt);
     camera.snap(&mut rt, "pane-fade-focus-settings");
-    std::fs::remove_file(&rt.state.settings_path).ok();
 }
