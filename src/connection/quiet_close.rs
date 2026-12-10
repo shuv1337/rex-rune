@@ -27,8 +27,8 @@ pub enum Closing<'a> {
 }
 
 /// True only when the host is connected on API 33 or later (where a close can be held for
-/// longer than a minute), every pane the close would end is known from the session's opened
-/// view, there is at least one, and each of them has its own shell in front with no program
+/// longer than a minute), this connection is attached to the session, every pane the close
+/// would end is known from the session's opened view, there is at least one, and each of them has its own shell in front with no program
 /// status saying it is working or waiting for the person.
 pub fn quiet(model: &HostModel, closing: Closing) -> bool {
     model.connected
@@ -46,8 +46,9 @@ fn affected<'a>(model: &'a HostModel, closing: Closing<'a>) -> Option<Vec<&'a st
         | Closing::Tabs { session, .. }
         | Closing::Session(session) => session,
     };
-    // A layout read only for Activity is not a session this client has opened and kept.
-    if model.background_views.contains(session) {
+    // Rex holds a close for Undo close only for a client attached to its session, and a
+    // cached view (one read for Activity or after a request) does not mean attached.
+    if !model.attached.contains(session) || model.background_views.contains(session) {
         return None;
     }
     let view = model.views.get(session)?;

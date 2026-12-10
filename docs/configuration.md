@@ -198,7 +198,9 @@ a floating layer included, asks as **Always** does. Rex reports what runs in a p
 after the fact and has no close-only-if-idle request, so a program started just
 before the close can still end with it; a close that skipped its question asks Rex
 to hold it for 600 seconds (`undoable_for_secs`, the server's maximum) instead of
-60, so **Undo close** in Commands brings it back for 10 minutes. Uncached tabs and
+60, so **Undo close** in Commands brings it back for up to 10 minutes (leaving the
+session frees held closes sooner). It is also bound to the connection it was checked
+on, and asks for a session this connection has not attached. Uncached tabs and
 close actions returned by a server still require confirmation when offered. Closes without undo are
 permanent. Closing the app leaves server programs running. The default is
 omitted from the settings file, and unknown values fall back to **Always**.

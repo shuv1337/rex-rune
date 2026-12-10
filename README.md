@@ -47,7 +47,7 @@ client, launcher and icons, never the `rex` server.
   Interface → Closing to close captured panes, tabs, sessions and floating
   layers without asking, or **If a program is running** to skip the question
   only when every pane that would close shows an idle shell (a best-effort
-  check on API 33+ servers, backed by 10 minutes of **Undo close**).
+  check on API 33+ servers, backed by up to 10 minutes of **Undo close**).
 - **Panes.** Splits right, left, down, up or best fit; resize, balance, move to a
   tab, zoom, swap, rename, copy the pane ID, close and focus by direction.
   Headers show the pane's own program icon before its name, its activity word

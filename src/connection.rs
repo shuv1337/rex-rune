@@ -666,6 +666,10 @@ pub struct HostModel {
     /// Most recent read-only directory reply; only its browser/request may consume it.
     pub directory: Option<Arc<directory::Reply>>,
     pub views: HashMap<String, session::ViewResponse>,
+    /// Sessions this control connection has attached (`session.bootstrap` or
+    /// `session.attach`), as the worker tracks them. A cached view alone does not mean
+    /// attached, and Rex holds closes for Undo close only for an attached client.
+    pub attached: HashSet<String>,
     /// Sessions whose layout is held only for activity: read in the background and never
     /// selected on this connection. The app lists and steps through their tabs only where
     /// it lists them, so knowing a layout is not the same as having opened the session.
@@ -684,7 +688,8 @@ pub struct HostModel {
     pub foreground: HashMap<String, Vec<u64>>,
     /// Each terminal block's title, as a program last set it, and the pid that set it.
     pub titles: HashMap<String, (String, Option<u64>)>,
-    /// Each terminal's foreground directory, home and own shell, for display-only titles.
+    /// Each terminal's foreground directory, home and own shell, for display-only titles;
+    /// Ask before closing's best-effort check ([`quiet_close`]) also reads the shell.
     pub places: HashMap<String, titles::Place>,
     /// Each terminal block's OSC 9;4 progress, until its program removes it.
     pub progress: HashMap<String, TerminalProgress>,
@@ -700,7 +705,8 @@ pub struct HostModel {
     /// before-and-after comparison over instead of reading the gap as programs finishing.
     pub activity_epoch: u64,
     /// Panes whose program status was read on this connection: a first report from one of
-    /// these is a state this client watched begin. Presentation only.
+    /// these is a state this client watched begin. Presentation only, except that Ask before
+    /// closing's best-effort check ([`quiet_close`]) reads it as "status known".
     pub status_read: HashSet<String>,
     /// Initial activity coverage on this connection, not a read receipt.
     pub activity_reading: bool,
@@ -1932,6 +1938,12 @@ async fn attach_within(
         tokio::time::timeout(timeout, control.call_with_seq(session::Attach::new(id))).await??;
     state.view_seq.insert(id.into(), reply.seq);
     state.attached.insert(id.into());
+    shared
+        .model
+        .lock()
+        .expect("host model")
+        .attached
+        .insert(id.into());
     replace_view(shared, state, sweep, id, reply.value.view);
     Ok(())
 }
@@ -2063,6 +2075,12 @@ async fn refresh_background_within(
         tokio::time::timeout(timeout, control.call_with_seq(session::Attach::new(id))).await??;
     state.view_seq.insert(id.into(), reply.seq);
     state.attached.insert(id.into());
+    shared
+        .model
+        .lock()
+        .expect("host model")
+        .attached
+        .insert(id.into());
     replace_view(shared, state, sweep, id, reply.value.view);
     Ok(())
 }
@@ -2150,6 +2168,7 @@ async fn list_within(
             for block in &blocks {
                 m.forget_block(block);
             }
+            m.attached.remove(&id);
             removed.push((id, blocks));
         }
         if m.selected.as_ref().is_some_and(|id| !current.contains(id)) {
@@ -2480,6 +2499,7 @@ fn remove_session(
         if m.selected.as_deref() == Some(id) {
             m.selected = None;
         }
+        m.attached.remove(id);
     });
     sweep.cancel_session(id);
     state.forget_session(id, forgotten);
@@ -2510,6 +2530,12 @@ fn apply_bootstrap(
             .view_seq
             .insert(attached.session.session_id.clone(), reply.seq);
         state.attached.insert(attached.session.session_id.clone());
+        shared
+            .model
+            .lock()
+            .expect("host model")
+            .attached
+            .insert(attached.session.session_id.clone());
         apply_view(shared, &attached.session.session_id, attached.view);
     }
     state.add_tickets(boot.data_tickets, started);
@@ -3055,6 +3081,7 @@ async fn run_host(
                 m.tailscale_result = None;
                 m.views.clear();
                 m.background_views.clear();
+                m.attached.clear();
                 // Reports made while disconnected were missed; the per-connection pass refills them.
                 m.activity.clear();
                 m.status_read.clear();
@@ -4936,6 +4963,12 @@ async fn handle_command(
                 state.attach_restored_selection = false;
                 if let Some(detached) = session_id.as_deref() {
                     state.attached.remove(detached);
+                    shared
+                        .model
+                        .lock()
+                        .expect("host model")
+                        .attached
+                        .remove(detached);
                 }
                 None
             } else {

@@ -7,7 +7,7 @@ use super::{
     panel::{Entry, Form, Intent, PanelKind},
     theme::*,
     widgets::glyph,
-    workspace::Workspace,
+    workspace::{Hold, Workspace},
 };
 use rex_rune::{
     connection::{DEFAULT_TAB_LABEL, HostCommand, HumanClose, quiet_close::Closing},
@@ -650,9 +650,9 @@ impl Workspace {
                     session: &target.session,
                     windows: &windows,
                 };
-                if let Some(unasked) = self.unasked_close(target.host, closing) {
+                if let Some(hold) = self.unasked_close(target.host, closing) {
                     self.close_panel(tx);
-                    self.confirmed_tab_close(&target, payload, unasked.undo_for_secs);
+                    self.confirmed_tab_close(&target, payload, hold);
                     return;
                 }
                 let session = self.session_label(target.host, &target.session);
@@ -679,9 +679,9 @@ impl Workspace {
                     session: &target.session,
                     windows: std::slice::from_ref(&target.window),
                 };
-                if let Some(unasked) = self.unasked_close(target.host, closing) {
+                if let Some(hold) = self.unasked_close(target.host, closing) {
                     self.close_panel(tx);
-                    self.confirmed_tab_close(&target, payload, unasked.undo_for_secs);
+                    self.confirmed_tab_close(&target, payload, hold);
                     return;
                 }
                 let title = format!("Close {}?", target.name);
@@ -697,12 +697,7 @@ impl Workspace {
     /// A confirmed Close tab or Close other tabs. The other tabs close one request each;
     /// one that closed since the question was asked is skipped, and nothing closes when the
     /// tab that was to stay is gone.
-    pub(super) fn confirmed_tab_close(
-        &mut self,
-        target: &TabTarget,
-        payload: Value,
-        undo_for_secs: Option<u32>,
-    ) {
+    pub(super) fn confirmed_tab_close(&mut self, target: &TabTarget, payload: Value, hold: Hold) {
         let close = |s: &mut Self, mut payload: Value| {
             payload["session_id"] = json!(target.session);
             s.send(
@@ -710,8 +705,8 @@ impl Workspace {
                 HostCommand::Close {
                     kind: HumanClose::Tab,
                     payload,
-                    epoch: None,
-                    undo_for_secs,
+                    epoch: hold.epoch,
+                    undo_for_secs: hold.undo_for_secs,
                 },
             );
         };

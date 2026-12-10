@@ -641,6 +641,7 @@ fn a_layer_close_asks_under_if_a_program_is_running_even_over_idle_shells() {
     );
     ws.settings.interface.close_confirm = rex_rune::settings::interface::CloseConfirm::IfProgram;
     let model = &mut ws.hosts[0].model;
+    model.attached.insert("s".into());
     for (pid, block) in [(10, "block:a"), (11, "block:f"), (12, "block:o")] {
         model.places.insert(
             block.into(),

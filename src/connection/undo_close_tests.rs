@@ -134,8 +134,9 @@ fn undo_member_follows_the_revision_33_rename() {
     }
 }
 
-/// What the worker puts on the wire for a close that skipped its question (held for 600 s)
-/// and one that asked (the default), at revisions either side of the rename.
+/// What the worker puts on the wire for a close that skipped its question (held for 600 s,
+/// on the connection it was checked on) and one that asked (the default), at revisions either
+/// side of the rename.
 #[tokio::test]
 async fn a_close_held_longer_says_so_only_on_api_33_and_later() {
     for revision in [32, 33, 37] {
@@ -173,12 +174,18 @@ async fn a_close_held_longer_says_so_only_on_api_33_and_later() {
         });
         let host = HostConnection::spawn(endpoint, None, None, None, false, None);
         connected(&host).await;
-        for undo_for_secs in [Some(MAX_UNDO_CLOSE_SECS), None] {
+        let current = epoch(&host);
+        // A silent close checked on an earlier connection is dropped, not sent on this one.
+        for (epoch, undo_for_secs) in [
+            (Some(current - 1), Some(MAX_UNDO_CLOSE_SECS)),
+            (Some(current), Some(MAX_UNDO_CLOSE_SECS)),
+            (None, None),
+        ] {
             host.commands
                 .send(HostCommand::Close {
                     kind: HumanClose::Pane,
                     payload: json!({"session_id":SESSION,"block_id":BLOCK}),
-                    epoch: None,
+                    epoch,
                     undo_for_secs,
                 })
                 .unwrap();
@@ -497,6 +504,78 @@ async fn undo_close_stale_and_disconnected_commands_are_never_replayed() {
         .send(HostCommand::UndoClose { epoch: original })
         .unwrap();
     send_sentinel(&host);
+    tokio::time::timeout(Duration::from_secs(8), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// `HostModel::attached` mirrors this connection's attachments: the bootstrapped session is
+/// attached, a view cached by a request's refresh is not, and a detach removes it.
+#[tokio::test]
+async fn only_attached_sessions_count_as_attached() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut ws = accept(&listener, "rex.control.v1").await;
+        welcome(&mut ws, 37).await;
+        let req = recv(&mut ws).await;
+        assert_eq!(req["method"], "session.bootstrap");
+        let mut initial = serde_json::to_value(boot()).unwrap();
+        initial["attach_all"]["sessions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"session_id":OTHER,"label":"other"}));
+        reply(&mut ws, &req, 1, initial).await;
+        let mut seq = 1;
+        let mut attaches = Vec::new();
+        let mut sentinels = 0;
+        while sentinels < 2 {
+            let req = next(&mut ws).await;
+            let session = req["payload"]["session_id"].as_str().unwrap_or_default();
+            seq += 1;
+            let response = match req["method"].as_str().unwrap() {
+                "session.view" => view_of(session),
+                "session.attach" => {
+                    attaches.push(session.to_owned());
+                    json!({"client_id":"client:test","view":view_of(session)})
+                }
+                "com.superlogical.terminal.program_status" => json!({"records":[]}),
+                "test.sentinel" => {
+                    sentinels += 1;
+                    json!({})
+                }
+                _ => json!({}),
+            };
+            reply(&mut ws, &req, seq, response).await;
+        }
+        assert!(!attaches.iter().any(|s| s == OTHER), "{attaches:?}");
+    });
+    let host = HostConnection::spawn(endpoint, None, None, None, false, None);
+    connected(&host).await;
+    until(&host, |m| m.attached.contains(SESSION)).await;
+    // Moving an unopened session refreshes its view without attaching to it.
+    host.commands
+        .send(HostCommand::Request {
+            method: "session.move".into(),
+            payload: json!({"session_id":OTHER}),
+        })
+        .unwrap();
+    send_sentinel(&host);
+    until(&host, |m| m.views.contains_key(OTHER)).await;
+    {
+        let model = host.model.lock().unwrap();
+        assert!(!model.attached.contains(OTHER));
+        assert!(model.attached.contains(SESSION));
+    }
+    host.commands
+        .send(HostCommand::Request {
+            method: "session.detach".into(),
+            payload: json!({"session_id":SESSION}),
+        })
+        .unwrap();
+    send_sentinel(&host);
+    until(&host, |m| !m.attached.contains(SESSION)).await;
     tokio::time::timeout(Duration::from_secs(8), server)
         .await
         .unwrap()

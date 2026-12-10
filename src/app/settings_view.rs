@@ -49,8 +49,8 @@ const NO_UNDO_CLOSE_NOTE: &str = "Closes without undo are permanent.";
 const IF_PROGRAM_CLOSE_NOTE: &str = "Best effort. Undo close can bring it back.";
 const IF_PROGRAM_CLOSE_FOOTNOTE: &str = "If a program is running is a best-effort check. A \
      close goes ahead without asking only when every pane it ends shows its shell, with nothing \
-     working or waiting for you. Undo close in Commands brings such a close back for 10 \
-     minutes. Floating layers, and servers that cannot undo a close, always ask.";
+     working or waiting for you. Undo close in Commands brings such a close back for up to 10 \
+     minutes. Floating layers always ask. So do servers too old to hold a close that long.";
 
 fn pane_switch(
     key: &str,
@@ -434,7 +434,7 @@ fn interface(s: &Workspace) -> El {
             .into_iter()
             .chain(
                 (s.settings.interface.close_confirm == CloseConfirm::IfProgram)
-                    .then(|| footnote(IF_PROGRAM_CLOSE_FOOTNOTE)),
+                    .then(|| footnote(IF_PROGRAM_CLOSE_FOOTNOTE).key("close-confirm-footnote")),
             ),
         ),
         section(

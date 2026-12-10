@@ -15,6 +15,7 @@ fn idle(mode: CloseConfirm) -> (Workspace, flume::Receiver<HostCommand>) {
     let model = &mut ws.hosts[0].model;
     model.protocol.api_revision = Some(37);
     model.connection_epoch = 7;
+    model.attached.insert("s".into());
     for (n, block) in ["block:a", "block:b", "block:c"].into_iter().enumerate() {
         let shell = 100 + n as u64;
         model.places.insert(
@@ -40,19 +41,36 @@ fn busy(ws: &mut Workspace, block: &str) {
         .insert(0, 500);
 }
 
-/// Every close request sent, as (method, payload, seconds held for Undo close).
-fn closes(rx: &flume::Receiver<HostCommand>) -> Vec<(&'static str, Value, Option<u32>)> {
+type Sent = (&'static str, Value, Option<u64>, Option<u32>);
+
+/// Every close request sent, as (method, payload, the connection it is bound to, seconds
+/// held for Undo close).
+fn closes(rx: &flume::Receiver<HostCommand>) -> Vec<Sent> {
     rx.try_iter()
         .filter_map(|command| match command {
             HostCommand::Close {
                 kind,
                 payload,
+                epoch,
                 undo_for_secs,
-                ..
-            } => Some((kind.method(), payload, undo_for_secs)),
+            } => Some((kind.method(), payload, epoch, undo_for_secs)),
             _ => None,
         })
         .collect()
+}
+
+/// A silent close under If a program is running: bound to the connection it was checked on
+/// and held for 600 s.
+const QUIET: (Option<u64>, Option<u32>) = (Some(7), Some(600));
+/// A confirmed close, as it always was.
+const CONFIRMED: (Option<u64>, Option<u32>) = (None, None);
+
+/// A close under Never, as it always was: only a session close is bound to its connection.
+fn never(way: Way) -> (Option<u64>, Option<u32>) {
+    match way {
+        Way::Session => (Some(7), None),
+        _ => (None, None),
+    }
 }
 
 /// The places a person closes from.
@@ -110,8 +128,8 @@ fn ends(way: Way) -> &'static [&'static str] {
     }
 }
 
-/// What each way sends once it goes ahead, held for `secs`.
-fn sent(way: Way, secs: Option<u32>) -> Vec<(&'static str, Value, Option<u32>)> {
+/// What each way sends once it goes ahead, bound and held as `hold` says.
+fn sent(way: Way, hold: (Option<u64>, Option<u32>)) -> Vec<Sent> {
     let (method, payload) = match way {
         Way::Pane | Way::Keyboard => ("block.close", json!({"block_id":"block:b"})),
         Way::OtherPanes => ("block.close", json!({"block_id":"block:c"})),
@@ -121,11 +139,11 @@ fn sent(way: Way, secs: Option<u32>) -> Vec<(&'static str, Value, Option<u32>)> 
     };
     let mut payload = payload;
     payload["session_id"] = json!("s");
-    vec![(method, payload, secs)]
+    vec![(method, payload, hold.0, hold.1)]
 }
 
 fn asks(ws: &Workspace, way: Way) -> bool {
-    let method = sent(way, None)[0].0;
+    let method = sent(way, CONFIRMED)[0].0;
     ws.panel
         .as_ref()
         .is_some_and(|p| matches!(&p.kind, PanelKind::Confirm { method: m, .. } if m == method))
@@ -137,7 +155,7 @@ fn idle_shells_close_without_asking_and_are_held_for_ten_minutes() {
         let (mut ws, rx) = idle(CloseConfirm::IfProgram);
         close(&mut ws, way);
         assert!(ws.panel.is_none(), "{way:?}");
-        assert_eq!(closes(&rx), sent(way, Some(600)), "{way:?}");
+        assert_eq!(closes(&rx), sent(way, QUIET), "{way:?}");
     }
     assert_eq!(MAX_UNDO_CLOSE_SECS, 600);
 }
@@ -154,14 +172,14 @@ fn a_program_in_any_pane_that_would_end_asks_the_usual_question() {
                 assert!(rx.is_empty(), "{way:?} with {pane} busy");
                 // Confirming sends what it always has, held for the default minute.
                 ws.submit(&mut rune::Tx::default());
-                assert_eq!(closes(&rx), sent(way, None), "{way:?} with {pane} busy");
-            } else {
-                assert!(ws.panel.is_none(), "{way:?} with {pane} busy");
                 assert_eq!(
                     closes(&rx),
-                    sent(way, Some(600)),
+                    sent(way, CONFIRMED),
                     "{way:?} with {pane} busy"
                 );
+            } else {
+                assert!(ws.panel.is_none(), "{way:?} with {pane} busy");
+                assert_eq!(closes(&rx), sent(way, QUIET), "{way:?} with {pane} busy");
             }
         }
     }
@@ -210,7 +228,7 @@ fn always_and_never_ignore_what_is_running() {
         }
         close(&mut ws, way);
         assert!(ws.panel.is_none(), "{way:?}");
-        assert_eq!(closes(&rx), sent(way, None), "{way:?}");
+        assert_eq!(closes(&rx), sent(way, never(way)), "{way:?}");
     }
 }
 
@@ -259,4 +277,15 @@ fn a_session_with_no_tabs_keeps_its_empty_check() {
         &rx.try_iter().collect::<Vec<_>>()[..],
         [HostCommand::CheckEmptySession { epoch: 7, session, .. }] if session == "s"
     ));
+}
+
+#[test]
+fn a_cached_view_this_connection_never_attached_asks() {
+    for way in WAYS {
+        let (mut ws, rx) = idle(CloseConfirm::IfProgram);
+        ws.hosts[0].model.attached.clear();
+        close(&mut ws, way);
+        assert!(asks(&ws, way), "{way:?}");
+        assert!(rx.is_empty(), "{way:?}");
+    }
 }

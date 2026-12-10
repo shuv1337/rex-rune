@@ -13,6 +13,7 @@ fn model() -> HostModel {
         ..HostModel::default()
     };
     model.protocol.api_revision = Some(37);
+    model.attached.insert(SESSION.into());
     model.views.insert(
         SESSION.into(),
         serde_json::from_value(json!({
@@ -197,6 +198,12 @@ fn targets_the_view_cannot_account_for_ask() {
     ] {
         assert!(!quiet(&model, closing), "{closing:?}");
     }
+
+    // A view cached without this connection ever attaching: Rex would not hold the close.
+    let mut unattached = model.clone();
+    unattached.attached.clear();
+    assert!(quiet_with_c(&unattached).iter().all(|q| !q));
+    assert!(!quiet(&unattached, tabs(&ids(&["one"]))));
 
     // A session read only for Activity has not been opened here.
     let mut background = model.clone();

@@ -6,7 +6,10 @@
 //! split keeps its size. Resize pane names one border of the focused pane and its next ratio
 //! for `session.resize_pane`, as a divider drag does. Which pane is beside which is read
 //! from the server's layout (`layout::neighbour`, `layout::resized`); nothing is placed here.
-use super::{panel::PaneTarget, workspace::Workspace};
+use super::{
+    panel::PaneTarget,
+    workspace::{Hold, Workspace},
+};
 use rex_rune::{
     connection::{HostCommand, HumanClose, quiet_close::Closing},
     layout::{self, Side},
@@ -84,9 +87,9 @@ impl Workspace {
             session: &target.session,
             blocks: &others,
         };
-        if let Some(unasked) = self.unasked_close(target.host, closing) {
+        if let Some(hold) = self.unasked_close(target.host, closing) {
             self.close_panel(tx);
-            self.confirmed_pane_close(&target, &payload, unasked.undo_for_secs);
+            self.confirmed_pane_close(&target, &payload, hold);
             return;
         }
         let (title, which) = match others.len() {
@@ -114,7 +117,7 @@ impl Workspace {
         &mut self,
         target: &PaneTarget,
         payload: &Value,
-        undo_for_secs: Option<u32>,
+        hold: Hold,
     ) {
         if !self.target_exists(target) {
             self.inform("That pane is no longer available.");
@@ -129,8 +132,8 @@ impl Workspace {
                     HostCommand::Close {
                         kind: HumanClose::Pane,
                         payload: json!({"session_id": target.session, "block_id": id}),
-                        epoch: None,
-                        undo_for_secs,
+                        epoch: hold.epoch,
+                        undo_for_secs: hold.undo_for_secs,
                     },
                 );
             }

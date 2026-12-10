@@ -53,11 +53,13 @@ pub struct HostState {
     pub(super) url_opens: super::remote::UrlOpenRate,
 }
 
-/// A close going ahead without its question.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Unasked {
-    /// Some when it skipped the question only because nothing looked to be running, so Rex
-    /// holds it longer for Undo close.
+/// How a close is sent. The default is how a confirmed close, or one under Never, always
+/// has been.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Hold {
+    /// The connection the close was checked on; the worker drops it on any other.
+    pub epoch: Option<u64>,
+    /// How long Rex holds it for Undo close, when longer than the default.
     pub undo_for_secs: Option<u32>,
 }
 
@@ -2508,18 +2510,19 @@ impl Workspace {
 
     /// Whether closing `closing` on `host` goes ahead without its question: always under
     /// Never, and under If a program is running only when every pane it ends looks like an
-    /// idle shell. Some carries how long Rex is asked to hold the close for Undo close.
-    pub(super) fn unasked_close(&self, host: usize, closing: Closing) -> Option<Unasked> {
+    /// idle shell. Some says how to send it: a close that skipped its question only because
+    /// nothing looked to be running stays on the connection it was checked on and is held
+    /// for as long as Rex allows.
+    pub(super) fn unasked_close(&self, host: usize, closing: Closing) -> Option<Hold> {
         if self.force_close_confirmation {
             return None;
         }
         match self.settings.interface.close_confirm {
             CloseConfirm::Always => None,
-            CloseConfirm::Never => Some(Unasked {
-                undo_for_secs: None,
-            }),
+            CloseConfirm::Never => Some(Hold::default()),
             CloseConfirm::IfProgram => quiet_close::quiet(&self.hosts[host].model, closing)
-                .then_some(Unasked {
+                .then_some(Hold {
+                    epoch: Some(self.hosts[host].model.connection_epoch),
                     undo_for_secs: Some(rex_rune::connection::MAX_UNDO_CLOSE_SECS),
                 }),
         }
@@ -2734,7 +2737,7 @@ impl Workspace {
         {
             return;
         }
-        if let Some(unasked) = self.unasked_close(target.host, Closing::Session(&target.session)) {
+        if let Some(hold) = self.unasked_close(target.host, Closing::Session(&target.session)) {
             let epoch = self.hosts[target.host].model.connection_epoch;
             self.close_panel(tx);
             self.send(
@@ -2743,7 +2746,7 @@ impl Workspace {
                     kind: HumanClose::Session,
                     payload: json!({"session_id": target.session}),
                     epoch: Some(epoch),
-                    undo_for_secs: unasked.undo_for_secs,
+                    undo_for_secs: hold.undo_for_secs,
                 },
             );
             return;
@@ -2915,15 +2918,15 @@ impl Workspace {
                     session: &target.session,
                     blocks: std::slice::from_ref(&target.block),
                 };
-                if let Some(unasked) = self.unasked_close(target.host, closing) {
+                if let Some(hold) = self.unasked_close(target.host, closing) {
                     self.close_panel(tx);
                     self.send(
                         target.host,
                         HostCommand::Close {
                             kind: HumanClose::Pane,
                             payload,
-                            epoch: None,
-                            undo_for_secs: unasked.undo_for_secs,
+                            epoch: hold.epoch,
+                            undo_for_secs: hold.undo_for_secs,
                         },
                     );
                     return;
@@ -3678,7 +3681,7 @@ impl Workspace {
                     return;
                 }
                 if let Some(tab) = tab {
-                    self.confirmed_tab_close(&tab, payload, None);
+                    self.confirmed_tab_close(&tab, payload, Hold::default());
                     return;
                 }
                 if let Some(session) = session {
@@ -3697,7 +3700,7 @@ impl Workspace {
                 }
                 match target.filter(|_| method == "block.close") {
                     Some(target) if payload.get("block_ids").is_some() => {
-                        self.confirmed_pane_close(&target, &payload, None);
+                        self.confirmed_pane_close(&target, &payload, Hold::default());
                     }
                     Some(target) => {
                         self.send(
