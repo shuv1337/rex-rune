@@ -132,7 +132,7 @@ after `9917f7d5` in `src/a11y/tree.rs` or `src/a11y/tree/` touches this.
   clipping node's children when its bounds or transform change. The root
   `Cargo.toml` names that path instead of Rune's git revision, so a Rune bump
   re-makes that copy from the new revision (or drops it once Rune's own copy
-  passes its three tests) as well as this one.
+  passes its five tests) as well as this one.
 - **System appearance in `Tx`:** native host events already update `Cx::system_dark`
   and wake the frame. `Tx::system_dark` gives the same snapshot to `AppSpec::poll`
   so Rex Rune can change its workspace palette and terminal declaration before

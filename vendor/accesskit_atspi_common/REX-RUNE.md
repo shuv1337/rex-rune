@@ -32,20 +32,45 @@ children, when its bounds, transform or clipping changed. That compares each
 child's old and new filter result, looking through the generic containers the
 filter itself looks through, and adds or removes the ones that changed
 (`filter_changed`, the transition `node_updated` already made for a changed
-node). Adding and removing go through the handler's existing once-per-update
-guards, so a row that also changed in the same update is added once. A
-turn that changes nothing clipped costs nothing more.
+node). It keeps AccessKit's order for nodes an update adds or removes:
+children that come into view are registered before the clipping node's
+`ChildAdded`, and children that leave are unregistered after its
+`ChildRemoved`. Adding and removing go through the handler's existing
+once-per-update guards, so a row that also changed in the same update is
+added once. A turn that changes nothing clipped costs nothing more.
 
-Tests in `src/adapter.rs`: `scrolling_a_clipping_view_adds_rows_it_brings_into_view`
-(rows directly under the view and through a generic container, scrolling down
-and back), `growing_a_clipping_view_adds_rows_it_uncovers` and
-`a_row_changed_in_the_same_update_as_the_scroll_is_added_once`. Without the
-patch they fail with nothing added or removed. Run them from the Rex Rune
-root:
+`add_subtree` and `remove_subtree` now decide each node of the subtree by the
+filter: a node is added only if the old tree did not include it and removed
+only if the new tree does not. A focused control inside a group that scrolls
+out of view (a Settings segmented control) is one the filter keeps, so it
+stays registered while its group goes, is not added twice when the group comes
+back, and goes when focus leaves it (AccessKit updates the node focus left).
+
+Tests in `src/adapter.rs`:
+
+- `scrolling_a_clipping_view_adds_rows_it_brings_into_view`: rows directly
+  under the view and through a generic container, scrolling down and back.
+- `growing_a_clipping_view_adds_rows_it_uncovers`.
+- `a_row_changed_in_the_same_update_as_the_scroll_is_added_once`.
+- `rows_are_registered_before_announced_and_announced_before_unregistered`:
+  the order of registrations and the clipping node's children-changed events.
+- `a_focused_control_stays_while_its_group_scrolls_away_and_back`: away, back,
+  away, focus leaves, back, checking after each step that what is registered
+  is exactly what the filter includes.
+
+Without the patch the first three fail with nothing added or removed and the
+last two with a row announced before it is registered. Without the
+`add_subtree` / `remove_subtree` change the last fails with the focused button
+unregistered. Run them from the Rex Rune root:
 
 ```sh
 cargo test --locked --manifest-path vendor/accesskit_atspi_common/Cargo.toml
 ```
+
+The tests are part of the patch: any re-copy of this crate re-applies them
+together with the change. CI's "Vendored AT-SPI adapter tests" step fails if
+any of the five is missing, so a re-copy that drops them cannot pass by
+running none.
 
 `scripts/server-settings-x11.py` reads Settings rows through AT-SPI after
 search scrolls to them, on a private bus and display, without asking the
@@ -55,8 +80,8 @@ client to publish its tree again.
 
 Neither AccessKit (checked at `f0a9cb92`) nor Rune (checked at `16074edb`)
 re-filters clipped children. When a Rune bump brings an
-`accesskit_atspi_common` that does (the three tests above pass against it),
+`accesskit_atspi_common` that does (the five tests above pass against it),
 delete this directory and point the root `Cargo.toml` entry back at Rune's git
 revision like its other registry patches. Until then, a Rune bump re-makes
 this copy from Rune's `vendor/accesskit_atspi_common` at the new revision and
-re-applies the change, keeping `Cargo.lock` and the vendored copy in step.
+re-applies the change and its tests, keeping `Cargo.lock` and the vendored copy in step.

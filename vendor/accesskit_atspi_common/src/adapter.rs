@@ -124,10 +124,18 @@ impl<'a> AdapterChangeHandler<'a> {
         }
     }
 
-    fn add_subtree(&mut self, node: &NodeRef) {
-        self.add_node(node);
+    // Rex Rune: a subtree entering or leaving the tree can hold nodes `filter` kept in it all
+    // along, such as a focused control inside a group a scroll takes out of view. Each node is
+    // added only if it was not in the old tree, and removed only if it is not in the new one.
+    fn add_subtree(&mut self, old_state: &TreeState, node: &NodeRef) {
+        let was_in = old_state
+            .node_by_id(node.id())
+            .is_some_and(|old| filter(&old) == FilterResult::Include);
+        if !was_in {
+            self.add_node(node);
+        }
         for child in node.filtered_children(&filter) {
-            self.add_subtree(&child);
+            self.add_subtree(old_state, &child);
         }
     }
 
@@ -154,11 +162,16 @@ impl<'a> AdapterChangeHandler<'a> {
         }
     }
 
-    fn remove_subtree(&mut self, node: &NodeRef) {
+    fn remove_subtree(&mut self, new_state: &TreeState, node: &NodeRef) {
         for child in node.filtered_children(&filter) {
-            self.remove_subtree(&child);
+            self.remove_subtree(new_state, &child);
         }
-        self.remove_node(node);
+        let stays = new_state
+            .node_by_id(node.id())
+            .is_some_and(|new| filter(&new) == FilterResult::Include);
+        if !stays {
+            self.remove_node(node);
+        }
     }
 
     fn emit_text_change_if_needed_parent(&mut self, old_node: &NodeRef, new_node: &NodeRef) {
@@ -319,13 +332,13 @@ impl<'a> AdapterChangeHandler<'a> {
     ) {
         if filter_new == FilterResult::Include {
             if filter_old == FilterResult::ExcludeSubtree {
-                self.add_subtree(new_node);
+                self.add_subtree(old_node.tree_state, new_node);
             } else {
                 self.add_node(new_node);
             }
         } else if filter_old == FilterResult::Include {
             if filter_new == FilterResult::ExcludeSubtree {
-                self.remove_subtree(old_node);
+                self.remove_subtree(new_node.tree_state, old_node);
             } else {
                 self.remove_node(old_node);
             }
@@ -337,7 +350,9 @@ impl<'a> AdapterChangeHandler<'a> {
     // into the tree or take them out without any of them changing. AccessKit re-filters only
     // the nodes an update changed, so the clipped children are checked here: their old and new
     // filter results are compared through any generic containers the filter looks through.
-    fn refilter_clipped_children(&mut self, old_node: &NodeRef, new_node: &NodeRef) {
+    // As for nodes an update adds and removes, children that enter are added before the
+    // clipping node announces them (`adding`), and children that leave are removed after.
+    fn refilter_clipped_children(&mut self, old_node: &NodeRef, new_node: &NodeRef, adding: bool) {
         let clips = old_node.clips_children() || new_node.clips_children();
         if !clips
             || (old_node.clips_children() == new_node.clips_children()
@@ -357,7 +372,8 @@ impl<'a> AdapterChangeHandler<'a> {
             };
             let filter_old = filter(&old_child);
             let filter_new = filter(&new_child);
-            if filter_new != filter_old {
+            let enters = filter_new == FilterResult::Include;
+            if filter_new != filter_old && enters == adding {
                 self.filter_changed(&old_child, &new_child, filter_old, filter_new);
             }
             if filter_old == FilterResult::ExcludeNode || filter_new == FilterResult::ExcludeNode {
@@ -378,9 +394,20 @@ impl TreeChangeHandler for AdapterChangeHandler<'_> {
         self.emit_text_change_if_needed(old_node, new_node);
         let filter_old = filter(old_node);
         let filter_new = filter(new_node);
+        let refilter = filter_old != FilterResult::ExcludeSubtree
+            && filter_new != FilterResult::ExcludeSubtree;
         if filter_new != filter_old {
             self.filter_changed(old_node, new_node, filter_old, filter_new);
-        } else if filter_new == FilterResult::Include {
+            if refilter {
+                self.refilter_clipped_children(old_node, new_node, true);
+                self.refilter_clipped_children(old_node, new_node, false);
+            }
+            return;
+        }
+        if refilter {
+            self.refilter_clipped_children(old_node, new_node, true);
+        }
+        if filter_new == FilterResult::Include {
             let old_wrapper = NodeWrapper(old_node);
             let new_wrapper = NodeWrapper(new_node);
             let old_interfaces = old_wrapper.interfaces();
@@ -397,9 +424,8 @@ impl TreeChangeHandler for AdapterChangeHandler<'_> {
                 self.enqueue_selection_changed_if_needed(new_node);
             }
         }
-        if filter_old != FilterResult::ExcludeSubtree && filter_new != FilterResult::ExcludeSubtree
-        {
-            self.refilter_clipped_children(old_node, new_node);
+        if refilter {
+            self.refilter_clipped_children(old_node, new_node, false);
         }
     }
 
@@ -702,7 +728,10 @@ impl Drop for Adapter {
 #[cfg(test)]
 mod tests {
     use super::Adapter;
-    use crate::{AdapterCallback, AppContext, CacheEvent, Event, InterfaceSet, WindowBounds};
+    use crate::{
+        AdapterCallback, AppContext, CacheEvent, Event, InterfaceSet, NodeIdOrRoot, ObjectEvent,
+        WindowBounds,
+    };
     use accesskit::{
         ActionHandler, ActionRequest, Affine, Node, NodeId, Rect, Role, TreeId, TreeInfo,
         TreeUpdate,
@@ -1024,5 +1053,198 @@ mod tests {
         ]));
         let got = split(&ops.lock().unwrap());
         assert_eq!(got, (vec![15, 16, 17, 18], vec![10, 11, 12]));
+    }
+
+    // Rex Rune: everything the adapter tells the platform, in order, to check that a row is
+    // registered before its parent announces it and still registered when its parent says it
+    // left (as for nodes an update adds or removes), and that what is registered is exactly
+    // what `filter` includes.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Logged {
+        Register(u64, u32),
+        Unregister(u64, u32),
+        Added(u64),
+        Removed(u64),
+        ChildAdded(u64, u64),
+        ChildRemoved(u64, u64),
+    }
+
+    struct LoggingCallback {
+        log: Arc<Mutex<Vec<Logged>>>,
+    }
+
+    impl AdapterCallback for LoggingCallback {
+        fn register_interfaces(&self, _: &Adapter, id: FullNodeId, set: InterfaceSet) {
+            self.log
+                .lock()
+                .unwrap()
+                .push(Logged::Register(local(id), set.bits()));
+        }
+        fn unregister_interfaces(&self, _: &Adapter, id: FullNodeId, set: InterfaceSet) {
+            self.log
+                .lock()
+                .unwrap()
+                .push(Logged::Unregister(local(id), set.bits()));
+        }
+        fn emit_event(&self, _: &Adapter, event: Event) {
+            let logged = match event {
+                Event::Cache(CacheEvent::Added(id)) => Logged::Added(local(id)),
+                Event::Cache(CacheEvent::Removed(id)) => Logged::Removed(local(id)),
+                Event::Object {
+                    target: NodeIdOrRoot::Node(parent),
+                    event: ObjectEvent::ChildAdded(_, child),
+                } => Logged::ChildAdded(local(parent), local(child)),
+                Event::Object {
+                    target: NodeIdOrRoot::Node(parent),
+                    event: ObjectEvent::ChildRemoved(child),
+                } => Logged::ChildRemoved(local(parent), local(child)),
+                _ => return,
+            };
+            self.log.lock().unwrap().push(logged);
+        }
+    }
+
+    fn build_logged(initial: TreeUpdate) -> (Adapter, Arc<Mutex<Vec<Logged>>>) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let adapter = Adapter::new(
+            &AppContext::new(None),
+            LoggingCallback { log: log.clone() },
+            initial,
+            true,
+            WindowBounds::default(),
+            NoOpActionHandler,
+        );
+        (adapter, log)
+    }
+
+    /// Replays the log from construction: the ids registered after each entry, checking that
+    /// every announced child is registered at that moment.
+    fn registered(log: &[Logged]) -> Vec<u64> {
+        let mut bits = std::collections::BTreeMap::<u64, u32>::new();
+        for (at, entry) in log.iter().enumerate() {
+            match *entry {
+                Logged::Register(id, set) => *bits.entry(id).or_default() |= set,
+                Logged::Unregister(id, set) => *bits.entry(id).or_default() &= !set,
+                Logged::ChildAdded(parent, child) | Logged::ChildRemoved(parent, child) => {
+                    assert!(
+                        bits.get(&child).is_some_and(|&b| b != 0),
+                        "entry {at}, {entry:?}: {child} is not registered under {parent}"
+                    );
+                }
+                Logged::Added(_) | Logged::Removed(_) => {}
+            }
+        }
+        bits.into_iter()
+            .filter(|&(_, b)| b != 0)
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    /// The ids `filter` includes in the adapter's tree now, read from every node in it.
+    fn included(adapter: &Adapter) -> Vec<u64> {
+        let tree = adapter.context.read_tree();
+        let mut pending = vec![tree.state().root()];
+        let mut ids = Vec::new();
+        while let Some(node) = pending.pop() {
+            if crate::filters::filter(&node) == accesskit_consumer::FilterResult::Include {
+                ids.push(local(node.id()));
+            }
+            pending.extend(node.children());
+        }
+        ids.sort_unstable();
+        ids
+    }
+
+    fn count(log: &[Logged], want: Logged) -> usize {
+        log.iter().filter(|&&e| e == want).count()
+    }
+
+    #[test]
+    fn rows_are_registered_before_announced_and_announced_before_unregistered() {
+        let (mut adapter, log) = build_logged(scrolled_list(false));
+        for offset in [300.0, 0.0] {
+            let start = log.lock().unwrap().len();
+            adapter.update(update(vec![(
+                NodeId(1),
+                scroll_view(offset, 100.0, &row_ids()),
+            )]));
+            let log = log.lock().unwrap().clone();
+            let (entering, leaving) = if offset > 0.0 {
+                ([15, 16, 17, 18].as_slice(), [10, 11, 12].as_slice())
+            } else {
+                ([10, 11, 12].as_slice(), [15, 16, 17, 18].as_slice())
+            };
+            for &row in entering {
+                let announced = log[start..]
+                    .iter()
+                    .position(|&e| e == Logged::ChildAdded(1, row));
+                let registered = log[start..]
+                    .iter()
+                    .position(|&e| matches!(e, Logged::Register(id, _) if id == row));
+                assert!(
+                    matches!((registered, announced), (Some(r), Some(a)) if r < a),
+                    "row {row}: registered at {registered:?}, announced at {announced:?}"
+                );
+            }
+            for &row in leaving {
+                let announced = log[start..]
+                    .iter()
+                    .position(|&e| e == Logged::ChildRemoved(1, row));
+                let unregistered = log[start..]
+                    .iter()
+                    .position(|&e| matches!(e, Logged::Unregister(id, _) if id == row));
+                assert!(
+                    matches!((announced, unregistered), (Some(a), Some(u)) if a < u),
+                    "row {row}: announced at {announced:?}, unregistered at {unregistered:?}"
+                );
+            }
+            assert_eq!(registered(&log), included(&adapter), "offset {offset}");
+        }
+    }
+
+    #[test]
+    fn a_focused_control_stays_while_its_group_scrolls_away_and_back() {
+        // Row 11 is a radio group whose button 30 has focus, as a Settings segmented control.
+        let mut initial = scrolled_list(false);
+        for (id, node) in &mut initial.nodes {
+            if *id == NodeId(11) {
+                let mut group = row(11);
+                group.set_role(Role::RadioGroup);
+                group.set_children(vec![NodeId(30)]);
+                *node = group;
+            }
+        }
+        let mut button = Node::new(Role::RadioButton);
+        button.set_label("choice");
+        button.set_bounds(Rect::new(0.0, 50.0, 100.0, 100.0));
+        initial.nodes.push((NodeId(30), button));
+        initial.focus = NodeId(30);
+        let (mut adapter, log) = build_logged(initial);
+        let mut step = |nodes: Vec<(NodeId, Node)>, focus: NodeId, label: &str| {
+            let start = log.lock().unwrap().len();
+            adapter.update(TreeUpdate {
+                nodes,
+                tree: None,
+                tree_id: TreeId::ROOT,
+                focus,
+            });
+            let log = log.lock().unwrap().clone();
+            assert_eq!(registered(&log), included(&adapter), "{label}");
+            let new = &log[start..];
+            (
+                count(new, Logged::Added(30)),
+                count(new, Logged::Removed(30)),
+                count(new, Logged::Added(11)),
+                count(new, Logged::Removed(11)),
+            )
+        };
+        let away = || vec![(NodeId(1), scroll_view(300.0, 100.0, &row_ids()))];
+        let back = || vec![(NodeId(1), scroll_view(0.0, 100.0, &row_ids()))];
+        assert_eq!(step(away(), NodeId(30), "away"), (0, 0, 0, 1));
+        assert_eq!(step(back(), NodeId(30), "back"), (0, 0, 1, 0));
+        assert_eq!(step(away(), NodeId(30), "away again"), (0, 0, 0, 1));
+        // Focus leaves the button while its group is out of view: now it goes.
+        assert_eq!(step(Vec::new(), NodeId(0), "blurred"), (0, 1, 0, 0));
+        assert_eq!(step(back(), NodeId(0), "back, blurred"), (1, 0, 1, 0));
     }
 }
