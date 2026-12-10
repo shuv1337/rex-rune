@@ -309,6 +309,62 @@ impl<'a> AdapterChangeHandler<'a> {
                 .emit_object_event(*id, ObjectEvent::SelectionChanged);
         }
     }
+
+    fn filter_changed(
+        &mut self,
+        old_node: &NodeRef,
+        new_node: &NodeRef,
+        filter_old: FilterResult,
+        filter_new: FilterResult,
+    ) {
+        if filter_new == FilterResult::Include {
+            if filter_old == FilterResult::ExcludeSubtree {
+                self.add_subtree(new_node);
+            } else {
+                self.add_node(new_node);
+            }
+        } else if filter_old == FilterResult::Include {
+            if filter_new == FilterResult::ExcludeSubtree {
+                self.remove_subtree(old_node);
+            } else {
+                self.remove_node(old_node);
+            }
+        }
+    }
+
+    // Rex Rune: `filter` drops a clipping node's child that lies outside the node's bounding
+    // box, so moving or resizing the node (a scroll changes its transform) can bring children
+    // into the tree or take them out without any of them changing. AccessKit re-filters only
+    // the nodes an update changed, so the clipped children are checked here: their old and new
+    // filter results are compared through any generic containers the filter looks through.
+    fn refilter_clipped_children(&mut self, old_node: &NodeRef, new_node: &NodeRef) {
+        let clips = old_node.clips_children() || new_node.clips_children();
+        if !clips
+            || (old_node.clips_children() == new_node.clips_children()
+                && old_node.raw_bounds() == new_node.raw_bounds()
+                && old_node.direct_transform() == new_node.direct_transform())
+        {
+            return;
+        }
+        let mut pending: Vec<FullNodeId> = new_node.child_ids().collect();
+        while let Some(id) = pending.pop() {
+            let (Some(old_child), Some(new_child)) = (
+                old_node.tree_state.node_by_id(id),
+                new_node.tree_state.node_by_id(id),
+            ) else {
+                // New in this update: `node_added` filters it.
+                continue;
+            };
+            let filter_old = filter(&old_child);
+            let filter_new = filter(&new_child);
+            if filter_new != filter_old {
+                self.filter_changed(&old_child, &new_child, filter_old, filter_new);
+            }
+            if filter_old == FilterResult::ExcludeNode || filter_new == FilterResult::ExcludeNode {
+                pending.extend(new_child.child_ids());
+            }
+        }
+    }
 }
 
 impl TreeChangeHandler for AdapterChangeHandler<'_> {
@@ -323,19 +379,7 @@ impl TreeChangeHandler for AdapterChangeHandler<'_> {
         let filter_old = filter(old_node);
         let filter_new = filter(new_node);
         if filter_new != filter_old {
-            if filter_new == FilterResult::Include {
-                if filter_old == FilterResult::ExcludeSubtree {
-                    self.add_subtree(new_node);
-                } else {
-                    self.add_node(new_node);
-                }
-            } else if filter_old == FilterResult::Include {
-                if filter_new == FilterResult::ExcludeSubtree {
-                    self.remove_subtree(old_node);
-                } else {
-                    self.remove_node(old_node);
-                }
-            }
+            self.filter_changed(old_node, new_node, filter_old, filter_new);
         } else if filter_new == FilterResult::Include {
             let old_wrapper = NodeWrapper(old_node);
             let new_wrapper = NodeWrapper(new_node);
@@ -352,6 +396,10 @@ impl TreeChangeHandler for AdapterChangeHandler<'_> {
             if new_node.is_selected() != old_node.is_selected() {
                 self.enqueue_selection_changed_if_needed(new_node);
             }
+        }
+        if filter_old != FilterResult::ExcludeSubtree && filter_new != FilterResult::ExcludeSubtree
+        {
+            self.refilter_clipped_children(old_node, new_node);
         }
     }
 
@@ -656,7 +704,8 @@ mod tests {
     use super::Adapter;
     use crate::{AdapterCallback, AppContext, CacheEvent, Event, InterfaceSet, WindowBounds};
     use accesskit::{
-        ActionHandler, ActionRequest, Node, NodeId, Role, TreeId, TreeInfo, TreeUpdate,
+        ActionHandler, ActionRequest, Affine, Node, NodeId, Rect, Role, TreeId, TreeInfo,
+        TreeUpdate,
     };
     use accesskit_consumer::FullNodeId;
     use std::sync::{Arc, Mutex};
@@ -854,5 +903,126 @@ mod tests {
         let ops = ops.lock().unwrap();
         assert_eq!(ops.len(), 1);
         assert!(matches!(ops[0], CacheOp::Removed(_)));
+    }
+
+    // Rex Rune: a scroll view that clips its children, 100 high, holding rows 10..=19, each
+    // 50 high, in its content space (as Rune sends them): a scroll changes only the scroll
+    // view's transform and bounds, never a row.
+    const ROWS: std::ops::RangeInclusive<u64> = 10..=19;
+
+    fn row(k: u64) -> Node {
+        let mut node = Node::new(Role::Button);
+        node.set_label(format!("row {k}"));
+        node.set_bounds(Rect::new(
+            0.0,
+            50.0 * (k - 10) as f64,
+            100.0,
+            50.0 * (k - 9) as f64,
+        ));
+        node
+    }
+
+    fn scroll_view(offset: f64, height: f64, children: &[NodeId]) -> Node {
+        let mut node = with_children(Role::ScrollView, children);
+        node.set_clips_children();
+        node.set_transform(Affine::translate((0.0, -offset)));
+        node.set_bounds(Rect::new(0.0, offset, 100.0, offset + height));
+        node.set_scroll_y(offset);
+        node
+    }
+
+    fn row_ids() -> Vec<NodeId> {
+        ROWS.map(NodeId).collect()
+    }
+
+    fn scrolled_list(wrapped: bool) -> TreeUpdate {
+        let mut nodes = vec![(NodeId(0), with_children(Role::Window, &[NodeId(1)]))];
+        if wrapped {
+            // Rows reached through a generic container, which the filter looks through.
+            nodes.push((NodeId(1), scroll_view(0.0, 100.0, &[NodeId(2)])));
+            nodes.push((NodeId(2), with_children(Role::GenericContainer, &row_ids())));
+        } else {
+            nodes.push((NodeId(1), scroll_view(0.0, 100.0, &row_ids())));
+        }
+        nodes.extend(ROWS.map(|k| (NodeId(k), row(k))));
+        TreeUpdate {
+            nodes,
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+        }
+    }
+
+    fn local(id: FullNodeId) -> u64 {
+        (u128::from(id) >> 64) as u64
+    }
+
+    /// The local ids added and removed, each sorted; an id added twice shows twice.
+    fn split(ops: &[CacheOp]) -> (Vec<u64>, Vec<u64>) {
+        let mut added: Vec<u64> = ops
+            .iter()
+            .filter_map(|op| match op {
+                CacheOp::Added(id) => Some(local(*id)),
+                CacheOp::Removed(_) => None,
+            })
+            .collect();
+        let mut removed: Vec<u64> = ops
+            .iter()
+            .filter_map(|op| match op {
+                CacheOp::Removed(id) => Some(local(*id)),
+                CacheOp::Added(_) => None,
+            })
+            .collect();
+        added.sort_unstable();
+        removed.sort_unstable();
+        (added, removed)
+    }
+
+    #[test]
+    fn scrolling_a_clipping_view_adds_rows_it_brings_into_view() {
+        for wrapped in [false, true] {
+            let (mut adapter, ops) = build(scrolled_list(wrapped));
+            let kids = if wrapped { vec![NodeId(2)] } else { row_ids() };
+            // At the top, rows 10 and 11 are in view and 12 is kept as their neighbour.
+            // Scrolled to 300, rows 16 and 17 are in view, with 15 and 18 beside them.
+            adapter.update(update(vec![(NodeId(1), scroll_view(300.0, 100.0, &kids))]));
+            let down = split(&std::mem::take(&mut *ops.lock().unwrap()));
+            assert_eq!(
+                down,
+                (vec![15, 16, 17, 18], vec![10, 11, 12]),
+                "wrapped: {wrapped}"
+            );
+            adapter.update(update(vec![(NodeId(1), scroll_view(0.0, 100.0, &kids))]));
+            let up = split(&ops.lock().unwrap());
+            assert_eq!(
+                up,
+                (vec![10, 11, 12], vec![15, 16, 17, 18]),
+                "wrapped: {wrapped}"
+            );
+        }
+    }
+
+    #[test]
+    fn growing_a_clipping_view_adds_rows_it_uncovers() {
+        let (mut adapter, ops) = build(scrolled_list(false));
+        adapter.update(update(vec![(
+            NodeId(1),
+            scroll_view(0.0, 200.0, &row_ids()),
+        )]));
+        let got = split(&ops.lock().unwrap());
+        assert_eq!(got, (vec![13, 14], vec![]));
+    }
+
+    #[test]
+    fn a_row_changed_in_the_same_update_as_the_scroll_is_added_once() {
+        let (mut adapter, ops) = build(scrolled_list(false));
+        let mut renamed = row(16);
+        renamed.set_label("row 16, renamed");
+        adapter.update(update(vec![
+            (NodeId(16), renamed),
+            (NodeId(1), scroll_view(300.0, 100.0, &row_ids())),
+        ]));
+        let got = split(&ops.lock().unwrap());
+        assert_eq!(got, (vec![15, 16, 17, 18], vec![10, 11, 12]));
     }
 }

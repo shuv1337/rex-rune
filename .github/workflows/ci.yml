@@ -82,6 +82,8 @@ jobs:
           python3 scripts/restart-after-update-x11.py
       - name: Vendored SDK tests
         run: cargo test --manifest-path vendor/rexrs/Cargo.toml --all-features
+      - name: Vendored AT-SPI adapter tests
+        run: cargo test --locked --manifest-path vendor/accesskit_atspi_common/Cargo.toml
       - name: Acceptance fixture cleanup and isolation
         run: python3 scripts/test-fixture-cleanup.py
 

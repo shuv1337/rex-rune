@@ -26,7 +26,6 @@ dependencies = [
 [[package]]
 name = "accesskit_atspi_common"
 version = "0.21.1"
-source = "git+https://github.com/anomalyco/rune.git?rev=9917f7d5adfcb9b37f6b0f1d85a82c2a1dcb2749#9917f7d5adfcb9b37f6b0f1d85a82c2a1dcb2749"
 dependencies = [
  "accesskit",
  "accesskit_consumer",

@@ -398,7 +398,7 @@ names, so point it at a disposable one.
 
 ## Vendored dependencies
 
-Three dependencies are vendored with small, documented patches and wired in
+Five dependencies are vendored with small, documented patches and wired in
 through `[patch]` in [`Cargo.toml`](../Cargo.toml):
 
 - [`vendor/rune/`](../vendor/rune/README.md): just the `rune` crate from
@@ -406,9 +406,14 @@ through `[patch]` in [`Cargo.toml`](../Cargo.toml):
   Upstream chooses Mailbox for frame-callback-paced Wayland surfaces. Rex keeps
   its top-level presentation override, `Tx::system_dark`, GSettings bus handling,
   3 pt native titlebar drag threshold and a read-only `Runtime::ime_purpose` for
-  its tests. The other Rune crates and eight of the nine upstream registry
-  patches use the same revision; `sctk-adwaita` is left out because Rex keeps
-  Rune's `wayland-csd-frame` feature off.
+  its tests. The other Rune crates and seven of the nine upstream registry
+  patches use the same revision; `accesskit_atspi_common` is vendored below,
+  and `sctk-adwaita` is left out because Rex keeps Rune's `wayland-csd-frame`
+  feature off.
+- [`vendor/accesskit_atspi_common/`](../vendor/accesskit_atspi_common/REX-RUNE.md):
+  Rune's copy of `accesskit_atspi_common` 0.21.1 at the same revision (MIT OR
+  Apache-2.0), plus a re-filter of a scroll view's rows when it scrolls, so
+  rows a scroll brings into view reach AT-SPI (#271).
 - [`vendor/rexrs/`](../vendor/rexrs/REX-RUNE.md): `a10y/rexrs` at `780be3f` (MIT
   OR Apache-2.0), plus revision-37 generated types, explicit API-revision range
   negotiation and preservation of an empty `attach_session_ids`.
@@ -416,6 +421,9 @@ through `[patch]` in [`Cargo.toml`](../Cargo.toml):
   `ghostty-vt` 0.8.0 source (Apache-2.0; Ghostty itself is MIT), plus a safe
   wrapper for Ghostty's render-state image iterator, image-aware snapshot
   decoding, a fixed temporary-file medium setting and grayscale PNG normalization.
+- [`vendor/fontique/`](../vendor/fontique/REX-RUNE.md): the crates.io `fontique`
+  0.12.0 (Apache-2.0 OR MIT), whose Linux catalog keeps installed families
+  that fontconfig ranks behind another family.
 
 Each patch is meant to be dropped once the corresponding upstream release has
 equivalent APIs. The [contributor guide](../AGENTS.md#vendored-patches) has the

@@ -138,7 +138,8 @@ wgpu-hal = { git = "https://github.com/anomalyco/rune.git", rev = "9917f7d5adfcb
 naga = { git = "https://github.com/anomalyco/rune.git", rev = "9917f7d5adfcb9b37f6b0f1d85a82c2a1dcb2749" }
 accesskit_windows = { git = "https://github.com/anomalyco/rune.git", rev = "9917f7d5adfcb9b37f6b0f1d85a82c2a1dcb2749" }
 accesskit_macos = { git = "https://github.com/anomalyco/rune.git", rev = "9917f7d5adfcb9b37f6b0f1d85a82c2a1dcb2749" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune.git", rev = "9917f7d5adfcb9b37f6b0f1d85a82c2a1dcb2749" }
+# Rune's copy, plus newly scrolled-in rows reaching AT-SPI (vendor/accesskit_atspi_common/REX-RUNE.md).
+accesskit_atspi_common = { path = "vendor/accesskit_atspi_common" }
 accesskit_unix = { git = "https://github.com/anomalyco/rune.git", rev = "9917f7d5adfcb9b37f6b0f1d85a82c2a1dcb2749" }
 # The pinned C image iterator exposed through a safe Rust render wrapper.
 ghostty-vt = { path = "vendor/ghostty-vt" }

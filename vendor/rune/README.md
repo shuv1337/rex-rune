@@ -4,9 +4,11 @@
 `9917f7d5adfcb9b37f6b0f1d85a82c2a1dcb2749` (MIT, see `LICENSE`). Its `Cargo.toml`
 expands inherited package fields and dependencies, pins internal dependencies
 to that revision, and drops the standalone crate's workspace lint reference.
-All other Rune crates and eight of upstream's nine registry patches, `winit`
-included, come from the same git revision; the ninth, `sctk-adwaita`, is left
-out (see `wayland-csd-frame` below).
+All other Rune crates and seven of upstream's nine registry patches, `winit`
+included, come from the same git revision; `accesskit_atspi_common` is Rune's
+copy at that revision with one Rex change
+([`vendor/accesskit_atspi_common`](../accesskit_atspi_common/REX-RUNE.md), see
+#271 below), and `sctk-adwaita` is left out (see `wayland-csd-frame` below).
 
 Rex Rune enables `accessibility`, `dbus`, `metal-backend`, `ogg-audio`, `svg`,
 `tooling` and `x11`. It does not use Hunspell or Rune's default embedded faces, nor
@@ -105,19 +107,32 @@ Close-only layout, that one test passed alone but failed in
 the set, even with one test thread, so keep the bus out.
 
 Rex's [#271](https://github.com/shuv1337/rex-rune/issues/271) (rows a scroll
-brings into view stay missing from the accessibility tree) is still open at
-`9917f7d5`: none of the 69 commits since `4d37ba9d` touches `src/a11y/tree.rs`
-or `src/a11y/tree/`. Before `4d37ba9d`, `src/a11y/tree/scroll.rs` was reworked (f64 scroll origins,
-[#4742](https://github.com/anomalyco/rune/pull/4742); the semantic host
-boundary, [#4820](https://github.com/anomalyco/rune/pull/4820); packed nodes,
-[#4949](https://github.com/anomalyco/rune/pull/4949)), but a scrolled-only turn
-in `a11y_update` (`src/a11y/tree.rs`) still goes to `scroll::scrolled`, which
-rebuilds scroll viewports, sticky nodes and long fields "without walking
-regular scrolling rows" and gives each viewport its previously sent children,
-so ordinary rows a scroll brings into view are still skipped.
+brings into view stay missing from the accessibility tree) was not in this
+crate. A scrolled-only turn in `a11y_update` (`src/a11y/tree.rs`) goes to
+`scroll::scrolled`, which sends the scroll viewport's new transform and bounds
+and leaves its rows alone, as it should: rows are in the viewport's content
+space, so a scroll never changes one (a full walk sends the same rows, which
+is why a later commit, focus change or resize never helped). Rows under an
+`El::a11y_clip` viewport are not affected either: their clip is in the stamp's
+`clip_geometry`, so a scroll under one takes the full walk. The rows went
+missing in AccessKit's AT-SPI adapter, which re-filters only the nodes an
+update changed, while `common_filter` keeps a clipping node's child only when
+it is inside (or next to a visible sibling inside) the node's bounding box:
+rows a scroll brought in were listed as children but never registered on
+D-Bus. Rex carries the fix in its copy of `accesskit_atspi_common` (see Local
+patches). At `16074edb`, upstream Rune's adapter is unchanged and nothing
+after `9917f7d5` in `src/a11y/tree.rs` or `src/a11y/tree/` touches this.
 
 ## Local patches
 
+- **Newly scrolled-in rows on AT-SPI (#271), outside this crate:** this
+  crate is unchanged for it; the fix is in
+  [`vendor/accesskit_atspi_common`](../accesskit_atspi_common/REX-RUNE.md),
+  Rune's copy of that registry patch at `9917f7d5` plus a re-filter of a
+  clipping node's children when its bounds or transform change. The root
+  `Cargo.toml` names that path instead of Rune's git revision, so a Rune bump
+  re-makes that copy from the new revision (or drops it once Rune's own copy
+  passes its three tests) as well as this one.
 - **System appearance in `Tx`:** native host events already update `Cx::system_dark`
   and wake the frame. `Tx::system_dark` gives the same snapshot to `AppSpec::poll`
   so Rex Rune can change its workspace palette and terminal declaration before

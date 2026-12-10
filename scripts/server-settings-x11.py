@@ -179,15 +179,11 @@ def accessibility(enabled):
 def read(name, page=True, want=()):
     """The accessible nodes on screen, with a capture for the record.
 
-    After an animated scroll (a search's jump to its row) the published tree can keep leaving
-    out rows the scroll brought on screen, so each read first has the client publish its whole
-    tree again: accessibility off and back on, which changes nothing the client shows. The tree
-    is then read until it holds every text in `want` and two reads in a row agree. Nothing is
+    A search's jump to its row is an animated scroll, so the tree is read until it holds every
+    text in `want` and two reads in a row agree. The rows the scroll brings on screen reach
+    AT-SPI as it moves (#271), so nothing asks the client to publish its tree again. Nothing is
     matched loosely: the caller still compares what it needs exactly, and a tree that never
     gets there is returned as it is, for the caller's assertion to report."""
-    accessibility(False)
-    time.sleep(.3)
-    accessibility(True)
     nodes = settled(page, want, 10)
     desk.capture(window, name)
     (work / "captures" / f"{name}.a11y.json").write_text(json.dumps(nodes, indent=1))
