@@ -1,9 +1,9 @@
 //! The freedesktop notification service over D-Bus, on a worker thread so the bus never
-//! blocks the UI. Calls and signals are pinned to the service's current owner, so ids
+//! blocks the UI. Worker calls and signals are pinned to the service's current owner, so ids
 //! from a replaced service are never reused.
 use crate::app::notify::{Backend, Event, Kind, Note, Service, Session};
 use futures_util::StreamExt;
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 use zbus::{Connection, Proxy, Variant};
 
 const DEST: &str = "org.freedesktop.Notifications";
@@ -85,13 +85,19 @@ fn answered(error: &zbus::Error) -> bool {
     }
 }
 
-fn body_markup(reply: zbus::Result<Vec<String>>) -> zbus::Result<bool> {
-    match reply {
-        Ok(caps) => Ok(caps.iter().any(|cap| cap == "body-markup")),
-        // Minimal daemons may not implement GetCapabilities.
-        Err(error) if answered(&error) => Ok(false),
-        Err(error) => Err(error),
-    }
+fn body_markup(reply: zbus::Result<Vec<String>>) -> bool {
+    reply.is_ok_and(|caps| caps.iter().any(|cap| cap == "body-markup"))
+}
+
+async fn get_body_markup(proxy: &Proxy<'_>) -> bool {
+    // Ask per send so reloads apply. Give the local probe 500 ms, leaving most of
+    // the send budget for Notify, which also reports any actual connection failure.
+    tokio::time::timeout(
+        Duration::from_millis(500),
+        proxy.call("GetCapabilities", &()),
+    )
+    .await
+    .is_ok_and(body_markup)
 }
 
 fn notification_body(text: &str, markup: bool) -> String {
@@ -148,19 +154,6 @@ async fn bounded<T>(
         .map_err(failure)
 }
 
-async fn notification_proxy(conn: Connection) -> zbus::Result<Proxy<'static>> {
-    let service = Proxy::new(&conn, DEST, PATH, DEST).await?;
-    // A real answer, not merely a connection to the session bus. Also allows D-Bus
-    // activation of an installed notification daemon.
-    let _: (String, String, String, String) = service.call("GetServerInformation", &()).await?;
-    let owner = zbus::fdo::DBusProxy::new(&conn)
-        .await?
-        .get_name_owner(DEST.try_into().expect("constant bus name"))
-        .await?;
-    // Use one daemon for capabilities, delivery and signals. Its ids are local to it.
-    Proxy::new_owned(conn, owner.to_string(), PATH, DEST).await
-}
-
 impl Desktop {
     pub fn new() -> Self {
         Self {
@@ -170,12 +163,18 @@ impl Desktop {
     }
 
     async fn connect() -> zbus::Result<Bus> {
-        let proxy = notification_proxy(Connection::session().await?).await?;
-        let identity = format!(
-            "{}:{}",
-            proxy.connection().server_guid(),
-            proxy.destination()
-        );
+        let conn = Connection::session().await?;
+        let service = Proxy::new(&conn, DEST, PATH, DEST).await?;
+        // A real answer, not merely a connection to the session bus. Also allows D-Bus
+        // activation of an installed notification daemon.
+        let _: (String, String, String, String) = service.call("GetServerInformation", &()).await?;
+        let owner = zbus::fdo::DBusProxy::new(&conn)
+            .await?
+            .get_name_owner(DEST.try_into().expect("constant bus name"))
+            .await?;
+        let identity = format!("{}:{owner}", conn.server_guid());
+        // Use one daemon for capabilities, delivery and signals. Its ids are local to it.
+        let proxy = Proxy::new_owned(conn, owner.to_string(), PATH, DEST).await?;
         let signals = proxy.receive_all_signals().await?;
         Ok(Bus {
             proxy,
@@ -236,8 +235,7 @@ impl Backend for Desktop {
         // A refusal keeps the connection: reconnecting would take a new bus name and
         // lose the clicks and closes of notifications already sent.
         let result = pinned(async {
-            // Ask per send: a daemon can reload its markup setting without changing owners.
-            let markup = body_markup(bus.proxy.call("GetCapabilities", &()).await)?;
+            let markup = get_body_markup(&bus.proxy).await;
             let summary = note.summary.replace('\0', "");
             let body = notification_body(&note.body, markup);
             bus.proxy
@@ -322,8 +320,10 @@ pub fn restart_failure(message: &str) -> anyhow::Result<()> {
         .build()?;
     runtime.block_on(async {
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            let proxy = notification_proxy(Connection::session().await?).await?;
-            let markup = body_markup(proxy.call("GetCapabilities", &()).await)?;
+            let conn = Connection::session().await?;
+            // One-shot delivery needs no readiness probe or notification ledger.
+            let proxy = Proxy::new(&conn, DEST, PATH, DEST).await?;
+            let markup = get_body_markup(&proxy).await;
             let hints = HashMap::from([
                 ("desktop-entry", Variant::from("dev.shuv.rex-rune")),
                 ("urgency", Variant::from(2u8)),
@@ -362,14 +362,14 @@ mod tests {
             (vec!["body", "body-markup"], true),
         ] {
             assert_eq!(
-                body_markup(Ok(caps.into_iter().map(str::to_owned).collect())).unwrap(),
+                body_markup(Ok(caps.into_iter().map(str::to_owned).collect())),
                 markup
             );
         }
         let absent = zbus::fdo::Error::UnknownMethod("GetCapabilities".into());
-        assert!(!body_markup(Err(absent.into())).unwrap());
+        assert!(!body_markup(Err(absent.into())));
         let lost = zbus::fdo::Error::Disconnected("bus".into());
-        assert!(body_markup(Err(lost.into())).is_err());
+        assert!(!body_markup(Err(lost.into())));
     }
 
     #[test]

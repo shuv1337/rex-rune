@@ -256,14 +256,15 @@ fn notification_worker_reconnects_after_a_private_bus_restart() {
         wait(&|| root.join("service-ready").exists());
         (bus, service)
     };
-    let notifications = || -> Vec<serde_json::Value> {
+    let calls = |method: &str| -> Vec<serde_json::Value> {
         std::fs::read_to_string(root.join("calls.jsonl"))
             .unwrap_or_default()
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .filter(|call| call["method"] == "Notify")
+            .filter(|call| call["method"] == method)
             .collect()
     };
+    let notifications = || calls("Notify");
     let send = |worker: &Notifier, summary: &str| {
         assert!(worker.send(Command::Send(Note {
             summary: summary.into(),
@@ -284,6 +285,7 @@ fn notification_worker_reconnects_after_a_private_bus_restart() {
     for (index, (caps, body)) in [
         (r#"["body-markup"]"#, "cat &lt; tuna &amp; water &gt; milk"),
         (r#"["body-hyperlinks"]"#, "cat < tuna & water > milk"),
+        ("null", "cat < tuna & water > milk"),
     ]
     .into_iter()
     .enumerate()
@@ -296,7 +298,9 @@ fn notification_worker_reconnects_after_a_private_bus_restart() {
         assert_eq!(sent[index + 1]["summary"], "<summary> & text");
         assert_eq!(sent[index + 1]["body"], body);
         assert_eq!(sent[index + 1]["pid"], sent[0]["pid"]);
+        assert_eq!(sent[index + 1]["sender"], sent[0]["sender"]);
     }
+    assert_eq!(calls("GetCapabilitiesWithheld").len(), 1);
     drop(service);
     drop(bus);
     std::fs::remove_file(root.join("bus")).ok();
@@ -306,14 +310,26 @@ fn notification_worker_reconnects_after_a_private_bus_restart() {
     std::thread::sleep(Duration::from_secs(4));
     let (_bus, _service) = start();
     send(&worker, "after bus loss");
-    wait(&|| notifications().len() >= 4);
+    wait(&|| notifications().len() >= 5);
     let sent = notifications();
-    assert_eq!(sent.len(), 4, "failed note was not replayed");
-    assert_eq!(sent[3]["summary"], "after bus loss");
+    assert_eq!(sent.len(), 5, "failed note was not replayed");
+    assert_eq!(sent[4]["summary"], "after bus loss");
     assert_eq!(
-        sent[3]["replaces"], 0,
+        sent[4]["replaces"], 0,
         "new bus never inherits the old daemon id"
     );
+
+    std::fs::write(root.join("no-server-information"), "").unwrap();
+    let probes = calls("GetServerInformation").len();
+    crate::app::platform::notify::restart_failure("failed <path> & error").unwrap();
+    let sent = notifications();
+    assert_eq!(sent.len(), 6);
+    assert_eq!(sent[5]["summary"], "Rex restart failed");
+    assert_eq!(sent[5]["body"], "failed <path> & error");
+    assert_eq!(sent[5]["urgency"], 2);
+    assert_eq!(sent[5]["expire"], 0);
+    assert_eq!(calls("GetServerInformation").len(), probes);
+    assert_eq!(calls("GetCapabilitiesWithheld").len(), 3);
 }
 
 fn draw(case: &str) {
