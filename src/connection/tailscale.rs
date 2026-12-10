@@ -443,7 +443,7 @@ impl Writer {
         reads: &mut server_info::Reader,
     ) -> rexrs::Result<()> {
         self.reread_due = false;
-        reads.reread_status(control).await.map(drop)
+        reads.reread_status(control).await
     }
 }
 

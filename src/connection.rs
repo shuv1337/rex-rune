@@ -2962,7 +2962,8 @@ async fn run_host(
             query_activity(&mut control, shared, &mut state, &mut deferred_events).await?;
             // Restore terminal sizes and state before a best-effort keymap can wait.
             if let Some(declaration) = &keymap { keymap::refresh(&mut control, shared, declaration).await; }
-            server_reads.start(&mut control).await?;
+            let stale = shared.model.lock().expect("host model").server_info.tailscale_stale;
+            server_reads.start(&mut control, stale).await?;
             hosts_reads.start(&mut control).await?;
             // The last connection's listing can no longer be answered.
             directory_reads.abandon(shared, directory::Failure::Disconnected);
@@ -3590,7 +3591,8 @@ async fn run_host(
                         }
                         if let HostCommand::Identify = command {
                             server_reads.want();
-                            server_reads.start(&mut control).await?;
+                            let stale = shared.model.lock().expect("host model").server_info.tailscale_stale;
+                            server_reads.start(&mut control, stale).await?;
                             continue;
                         }
                         if let HostCommand::WatchSharedHosts = command {
@@ -3920,16 +3922,16 @@ async fn run_host(
     }
 }
 
-/// Rex says its Tailscale status changed: read it again, and until that read answers, treat
-/// the cached Tailscale status as out of date for changes that depend on it.
+/// Rex says its Tailscale status changed: treat the cached Tailscale status as out of date
+/// for changes that depend on it until a status read answers, and read it again now, or
+/// once the reads start on this connection.
 async fn tailscale_changed(
     control: &mut Client,
     shared: &Shared,
     server_reads: &mut server_info::Reader,
 ) -> Result<()> {
-    if server_reads.reread_status(control).await? {
-        shared.update(|m| m.server_info.tailscale_stale = true);
-    }
+    shared.update(|m| m.server_info.tailscale_stale = true);
+    server_reads.reread_status(control).await?;
     Ok(())
 }
 

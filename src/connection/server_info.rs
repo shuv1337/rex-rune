@@ -127,11 +127,11 @@ impl ServerInfo {
     }
 
     /// The Tailscale status a `server.tailscale.*` reply returned, until the next status read.
-    /// Nothing to update when no status was reported on this connection.
+    /// Nothing to update when no status was reported on this connection. A change Rex
+    /// announced meanwhile is still unread, so only a status read clears `tailscale_stale`.
     pub(super) fn tailscale_changed(&mut self, tailscale: Tailscale) {
         if let Answer::Reported(process) = &mut self.process {
             process.tailscale = Some(tailscale);
-            self.tailscale_stale = false;
         }
     }
 
@@ -255,9 +255,10 @@ impl Reader {
         };
     }
 
-    /// Send this connection's version read, once, without waiting for it. Only a failed
+    /// Send this connection's version read, once, without waiting for it, and a status read
+    /// when `stale` says Rex announced a change before these reads could start. Only a failed
     /// send is an error.
-    pub async fn start(&mut self, control: &mut Client) -> rexrs::Result<()> {
+    pub async fn start(&mut self, control: &mut Client, stale: bool) -> rexrs::Result<()> {
         if !self.wanted || self.asked {
             return Ok(());
         }
@@ -267,21 +268,24 @@ impl Reader {
             .detach(Version::NAME, Version::new())
             .await?;
         self.version = Some(InFlight::new(reply));
+        if stale {
+            self.reread_status(control).await?;
+        }
         Ok(())
     }
 
     /// Read the status again after the server said it changed. An answer still on its way
-    /// is dropped for the newer one. True when a read was sent.
-    pub async fn reread_status(&mut self, control: &mut Client) -> rexrs::Result<bool> {
+    /// is dropped for the newer one.
+    pub async fn reread_status(&mut self, control: &mut Client) -> rexrs::Result<()> {
         if !self.asked {
-            return Ok(false);
+            return Ok(());
         }
         let reply = control
             .transport()
             .detach(Status::NAME, Status::new())
             .await?;
         self.status = Some(InFlight::new(reply));
-        Ok(true)
+        Ok(())
     }
 
     pub fn in_flight(&self) -> bool {

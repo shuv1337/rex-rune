@@ -762,3 +762,160 @@ async fn turning_on_when_the_latest_report_is_on_sends_nothing() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn a_change_reply_does_not_clear_an_announced_change_still_unread() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (withheld, reads_withheld) = tokio::sync::oneshot::channel::<()>();
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let mut ws = accept(&listener, "rex.control.v1").await;
+        identified(&mut ws, status("running", false)).await;
+        let members = next(&mut ws).await;
+        assert_eq!(members["method"], "server.tailscale.enable");
+        // Rex announces a change while the write is in flight.
+        send(
+            &mut ws,
+            json!({"type":"event","seq":2,"payload":{"type":"tailscale_status_changed","payload":{}}}),
+        )
+        .await;
+        let announced = next(&mut ws).await;
+        assert_eq!(announced["method"], "server.status");
+        answer(&mut ws, &members, status("running", true)).await;
+        // The write's own follow-up read; neither read is answered yet.
+        let follow_up = next(&mut ws).await;
+        assert_eq!(follow_up["method"], "server.status");
+        withheld.send(()).unwrap();
+        barrier(&mut ws).await;
+        released.await.unwrap();
+        send(
+            &mut ws,
+            json!({"type":"response","id":follow_up["id"],"payload":{"pid":7,
+                "tailscale":status("disabled", true)}}),
+        )
+        .await;
+        assert!(matches!(ws.next().await, Some(Ok(Message::Close(_)))));
+    });
+    let host = spawn_identified(endpoint, None);
+    connected(&host).await;
+    until(&host, |m| m.server_info.build.settled()).await;
+    let epoch = host.model.lock().unwrap().connection_epoch;
+    change(
+        &host,
+        epoch,
+        TailscaleAction::SetMemberAccess {
+            allow_tailnet_members: true,
+        },
+    );
+    let m = settled(&host).await;
+    assert!(m.tailscale_result.unwrap().starts_with("Done."));
+    reads_withheld.await.unwrap();
+    {
+        let m = host.model.lock().unwrap();
+        assert_eq!(
+            state(&m).as_deref(),
+            Some("running"),
+            "the reply still shows"
+        );
+        assert!(
+            m.server_info.tailscale_stale,
+            "the announced change is unread"
+        );
+    }
+    change(
+        &host,
+        epoch,
+        TailscaleAction::SetMemberAccess {
+            allow_tailnet_members: false,
+        },
+    );
+    until(&host, |m| m.notice.is_some()).await;
+    assert!(
+        host.model
+            .lock()
+            .unwrap()
+            .tailscale_result
+            .as_deref()
+            .unwrap()
+            .contains("has not been read yet")
+    );
+    send_barrier(&host);
+    until(&host, |m| m.notice.is_none()).await;
+    release.send(()).unwrap();
+    until(&host, |m| {
+        !m.server_info.tailscale_stale && state(m).as_deref() == Some("disabled")
+    })
+    .await;
+    drop(host);
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_change_announced_before_the_reads_start_is_read_once_they_do() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (withheld, read_withheld) = tokio::sync::oneshot::channel::<()>();
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let mut ws = accept(&listener, "rex.control.v1").await;
+        welcome(&mut ws, 37).await;
+        let request = next(&mut ws).await;
+        assert_eq!(request["method"], "session.bootstrap");
+        // Announced before the snapshot's reply, so it is handled before the reads start.
+        send(
+            &mut ws,
+            json!({"type":"event","seq":2,"payload":{"type":"tailscale_status_changed","payload":{}}}),
+        )
+        .await;
+        let mut boot = serde_json::to_value(boot()).unwrap();
+        boot["server_status"]["pid"] = json!(7);
+        boot["server_status"]["tailscale"] = status("running", false);
+        reply(&mut ws, &request, 1, boot).await;
+        let version = next(&mut ws).await;
+        assert_eq!(version["method"], "server.version");
+        let read = next(&mut ws).await;
+        assert_eq!(
+            read["method"], "server.status",
+            "the announced change is read"
+        );
+        send(
+            &mut ws,
+            json!({"type":"response","id":version["id"],"payload":{"rex_version":"1"}}),
+        )
+        .await;
+        withheld.send(()).unwrap();
+        released.await.unwrap();
+        send(
+            &mut ws,
+            json!({"type":"response","id":read["id"],"payload":{"pid":7,
+                "tailscale":status("disabled", false)}}),
+        )
+        .await;
+        assert!(matches!(ws.next().await, Some(Ok(Message::Close(_)))));
+    });
+    let host = spawn_identified(endpoint, None);
+    read_withheld.await.unwrap();
+    until(&host, |m| m.connected && m.server_info.build.settled()).await;
+    {
+        let m = host.model.lock().unwrap();
+        assert_eq!(state(&m).as_deref(), Some("running"));
+        assert!(
+            m.server_info.tailscale_stale,
+            "unread until the status answers"
+        );
+    }
+    release.send(()).unwrap();
+    until(&host, |m| {
+        !m.server_info.tailscale_stale && state(m).as_deref() == Some("disabled")
+    })
+    .await;
+    drop(host);
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
