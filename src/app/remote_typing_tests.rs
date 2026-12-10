@@ -6,15 +6,13 @@
 //! wheel turns and dropped files beside the tests that already drive them.
 use super::remote_tests::{pending, reply};
 use super::*;
-use crate::app::{actions, prompts::IDLE_DELAY};
+use crate::app::{actions, prompts::IDLE_DELAY, remote::TYPING};
 use rex_rune::connection::{Command, perform::Outcome};
 use rune::{PhysicalInput, PhysicalKeyCode as Code};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
 const TYPING_REFUSAL: &str = "The person is typing; try again after a pause; nothing was done.";
-/// `remote::TYPING`, the pause itself.
-const PAUSE: Duration = Duration::from_millis(1500);
 
 struct Rig {
     rt: Runtime<Workspace>,
@@ -204,7 +202,7 @@ fn typing_into_a_live_terminal_makes_remote_navigation_wait_for_a_pause() {
     assert_eq!(rig.rt.state.last_terminal_input, Some(typed));
     assert!(!rig.navigation_runs());
     // Once the pause has passed, navigation runs.
-    rig.rt.state.last_terminal_input = Some(Instant::now() - PAUSE);
+    rig.rt.state.last_terminal_input = Some(Instant::now() - TYPING);
     assert!(rig.navigation_runs());
     assert_eq!(rig.select_session(), None);
 }

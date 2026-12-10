@@ -1076,25 +1076,43 @@ fn send_key_uses_explicit_command_and_new_close_actions_ask() {
     live_terminal(&mut ws, "block:a", &sender);
     overrides(
         &mut ws,
-        json!([{"keys":"ctrl+j","action":"pane.send_key","args":{"key":"ctrl+b"}}]),
+        json!([
+            {"keys":"ctrl+j","action":"pane.send_key","args":{"key":"ctrl+b"}},
+            {"keys":"ctrl+k","action":"pane.send_key","args":{"key":"[CapsLock]"}},
+            {"keys":"ctrl+u","action":"pane.send_key","args":{"key":"[NumLock]"}},
+        ]),
     );
     let mut rt = runtime(ws);
+    let send_keys = || {
+        sent.try_iter()
+            .filter_map(|c| match c {
+                HostCommand::Terminal {
+                    command: Command::SendKey(k),
+                    ..
+                } => Some(k),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
     rt.key(ctrl(Key::Command('j')));
     rt.frame(0.);
-    assert!(rt.state.last_terminal_input.is_some());
-    let keys: Vec<_> = sent
-        .try_iter()
-        .filter_map(|c| match c {
-            HostCommand::Terminal {
-                command: Command::SendKey(k),
-                ..
-            } => Some(k),
-            _ => None,
-        })
-        .collect();
+    assert!(rt.state.last_terminal_input.take().is_some());
+    let keys = send_keys();
     assert_eq!(keys.len(), 2);
     assert_eq!(keys[0]["action"], "press");
     assert_eq!(keys[1]["action"], "release");
+    // A lock key is sent on both edges and, like the keyboard's own, is not typing.
+    for (shortcut, name) in [('k', "caps_lock"), ('u', "num_lock")] {
+        rt.key(ctrl(Key::Command(shortcut)));
+        rt.frame(0.);
+        let keys = send_keys();
+        assert_eq!(keys.len(), 2, "{name}");
+        for (key, action) in keys.iter().zip(["press", "release"]) {
+            assert_eq!(key["key"], name);
+            assert_eq!(key["action"], action, "{name}");
+        }
+        assert!(rt.state.last_terminal_input.is_none(), "{name}");
+    }
     // A terminal that is not live was not typed into: the pause does not start.
     rt.update(|s, _| {
         s.last_terminal_input = None;

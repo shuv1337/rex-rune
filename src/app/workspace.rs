@@ -1851,13 +1851,13 @@ impl Workspace {
     }
 
     /// A live terminal just took typing from this window: a key press or repeat sent as
-    /// `client.key`, a `pane.send_key` key, composed text, or a paste (the clipboard, the
+    /// `client.key`, a `pane.send_key` key's press, composed text, or a paste (the clipboard, the
     /// primary selection, Insert path and Go to directory). Call it only once the terminal
     /// accepted the input. It starts the pause remote navigation waits for.
     ///
     /// Not typing, and never recorded here: a key a shortcut, popup or field took; a key's
-    /// release, which follows a press that was recorded; Caps Lock and Num Lock, which
-    /// switch a lock; pointer input (mouse reports and wheel turns, including the arrow
+    /// release, which follows a press that was recorded; Caps Lock and Num Lock, pressed or
+    /// sent by `pane.send_key`, which switch a lock; pointer input (mouse reports and wheel turns, including the arrow
     /// keys a wheel turn becomes on the alternate screen); and dropped or pasted files,
     /// whose paths Rex types itself into the pane the upload named.
     pub(super) fn typed_into_terminal(&mut self) {

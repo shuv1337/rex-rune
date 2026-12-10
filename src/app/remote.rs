@@ -39,7 +39,7 @@ enum MuteTarget {
 
 /// How long after a live terminal last took typing (`Workspace::typed_into_terminal`) remote
 /// navigation is refused. Keys that never reach a terminal do not start it.
-const TYPING: Duration = Duration::from_millis(1500);
+pub(super) const TYPING: Duration = Duration::from_millis(1500);
 const REMOTE_OFF: &str = "Remote control is off for this host in Rex Rune. The person at that computer can turn it on in Settings → Remote Hosts. Nothing was done.";
 const MAX_URL_BYTES: usize = 8192;
 const HOST_URL_LIMIT: usize = 5;
