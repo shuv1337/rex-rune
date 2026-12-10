@@ -77,8 +77,8 @@ async fn each_change_sends_one_request_applies_its_reply_and_refuses_overlap() {
         assert_eq!(enable["method"], "server.tailscale.enable");
         assert_eq!(
             enable["payload"],
-            json!({"allow_tailnet_members": true, "outbound": true}),
-            "the reported choices are kept"
+            json!({"allow_tailnet_members": true}),
+            "member access is kept; outbound is Rex's default"
         );
         assert!(enable["id"].as_str().unwrap().starts_with("detached:"));
         held.await.unwrap();
@@ -89,8 +89,15 @@ async fn each_change_sends_one_request_applies_its_reply_and_refuses_overlap() {
                 "https":{"state":"available","url":"https://rex.tail1234.ts.net"}}),
         )
         .await;
+        // A member change echoes the outbound the latest report holds.
+        let members = next(&mut ws).await;
+        assert_eq!(members["method"], "server.tailscale.enable");
+        assert_eq!(
+            members["payload"],
+            json!({"allow_tailnet_members": false, "outbound": true})
+        );
+        answer(&mut ws, &members, status("running", false)).await;
         for (method, reply) in [
-            ("server.tailscale.enable", status("running", false)),
             ("server.tailscale.disable", status("disabled", false)),
             ("server.tailscale.enable", status("needs_login", false)),
             ("server.tailscale.login", {
@@ -115,7 +122,6 @@ async fn each_change_sends_one_request_applies_its_reply_and_refuses_overlap() {
         epoch,
         TailscaleAction::Enable {
             allow_tailnet_members: true,
-            outbound: Some(true),
         },
     );
     until(&host, |m| m.tailscale_in_flight).await;
@@ -148,9 +154,8 @@ async fn each_change_sends_one_request_applies_its_reply_and_refuses_overlap() {
 
     let steps = [
         (
-            TailscaleAction::Enable {
+            TailscaleAction::SetMemberAccess {
                 allow_tailnet_members: false,
-                outbound: None,
             },
             "running",
         ),
@@ -158,7 +163,6 @@ async fn each_change_sends_one_request_applies_its_reply_and_refuses_overlap() {
         (
             TailscaleAction::Enable {
                 allow_tailnet_members: false,
-                outbound: None,
             },
             "needs_login",
         ),
@@ -391,7 +395,6 @@ async fn a_finished_change_reads_the_status_again_for_an_identified_front_end() 
         epoch,
         TailscaleAction::Enable {
             allow_tailnet_members: false,
-            outbound: None,
         },
     );
     until(&host, |m| {
@@ -412,6 +415,204 @@ async fn a_finished_change_reads_the_status_again_for_an_identified_front_end() 
             .contains("starting"),
         "the reply's own state is the result"
     );
+    drop(host);
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// Welcome, a bootstrap reporting `status`, and the version read an identified front end sends.
+async fn identified(ws: &mut WebSocketStream<TcpStream>, status: Value) {
+    ready(ws, Some(status)).await;
+    let version = next(ws).await;
+    assert_eq!(version["method"], "server.version");
+    send(
+        ws,
+        json!({"type":"response","id":version["id"],"payload":{"rex_version":"1"}}),
+    )
+    .await;
+}
+
+/// The status read after a change or a `tailscale_status_changed` event, answered with `status`.
+async fn status_read(ws: &mut WebSocketStream<TcpStream>, status: Value) {
+    let read = next(ws).await;
+    assert_eq!(read["method"], "server.status");
+    send(
+        ws,
+        json!({"type":"response","id":read["id"],"payload":{"pid":7,"tailscale":status}}),
+    )
+    .await;
+}
+
+fn spawn_identified(endpoint: String, timeout: Option<Duration>) -> HostConnection {
+    let host = HostConnection::spawn(endpoint, None, None, None, false, None);
+    // Set before the server task can run, so the first connection's writer reads it.
+    host.model.lock().unwrap().tailscale_timeout = timeout;
+    host.commands.send(HostCommand::Identify).unwrap();
+    host
+}
+
+#[tokio::test]
+async fn a_member_change_after_an_off_or_tagged_report_never_reaches_the_wire() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut ws = accept(&listener, "rex.control.v1").await;
+        identified(&mut ws, status("running", false)).await;
+        let mut tagged = status("running", true);
+        tagged["tags"] = json!(["tag:rex"]);
+        for (seq, report) in [(2, status("disabled", false)), (3, tagged)] {
+            send(
+                &mut ws,
+                json!({"type":"event","seq":seq,"payload":{"type":"tailscale_status_changed","payload":{}}}),
+            )
+            .await;
+            status_read(&mut ws, report).await;
+            // The queued member change is refused: the next request is the barrier.
+            barrier(&mut ws).await;
+        }
+        assert!(matches!(ws.next().await, Some(Ok(Message::Close(_)))));
+    });
+    let host = spawn_identified(endpoint, None);
+    connected(&host).await;
+    until(&host, |m| m.server_info.build.settled()).await;
+    let epoch = host.model.lock().unwrap().connection_epoch;
+    for (expected, words) in [
+        ((false, false), "never turns it on"),
+        ((true, true), "tagged"),
+    ] {
+        until(&host, |m| {
+            tailscale::reported(&m.server_info)
+                .map(|t| (tailscale::Phase::of(t).is_on(), !t.tags.is_empty()))
+                == Some(expected)
+        })
+        .await;
+        change(
+            &host,
+            epoch,
+            TailscaleAction::SetMemberAccess {
+                allow_tailnet_members: true,
+            },
+        );
+        until(&host, |m| m.notice.is_some()).await;
+        {
+            let m = host.model.lock().unwrap();
+            let result = m.tailscale_result.as_deref().unwrap();
+            assert!(result.contains(words), "{result}");
+            assert!(!m.tailscale_in_flight && m.connected);
+        }
+        send_barrier(&host);
+        until(&host, |m| m.notice.is_none()).await;
+    }
+    drop(host);
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_exclusive_action_does_not_hold_back_the_deadline_only_the_status_read() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let mut ws = accept(&listener, "rex.control.v1").await;
+        identified(&mut ws, status("running", false)).await;
+        let disable = next(&mut ws).await;
+        assert_eq!(disable["method"], "server.tailscale.disable");
+        let action = next(&mut ws).await;
+        assert_eq!(action["method"], "client.action");
+        released.await.unwrap();
+        reply(&mut ws, &action, 2, json!({})).await;
+        // Only once the action is done does the status read go out.
+        status_read(&mut ws, status("running", false)).await;
+        barrier(&mut ws).await;
+        assert!(matches!(ws.next().await, Some(Ok(Message::Close(_)))));
+    });
+    let host = spawn_identified(endpoint, Some(Duration::from_millis(300)));
+    connected(&host).await;
+    until(&host, |m| m.server_info.build.settled()).await;
+    let epoch = host.model.lock().unwrap().connection_epoch;
+    change(&host, epoch, TailscaleAction::Disable);
+    until(&host, |m| m.tailscale_in_flight).await;
+    host.commands
+        .send(HostCommand::Action {
+            generation: 1,
+            request: Box::new(rexrs::api::client::Action::new("test.hold")),
+            window: ActionWindow::Session,
+        })
+        .unwrap();
+    until(&host, |m| m.actions_in_flight == 1).await;
+    // The action holds the control connection far past the deadline; the change still ends.
+    until(&host, |m| {
+        !m.tailscale_in_flight
+            && m.tailscale_result
+                .as_deref()
+                .is_some_and(|r| r.contains("did not answer"))
+    })
+    .await;
+    assert_eq!(host.model.lock().unwrap().actions_in_flight, 1);
+    release.send(()).unwrap();
+    until(&host, |m| m.actions_in_flight == 0).await;
+    send_barrier(&host);
+    until(&host, |m| m.notice.is_none()).await;
+    drop(host);
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_late_reply_after_the_deadline_changes_nothing_and_nothing_is_resent() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (late, send_late) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let mut ws = accept(&listener, "rex.control.v1").await;
+        identified(&mut ws, status("running", false)).await;
+        let disable = next(&mut ws).await;
+        assert_eq!(disable["method"], "server.tailscale.disable");
+        // No answer in time: the client gives up and reads the status again.
+        status_read(&mut ws, status("running", false)).await;
+        send_late.await.unwrap();
+        answer(&mut ws, &disable, status("disabled", false)).await;
+        // Nothing is sent again for the change.
+        barrier(&mut ws).await;
+        assert!(matches!(ws.next().await, Some(Ok(Message::Close(_)))));
+    });
+    let host = spawn_identified(endpoint, Some(Duration::from_millis(300)));
+    connected(&host).await;
+    until(&host, |m| m.server_info.build.settled()).await;
+    let epoch = host.model.lock().unwrap().connection_epoch;
+    change(&host, epoch, TailscaleAction::Disable);
+    until(&host, |m| {
+        !m.tailscale_in_flight && m.tailscale_result.is_some() && m.notice.is_some()
+    })
+    .await;
+    let result = host.model.lock().unwrap().tailscale_result.clone().unwrap();
+    assert!(
+        result.starts_with("Could not turn off built-in Tailscale: Rex did not answer"),
+        "{result}"
+    );
+    assert!(result.contains("Nothing was retried"));
+    late.send(()).unwrap();
+    // Give the late reply time to arrive before the barrier that follows it on the wire.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    send_barrier(&host);
+    until(&host, |m| m.notice.is_none()).await;
+    {
+        let m = host.model.lock().unwrap();
+        assert_eq!(
+            state(&m).as_deref(),
+            Some("running"),
+            "the late reply is ignored"
+        );
+        assert_eq!(m.tailscale_result.as_deref(), Some(result.as_str()));
+        assert!(m.connected && !m.tailscale_in_flight);
+    }
     drop(host);
     tokio::time::timeout(Duration::from_secs(5), server)
         .await

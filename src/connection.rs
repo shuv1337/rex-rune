@@ -437,6 +437,9 @@ pub struct HostModel {
     pub tailscale_in_flight: bool,
     /// The last built-in Tailscale change's outcome on this connection, for Server settings.
     pub tailscale_result: Option<String>,
+    /// How long a Tailscale change waits for its reply, when a test shortens it.
+    #[cfg(test)]
+    pub tailscale_timeout: Option<Duration>,
     pub protocol: ProtocolStats,
     pub sessions: Vec<session::Session>,
     pub selected: Option<String>,
@@ -2856,6 +2859,14 @@ async fn run_host(
             let mut state = ControlState { prompts_enabled, ..Default::default() };
             let mut sweep = status_sweep::Reader::default();
             let mut downloads = downloads::Downloads::default();
+            #[cfg(test)]
+            let mut tailscale_change = shared
+                .model
+                .lock()
+                .expect("host model")
+                .tailscale_timeout
+                .map_or_else(tailscale::Writer::default, tailscale::Writer::with_timeout);
+            #[cfg(not(test))]
             let mut tailscale_change = tailscale::Writer::default();
             let mut inputs = input::Queue::new(shared.model.lock().expect("host model").rtt.clone());
             let mut busy_since = Some(Instant::now());
@@ -2965,6 +2976,9 @@ async fn run_host(
             let mut metadata_due = false;
             loop {
                 let exclusive = state.actions.exclusive();
+                if !exclusive && tailscale_change.reread_due() {
+                    tailscale_change.reread(&mut control, &mut server_reads).await?;
+                }
                 if metadata_due && !exclusive && inputs.in_flight() == 0 {
                     declare_themes(&mut control, shared, &mut state, &workers, theme.as_ref(), &mut deferred_events).await?;
                     query_activity(&mut control, shared, &mut state, &mut deferred_events).await?;
@@ -3163,8 +3177,10 @@ async fn run_host(
                         state.resume_reads.pump(&mut control, shared).await?;
                     }
                     reply = server_reads.finished(), if !exclusive && server_reads.in_flight() => server_info::record(shared, reply),
-                    finished = tailscale_change.finished(), if !exclusive && tailscale_change.in_flight() => {
-                        tailscale::record(&mut control, shared, &mut server_reads, finished).await?;
+                    // Settled even under an exclusive action, so its deadline holds; the
+                    // status read waits for the control connection.
+                    finished = tailscale_change.finished(), if tailscale_change.in_flight() => {
+                        tailscale_change.settle(shared, finished);
                     }
                     reply = hosts_reads.finished(), if !exclusive && hosts_reads.in_flight() => hosts::record(shared, reply),
                     _ = directory_reads.finished(shared), if !exclusive && directory_reads.in_flight() => {}

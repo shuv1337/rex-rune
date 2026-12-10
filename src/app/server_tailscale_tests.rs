@@ -77,6 +77,12 @@ fn only_a_connected_unix_or_ssh_host_reporting_tailscale_is_manageable() {
             Err(Unmanaged::Endpoint),
         ),
         (
+            "https://box.tail1234.ts.net",
+            false,
+            true,
+            Err(Unmanaged::Endpoint),
+        ),
+        (
             "unix:///run/rex.sock",
             false,
             true,
@@ -109,14 +115,18 @@ fn only_a_connected_unix_or_ssh_host_reporting_tailscale_is_manageable() {
 }
 
 #[test]
-fn turning_on_sends_at_once_and_keeps_the_reported_choices() {
+fn turning_on_sends_at_once_keeps_member_access_and_leaves_outbound_to_rex() {
     let _families = rune::text::with_families("Inter", "Inter");
-    for (allow, outbound) in [(true, Some(true)), (false, None)] {
+    for allow in [true, false] {
+        // As Rex reports it while off: no `outbound`.
         let mut ws = with_state("disabled", allow);
-        reported(&mut ws).outbound = outbound;
         let sent = capture_host(&mut ws, 0);
         let mut rt = open(ws, (1024., 700.));
         assert!(shows(&rt, "Disabled"));
+        assert!(shows(
+            &rt,
+            "Turning built-in Tailscale on uses Rex's default outbound setting."
+        ));
         assert!(
             !has(&rt, "server-tailscale-sign-out"),
             "nothing to sign out of"
@@ -128,7 +138,6 @@ fn turning_on_sends_at_once_and_keeps_the_reported_choices() {
                 4,
                 TailscaleAction::Enable {
                     allow_tailnet_members: allow,
-                    outbound,
                 }
             )]
         );
@@ -259,7 +268,7 @@ fn pressing_turn_off_and_sign_out_sends_one_change_each() {
 #[test]
 fn member_access_changes_only_while_on_untagged_and_manageable() {
     let _families = rune::text::with_families("Inter", "Inter");
-    // On and untagged: an enable that changes only member access.
+    // On and untagged: a member-access change, never a turn-on. The worker adds outbound.
     for allow in [false, true] {
         let mut ws = with_state("running", allow);
         reported(&mut ws).outbound = Some(true);
@@ -278,9 +287,8 @@ fn member_access_changes_only_while_on_untagged_and_manageable() {
             changes(&sent),
             [(
                 4,
-                TailscaleAction::Enable {
+                TailscaleAction::SetMemberAccess {
                     allow_tailnet_members: !allow,
-                    outbound: Some(true),
                 }
             )]
         );
@@ -348,6 +356,46 @@ fn a_valid_sign_in_link_is_offered_and_opened_only_when_pressed() {
     tap(&mut rt, "server-tailscale-copy-sign-in");
     assert_eq!(clipboard.text().as_ref().map(|v| v.as_str()), Some(LINK));
     assert!(changes(&sent).is_empty(), "opening a link sends nothing");
+}
+
+#[test]
+fn a_failed_browser_opener_never_shows_the_sign_in_token() {
+    use crate::app::platform::open::LaunchUrlError;
+    let _families = rune::text::with_families("Inter", "Inter");
+    let failures: [fn() -> Result<(), LaunchUrlError>; 3] = [
+        || {
+            Err(LaunchUrlError::Io(std::io::Error::other(
+                "xdg-open https://login.tailscale.com/a/1a2b3c failed",
+            )))
+        },
+        || Err(LaunchUrlError::Io(std::io::ErrorKind::NotFound.into())),
+        || Err(LaunchUrlError::Busy),
+    ];
+    for fails in failures {
+        let mut ws = with_state("needs_login", false);
+        reported(&mut ws).auth_url = Some(LINK.into());
+        ws.url_opener_result = Some(fails);
+        let clipboard = rune::clipboard::memory();
+        let mut rt = open(ws, (1024., 700.));
+        rt.use_clipboard(&clipboard);
+        rt.update(|s, _| s.open_tailscale_sign_in());
+        settle(&mut rt);
+        assert!(rt.state.opened_links.is_empty());
+        tap(&mut rt, "server-tailscale-copy-sign-in");
+        assert_eq!(clipboard.text().as_ref().map(|v| v.as_str()), Some(LINK));
+        let notices: Vec<String> = rt.state.notices.iter().map(|n| n.text.clone()).collect();
+        assert!(
+            notices
+                .iter()
+                .any(|n| n.starts_with("Couldn't open the Tailscale sign-in link")),
+            "{notices:?}"
+        );
+        let page = page_text(&rt);
+        for text in notices.iter().map(String::as_str).chain([page.as_str()]) {
+            assert!(!text.contains("1a2b3c"), "{text}");
+            assert!(!text.contains("login.tailscale.com"), "{text}");
+        }
+    }
 }
 
 #[test]

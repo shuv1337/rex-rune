@@ -61,11 +61,11 @@ impl Unmanaged {
 
 /// The Tailscale status this client may change for a host, or why it may not.
 pub fn manageable<'a>(model: &'a HostModel, endpoint: &str) -> Result<&'a Tailscale, Unmanaged> {
-    if !model.connected {
-        return Err(Unmanaged::Disconnected);
-    }
     if !endpoint_is_local_or_ssh(endpoint) {
         return Err(Unmanaged::Endpoint);
+    }
+    if !model.connected {
+        return Err(Unmanaged::Disconnected);
     }
     tailscale::reported(&model.server_info).ok_or(Unmanaged::NotReported)
 }
@@ -109,7 +109,8 @@ impl Workspace {
     }
 
     /// The Built-in Tailscale switch: on at once, keeping the reported member access and
-    /// outbound choices; off only after a confirmation.
+    /// leaving outbound to Rex's default (the API does not report it while off); off only
+    /// after a confirmation.
     pub fn toggle_tailscale(&mut self) {
         let Ok(reported) = self.tailscale_here() else {
             return;
@@ -123,15 +124,15 @@ impl Workspace {
         } else {
             let action = TailscaleAction::Enable {
                 allow_tailnet_members: reported.allow_tailnet_members,
-                outbound: reported.outbound,
             };
             self.send_tailscale(action);
         }
     }
 
-    /// While built-in Tailscale is on, an enable changes only who may connect, without
-    /// restarting it or dropping connections. A tagged device has no owner, so it keeps
-    /// member access; while it is off nothing is sent, so this never turns it on.
+    /// While built-in Tailscale is on, change only who may connect, without restarting it or
+    /// dropping connections. A tagged device has no owner, so it keeps member access; while
+    /// it is off nothing is sent, so this never turns it on. The host worker checks its own
+    /// latest report again before sending, and echoes that report's `outbound`.
     pub fn toggle_tailnet_members(&mut self) {
         let Ok(reported) = self.tailscale_here() else {
             return;
@@ -139,9 +140,8 @@ impl Workspace {
         if !Phase::of(reported).is_on() || !reported.tags.is_empty() {
             return;
         }
-        let action = TailscaleAction::Enable {
+        let action = TailscaleAction::SetMemberAccess {
             allow_tailnet_members: !reported.allow_tailnet_members,
-            outbound: reported.outbound,
         };
         self.send_tailscale(action);
     }
@@ -165,10 +165,35 @@ impl Workspace {
         tailscale::sign_in_link(tailscale::reported(&model.server_info)?)
     }
 
-    /// Open the sign-in link the person pressed Open for, read again now.
+    /// Open the sign-in link the person pressed Open for, read again now. The link carries a
+    /// sign-in token, so no failure names it: only the action and the kind of error.
     pub fn open_tailscale_sign_in(&mut self) {
-        if let Some(link) = self.tailscale_sign_in_link() {
-            self.open_link(link);
+        use super::platform::open;
+        let Some(url) = self
+            .tailscale_sign_in_link()
+            .and_then(|link| url::Url::parse(&link).ok())
+        else {
+            return;
+        };
+        #[cfg(test)]
+        let launch = self.url_opener_result.map_or_else(
+            || {
+                self.opened_links.push(url.to_string());
+                Ok(())
+            },
+            |result| result(),
+        );
+        #[cfg(not(test))]
+        let launch = open::launch_url(&url);
+        match launch {
+            Ok(()) => {}
+            Err(open::LaunchUrlError::Busy) => self.notify(
+                "Couldn't open the Tailscale sign-in link: too many browser openers are still running. Use Copy, or try again shortly.",
+            ),
+            Err(open::LaunchUrlError::Io(error)) => self.notify(format!(
+                "Couldn't open the Tailscale sign-in link in a browser ({}). Use Copy instead.",
+                error.kind()
+            )),
         }
     }
 
@@ -423,6 +448,12 @@ pub fn section(
             "Last reported by this Rex server, not this client's local Tailscale. Missing data does not mean disabled.",
         ),
     ];
+    if manage.is_ok() {
+        contents.push(
+            footnote("Turning built-in Tailscale on uses Rex's default outbound setting.")
+                .key("server-tailscale-outbound"),
+        );
+    }
     if busy {
         contents.push(footnote(BUSY).key("server-tailscale-busy"));
     }

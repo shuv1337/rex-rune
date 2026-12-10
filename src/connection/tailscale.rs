@@ -23,14 +23,18 @@ pub const TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_TEXT: usize = 240;
 const MAX_AUTH_URL: usize = 2048;
 
-/// One change to built-in Tailscale.
+/// One change to built-in Tailscale. Turning it on and changing member access are both
+/// `server.tailscale.enable` on the wire, but stay apart until they are sent: a member change
+/// must never start Tailscale.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TailscaleAction {
-    /// Turn it on, or, while it is on, change only who may connect.
-    Enable {
-        allow_tailnet_members: bool,
-        outbound: Option<bool>,
-    },
+    /// Turn it on with this member access. `outbound` is left out, so Rex uses its own
+    /// default: the API does not report `outbound` while Tailscale is off.
+    Enable { allow_tailnet_members: bool },
+    /// While it is on and untagged, change only who may connect, without restarting it. The
+    /// worker sends it only if its latest report still says so, echoing that report's
+    /// `outbound`.
+    SetMemberAccess { allow_tailnet_members: bool },
     /// Turn it off, keeping its sign-in.
     Disable,
     /// Ask Tailscale for a sign-in link.
@@ -42,23 +46,26 @@ pub enum TailscaleAction {
 impl TailscaleAction {
     pub fn method(&self) -> &'static str {
         match self {
-            Self::Enable { .. } => TailscaleEnable::NAME,
+            Self::Enable { .. } | Self::SetMemberAccess { .. } => TailscaleEnable::NAME,
             Self::Disable => TailscaleDisable::NAME,
             Self::Login => TailscaleLogin::NAME,
             Self::Logout => TailscaleLogout::NAME,
         }
     }
 
-    /// The request's payload, as the generated types serialize it.
-    pub fn payload(&self) -> Value {
+    /// The request's payload, as the generated types serialize it. `latest` is the status
+    /// the worker holds when it sends.
+    pub fn payload(&self, latest: &Tailscale) -> Value {
         match self {
             Self::Enable {
                 allow_tailnet_members,
-                outbound,
+            } => json!(TailscaleEnable::new(*allow_tailnet_members)),
+            Self::SetMemberAccess {
+                allow_tailnet_members,
             } => {
                 let mut enable = TailscaleEnable::new(*allow_tailnet_members);
-                if let Some(outbound) = outbound {
-                    enable = enable.outbound(*outbound);
+                if let Some(outbound) = latest.outbound {
+                    enable = enable.outbound(outbound);
                 }
                 json!(enable)
             }
@@ -68,11 +75,24 @@ impl TailscaleAction {
         }
     }
 
-    /// What failed, as the start of a sentence. `was_off` is the state the change was asked from.
-    fn failed(&self, was_off: bool) -> &'static str {
+    /// Why `latest` rules this change out now, if it does.
+    fn refused_by(&self, latest: &Tailscale) -> Option<&'static str> {
         match self {
-            Self::Enable { .. } if was_off => "Could not turn on built-in Tailscale",
-            Self::Enable { .. } => "Could not change tailnet member access",
+            Self::SetMemberAccess { .. } if !Phase::of(latest).is_on() => Some(
+                "Not sent: built-in Tailscale is off now, and changing member access never turns it on.",
+            ),
+            Self::SetMemberAccess { .. } if !latest.tags.is_empty() => {
+                Some("Not sent: this device is tagged now, so it keeps tailnet member access.")
+            }
+            _ => None,
+        }
+    }
+
+    /// What failed, as the start of a sentence.
+    fn failed(&self) -> &'static str {
+        match self {
+            Self::Enable { .. } => "Could not turn on built-in Tailscale",
+            Self::SetMemberAccess { .. } => "Could not change tailnet member access",
             Self::Disable => "Could not turn off built-in Tailscale",
             Self::Login => "Could not get a Tailscale sign-in link",
             Self::Logout => "Could not sign out of Tailscale",
@@ -236,24 +256,40 @@ fn applied(tailscale: &Tailscale) -> String {
 
 struct InFlight {
     action: TailscaleAction,
-    was_off: bool,
     reply: oneshot::Receiver<String>,
     deadline: Instant,
 }
 
 /// The change in flight on one connection. A new connection starts with a new one.
-#[derive(Default)]
 pub(super) struct Writer {
     in_flight: Option<InFlight>,
+    timeout: Duration,
+    /// A change finished and `server.status` has yet to be read again.
+    reread_due: bool,
+}
+
+impl Default for Writer {
+    fn default() -> Self {
+        Self::with_timeout(TIMEOUT)
+    }
 }
 
 impl Writer {
+    /// A writer that gives up on a reply after `timeout`; tests shorten it.
+    pub fn with_timeout(timeout: Duration) -> Self {
+        Self {
+            in_flight: None,
+            timeout,
+            reread_due: false,
+        }
+    }
+
     pub fn in_flight(&self) -> bool {
         self.in_flight.is_some()
     }
 
-    /// Send `action` if it was asked on this connection and nothing else is in flight. Only a
-    /// failed send is an error.
+    /// Send `action` if it was asked on this connection, nothing else is in flight and the
+    /// latest report still allows it. Only a failed send is an error.
     pub async fn start(
         &mut self,
         control: &mut Client,
@@ -261,23 +297,22 @@ impl Writer {
         epoch: u64,
         action: TailscaleAction,
     ) -> rexrs::Result<()> {
-        let (live, was_off) = {
+        let (live, latest) = {
             let m = shared.model.lock().expect("host model");
-            (
-                m.connection_epoch,
-                reported(&m.server_info).map(|t| !Phase::of(t).is_on()),
-            )
+            (m.connection_epoch, reported(&m.server_info).cloned())
         };
         let refused = if epoch != live {
             Some("Not sent: the connection changed. Review built-in Tailscale again.")
         } else if self.in_flight.is_some() {
             Some("Not sent: another built-in Tailscale change is still waiting for Rex.")
-        } else if was_off.is_none() {
-            Some("Not sent: this server does not report built-in Tailscale.")
         } else {
-            None
+            match &latest {
+                None => Some("Not sent: this server does not report built-in Tailscale."),
+                Some(latest) => action.refused_by(latest),
+            }
         };
-        if let Some(refused) = refused {
+        let Some(latest) = latest.filter(|_| refused.is_none()) else {
+            let refused = refused.expect("a refusal");
             shared.update(|m| {
                 m.notice = Some(refused.into());
                 if epoch == m.connection_epoch {
@@ -285,16 +320,15 @@ impl Writer {
                 }
             });
             return Ok(());
-        }
+        };
         let reply = control
             .transport()
-            .detach(action.method(), action.payload())
+            .detach(action.method(), action.payload(&latest))
             .await?;
         self.in_flight = Some(InFlight {
             action,
-            was_off: was_off.unwrap_or(false),
             reply,
-            deadline: Instant::now() + TIMEOUT,
+            deadline: Instant::now() + self.timeout,
         });
         shared.update(|m| {
             m.tailscale_in_flight = true;
@@ -305,7 +339,7 @@ impl Writer {
 
     /// Wait for the change in flight to answer or time out. Cancel-safe: dropping this leaves
     /// it in flight.
-    pub async fn finished(&mut self) -> (TailscaleAction, bool, Reply) {
+    pub async fn finished(&mut self) -> (TailscaleAction, Reply) {
         let Some(change) = &mut self.in_flight else {
             return std::future::pending().await;
         };
@@ -316,59 +350,69 @@ impl Writer {
             Err(_) => Reply::TimedOut,
         };
         let change = self.in_flight.take().expect("change in flight");
-        (change.action, change.was_off, reply)
+        (change.action, reply)
     }
-}
 
-/// Record a finished change: apply the status it returned, or say why it did not go through.
-/// Either way, read `server.status` again, since Rex may have moved on.
-pub(super) async fn record(
-    control: &mut Client,
-    shared: &super::Shared,
-    reads: &mut server_info::Reader,
-    (action, was_off, reply): (TailscaleAction, bool, Reply),
-) -> rexrs::Result<()> {
-    let failed = action.failed(was_off);
-    let (result, notice, status) = match reply {
-        Reply::Answered(text) => match outcome(&text) {
-            Outcome::Applied(tailscale) => (applied(&tailscale), None, Some(tailscale)),
-            Outcome::Refused { code, message } => {
+    /// Record a finished change: apply the status it returned, or say why it did not go
+    /// through. Either way `server.status` is due to be read again, since Rex may have moved
+    /// on; [`Writer::reread`] sends that read once the control connection is free.
+    pub fn settle(&mut self, shared: &super::Shared, (action, reply): (TailscaleAction, Reply)) {
+        let failed = action.failed();
+        let (result, notice, status) = match reply {
+            Reply::Answered(text) => match outcome(&text) {
+                Outcome::Applied(tailscale) => (applied(&tailscale), None, Some(tailscale)),
+                Outcome::Refused { code, message } => {
+                    let line = format!(
+                        "{failed}: {}. Nothing was retried.",
+                        refusal(&code, &message)
+                    );
+                    (line.clone(), Some(line), None)
+                }
+                Outcome::Unreadable => {
+                    let line = format!(
+                        "{failed}: Rex answered in a form this client cannot read. Check Settings before trying again."
+                    );
+                    (line.clone(), Some(line), None)
+                }
+            },
+            Reply::TimedOut => {
                 let line = format!(
-                    "{failed}: {}. Nothing was retried.",
-                    refusal(&code, &message)
+                    "{failed}: Rex did not answer within {} seconds. It may still finish; check Settings before trying again. Nothing was retried.",
+                    self.timeout.as_secs().max(1)
                 );
                 (line.clone(), Some(line), None)
             }
-            Outcome::Unreadable => {
-                let line = format!(
-                    "{failed}: Rex answered in a form this client cannot read. Check Settings before trying again."
-                );
+            Reply::Lost => {
+                let line = format!("{failed}: the connection dropped first. Nothing was retried.");
                 (line.clone(), Some(line), None)
             }
-        },
-        Reply::TimedOut => {
-            let line = format!(
-                "{failed}: Rex did not answer within {} seconds. It may still finish; check Settings before trying again. Nothing was retried.",
-                TIMEOUT.as_secs()
-            );
-            (line.clone(), Some(line), None)
-        }
-        Reply::Lost => {
-            let line = format!("{failed}: the connection dropped first. Nothing was retried.");
-            (line.clone(), Some(line), None)
-        }
-    };
-    shared.update(|m| {
-        m.tailscale_in_flight = false;
-        m.tailscale_result = Some(result);
-        if let Some(notice) = notice {
-            m.notice = Some(notice);
-        }
-        if let Some(tailscale) = status {
-            m.server_info.tailscale_changed(tailscale);
-        }
-    });
-    reads.reread_status(control).await
+        };
+        shared.update(|m| {
+            m.tailscale_in_flight = false;
+            m.tailscale_result = Some(result);
+            if let Some(notice) = notice {
+                m.notice = Some(notice);
+            }
+            if let Some(tailscale) = status {
+                m.server_info.tailscale_changed(tailscale);
+            }
+        });
+        self.reread_due = true;
+    }
+
+    pub fn reread_due(&self) -> bool {
+        self.reread_due
+    }
+
+    /// Read `server.status` again after a finished change.
+    pub async fn reread(
+        &mut self,
+        control: &mut Client,
+        reads: &mut server_info::Reader,
+    ) -> rexrs::Result<()> {
+        self.reread_due = false;
+        reads.reread_status(control).await
+    }
 }
 
 /// A change asked for while the host has no connection is never queued for the next one.
@@ -409,28 +453,49 @@ mod tests {
     }
 
     #[test]
-    fn payloads_use_the_generated_wire_names_and_keep_reported_choices() {
+    fn turning_on_leaves_outbound_to_rex_and_a_member_change_echoes_the_report() {
+        let mut running = tailscale("running");
+        running.outbound = Some(true);
         let enable = TailscaleAction::Enable {
             allow_tailnet_members: true,
-            outbound: Some(true),
         };
         assert_eq!(enable.method(), "server.tailscale.enable");
         assert_eq!(
-            enable.payload(),
-            json!({"allow_tailnet_members": true, "outbound": true})
+            enable.payload(&running),
+            json!({"allow_tailnet_members": true}),
+            "outbound is left to Rex's default"
         );
-        let enable = TailscaleAction::Enable {
+        assert_eq!(enable.refused_by(&tailscale("disabled")), None);
+        let members = TailscaleAction::SetMemberAccess {
             allow_tailnet_members: false,
-            outbound: None,
         };
-        assert_eq!(enable.payload(), json!({"allow_tailnet_members": false}));
+        assert_eq!(members.method(), "server.tailscale.enable");
+        assert_eq!(
+            members.payload(&running),
+            json!({"allow_tailnet_members": false, "outbound": true})
+        );
+        assert_eq!(
+            members.payload(&tailscale("running")),
+            json!({"allow_tailnet_members": false})
+        );
+        assert_eq!(members.refused_by(&running), None);
+        assert!(
+            members
+                .refused_by(&tailscale("disabled"))
+                .unwrap()
+                .contains("never turns it on")
+        );
+        let mut tagged = tailscale("running");
+        tagged.tags = vec!["tag:rex".into()];
+        assert!(members.refused_by(&tagged).unwrap().contains("tagged"));
         for (action, method) in [
             (TailscaleAction::Disable, "server.tailscale.disable"),
             (TailscaleAction::Login, "server.tailscale.login"),
             (TailscaleAction::Logout, "server.tailscale.logout"),
         ] {
             assert_eq!(action.method(), method);
-            assert_eq!(action.payload(), json!({}));
+            assert_eq!(action.payload(&running), json!({}));
+            assert_eq!(action.refused_by(&running), None);
         }
     }
 
