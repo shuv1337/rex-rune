@@ -4,20 +4,20 @@ use super::*;
 use crate::app::{pane_header, panel::SettingsSection, theme::*};
 use rex_rune::settings::{PaneDensity, PaneHeader};
 
-fn settle(rt: &mut Runtime<Workspace>) {
+pub(super) fn settle(rt: &mut Runtime<Workspace>) {
     for _ in 0..90 {
         rt.frame(1. / 60.);
     }
 }
 
-fn element(rt: &Runtime<Workspace>, key: &str) -> rune::ElementInfo {
+pub(super) fn element(rt: &Runtime<Workspace>, key: &str) -> rune::ElementInfo {
     rt.elements()
         .into_iter()
         .find(|e| !e.exiting && e.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing {key}"))
 }
 
-fn subtree(rt: &Runtime<Workspace>, key: &str) -> Vec<rune::ElementInfo> {
+pub(super) fn subtree(rt: &Runtime<Workspace>, key: &str) -> Vec<rune::ElementInfo> {
     let root = element(rt, key);
     rt.elements()
         .into_iter()
@@ -27,7 +27,7 @@ fn subtree(rt: &Runtime<Workspace>, key: &str) -> Vec<rune::ElementInfo> {
         .collect()
 }
 
-fn assert_same(a: &[rune::ElementInfo], b: &[rune::ElementInfo]) {
+pub(super) fn assert_same(a: &[rune::ElementInfo], b: &[rune::ElementInfo]) {
     assert_eq!(a.len(), b.len());
     for (a, b) in a.iter().zip(b) {
         assert_eq!(
@@ -46,7 +46,7 @@ fn drawn(rt: &Runtime<Workspace>, key: &str) -> Option<rune::Color> {
         .text_color
 }
 
-fn cues(ws: &mut Workspace) {
+pub(super) fn cues(ws: &mut Workspace) {
     use rex_rune::connection::activity::{ProgramState, TerminalProgress};
     let error = record(ProgramState::Working, true);
     ws.hosts[0]

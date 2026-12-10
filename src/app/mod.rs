@@ -37,6 +37,7 @@ mod sounds;
 pub use notify::notify_restart_failure;
 mod host_key;
 mod pair_device;
+mod pane_focus;
 mod pane_header;
 mod pane_moves;
 mod pane_verbs;

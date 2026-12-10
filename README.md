@@ -87,7 +87,8 @@ client, launcher and icons, never the `rex` server.
   Installed fonts have a picker and ordered fallbacks, alongside
   bundled IBM Plex Mono and Symbols Nerd Font, font size and live metrics.
 - **Layout and interface.** Zoom, independent padding, density, pane outline,
-  header fading, tab icon count and colour, tab fill, toolbar visibility, full
+  header fading, inactive pane fading, focus follows mouse, tab icon count and
+  colour, tab fill, toolbar visibility, full
   screen, and a Linux borderless window whose Close, Minimize and Maximize
   buttons follow the desktop's button layout; on macOS the toolbar is the title row
   and Option can act as Alt, compose, or differ by side.

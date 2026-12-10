@@ -245,6 +245,25 @@ either preference. Native focus-in still has the existing visible-pane ownership
 behavior. See [header-fading checks and
 limits](parity-2026-11/M2.7-header-fading.md).
 
+**Fade inactive panes** and **Focus follows mouse**, in the same card, are off by
+default too. Fade inactive panes dims the terminal of every pane except the
+focused pane of the tab on screen, with a veil of the terminal's own background
+colour (40% on a dark background, 8% on a light one), and fades that pane's
+header name and available buttons the way header fading does. It is drawn over
+the terminal, never into it: no colour the terminal draws changes, nothing is
+resized, and the veil appears and leaves at once. Activity words, progress and
+exceptions stay at full strength. A tab's only pane and a pane zoomed over the
+whole tab never fade. Focus follows mouse focuses a pane once the pointer has
+moved into it and stayed there for 120 ms, with the same request as a click on
+it. It does nothing while a mouse button is held, while a popup, dialog or
+script prompt is open, in copy mode, while the find bar is open, in a window
+without focus, for touch, or for a pane that only appeared under a resting
+pointer (after a tab switch, a split or a close): keyboard focus moves stay
+where they were put until the pointer crosses into another pane. Saved as
+`interface.fade_inactive_panes` and `interface.focus_follows_mouse`, each
+written only when on. See [pane fading and focus follows mouse decisions and
+limits](parity-2026-11/M2.7-pane-fade-focus.md).
+
 A pane's header shows its program's icon, then its name, a `Zoomed` chip while it
 fills its tab, its program's activity, and four buttons: Split right, Split down,
 Zoom (or Restore) and Close. The buttons act on that pane, focused or not.

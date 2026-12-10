@@ -163,6 +163,8 @@ pub struct Workspace {
     pub drop_hover: Option<(HostId, String)>,
     /// Pane headers brought out by the pointer or by Reveal pane headers.
     pub header_reveal: super::pane_header::Reveal,
+    /// The pane Focus follows mouse saw the pointer move in.
+    pub pane_follow: super::pane_focus::Follow,
     pub toolbar_reveal: super::toolbar_reveal::Reveal,
     /// The pane area in window points, for divider drags and target outlines.
     pub area: [f32; 4],
@@ -421,6 +423,7 @@ impl Workspace {
             slot_drag: None,
             remote_dispatch: None,
             header_reveal: Default::default(),
+            pane_follow: Default::default(),
             toolbar_reveal: Default::default(),
             area: [0.; 4],
             viewport: [1440., 900.],
@@ -1163,6 +1166,8 @@ impl Workspace {
             self.held_option = OptionSides::NEITHER;
             self.composed_option = None;
             self.toolbar_reveal.clear_hover();
+            // Coming back with the pointer where it was focuses nothing.
+            self.pane_follow.moved = None;
         }
         if !focused {
             self.cancel_layer_drag();

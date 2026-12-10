@@ -105,11 +105,18 @@ pub fn lead(s: &Workspace, full_bleed: bool) -> f32 {
 /// Gentle extra fading, not the disabled-button cue. Hover restores enabled icons.
 pub const FADE: f32 = 0.85;
 
-/// Only the name and ordinary enabled icons use this; never a header/container opacity.
-pub fn header_opacity_in(s: &Workspace, key: &(super::workspace::HostId, String)) -> f32 {
+/// Only the name and ordinary enabled icons use this; never a header/container opacity. A
+/// pane Fade inactive panes dims fades its header the same way, once.
+pub fn header_opacity_in(
+    s: &Workspace,
+    cx: super::slots::SlotCtx<'_>,
+    window: &Window,
+    block: &str,
+) -> f32 {
     let i = &s.settings.interface;
-    if (i.fade_inactive_pane_headers && s.focused_key().as_ref() != Some(key))
+    if (i.fade_inactive_pane_headers && s.focused_key().as_ref() != Some(&cx.key(block)))
         || (i.fade_pane_headers_in_inactive_window && !s.window_focused)
+        || super::pane_focus::fades(s, cx, window, block)
     {
         FADE
     } else {
@@ -360,7 +367,7 @@ pub fn actions_in(
     lit: bool,
 ) -> El {
     let rest = rgb(muted()).alpha(if lit { 1. } else { 0.7 });
-    let fade = header_opacity_in(s, &cx.key(block));
+    let fade = header_opacity_in(s, cx, window, block);
     let hint = |label: &str, action: &str, args: Value| {
         let keys = s.shortcut_detail(action, &args);
         if keys.is_empty() {

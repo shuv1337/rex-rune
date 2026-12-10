@@ -43,7 +43,7 @@ const TOOLBARS: [ToolbarBehavior; 3] = [
 const CLOSE_CONFIRMS: [CloseConfirm; 2] = [CloseConfirm::Always, CloseConfirm::Never];
 const NO_UNDO_CLOSE_NOTE: &str = "Closes without undo are permanent.";
 
-fn header_fade_switch(
+fn pane_switch(
     key: &str,
     label: &str,
     on: bool,
@@ -242,7 +242,7 @@ fn interface(s: &Workspace) -> El {
                     setting(
                         "Fade inactive pane headers",
                         "For panes without the keyboard.",
-                        header_fade_switch(
+                        pane_switch(
                             "fade-inactive-headers",
                             "Fade inactive pane headers",
                             s.settings.interface.fade_inactive_pane_headers,
@@ -252,16 +252,36 @@ fn interface(s: &Workspace) -> El {
                     setting(
                         "Fade headers in inactive windows",
                         "While this window is not focused.",
-                        header_fade_switch(
+                        pane_switch(
                             "fade-headers-inactive-window",
                             "Fade headers in inactive windows",
                             s.settings.interface.fade_pane_headers_in_inactive_window,
                             |i| &mut i.fade_pane_headers_in_inactive_window,
                         ),
                     ),
+                    setting(
+                        "Fade inactive panes",
+                        "Dims the terminals of panes without the keyboard.",
+                        pane_switch(
+                            "fade-inactive-panes",
+                            "Fade inactive panes",
+                            s.settings.interface.fade_inactive_panes,
+                            |i| &mut i.fade_inactive_panes,
+                        ),
+                    ),
+                    setting(
+                        "Focus follows mouse",
+                        "Move the pointer into a pane to focus it.",
+                        pane_switch(
+                            "focus-follows-mouse",
+                            "Focus follows mouse",
+                            s.settings.interface.focus_follows_mouse,
+                            |i| &mut i.focus_follows_mouse,
+                        ),
+                    ),
                 ]),
                 footnote(
-                    "Only visible header names and available buttons fade. Activity, progress, exceptions and terminal content stay unchanged.",
+                    "Header fading changes only names and available buttons. Fade inactive panes also lays a veil over those panes' terminals, and changes nothing they draw. Activity, progress and exceptions stay at full strength.",
                 ),
             ],
         ),
