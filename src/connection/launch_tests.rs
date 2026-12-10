@@ -79,6 +79,29 @@ fn title_dir_and_hold_shape_the_session_without_a_command() {
             ..Default::default()
         })
     );
+    let untitled = parse(&["rex-rune", "-e", "htop"])
+        .unwrap()
+        .new_session(None)
+        .unwrap();
+    assert_eq!(
+        (untitled.label, untitled.tab_label.as_deref()),
+        (None, Some(DEFAULT_TAB_LABEL)),
+        "the server names the session; the tab shows its program's title"
+    );
+    let parse_new = parse(&["rex-rune", "--new", "work"]).unwrap();
+    assert_eq!(
+        parse_new.new_session(None).unwrap().tab_label.as_deref(),
+        Some(DEFAULT_TAB_LABEL)
+    );
+    assert!(
+        !parse_new.creates_launch_session(),
+        "--new sessions are remembered"
+    );
+    assert!(
+        parse(&["rex-rune", "--dir", "/d"])
+            .unwrap()
+            .creates_launch_session()
+    );
     let named = parse(&["rex-rune", "--new", "work", "--title", "Logs"]).unwrap();
     let named = named.new_session(None).unwrap();
     assert_eq!(
@@ -96,18 +119,30 @@ fn title_dir_and_hold_shape_the_session_without_a_command() {
         "é".repeat(MAX_LABEL_CHARS),
         "cut on a character boundary"
     );
+    let controls = parse(&["rex-rune", "--title", "\ta\nb\u{1b}[1m\r"]).unwrap();
+    assert_eq!(
+        controls.title.as_deref(),
+        Some("a b [1m"),
+        "Rex refuses control characters in a label"
+    );
+    let blank = parse(&["rex-rune", "--title", "\n\t"]).unwrap();
+    assert_eq!(
+        blank.new_session(None).unwrap().label,
+        None,
+        "a blank title names nothing"
+    );
 
     let relative = parse(&["rex-rune", "--dir", "src/app"]).unwrap();
     let expected = std::env::current_dir().unwrap().join("src/app");
     assert_eq!(relative.dir.as_deref(), expected.to_str());
     assert!(std::path::Path::new(relative.dir.as_deref().unwrap()).is_absolute());
-    assert_eq!(
-        parse(&["rex-rune", "--dir", "/srv/app"])
-            .unwrap()
-            .dir
-            .as_deref(),
-        Some("/srv/app")
-    );
+    for unix in ["/srv/app", "/"] {
+        assert_eq!(
+            parse(&["rex-rune", "--dir", unix]).unwrap().dir.as_deref(),
+            Some(unix),
+            "a server path is sent as given, even from a client whose paths have drives"
+        );
+    }
 
     for args in [&["rex-rune", "--hold"][..], &["rex-rune", "--app-id", "x"]] {
         let options = parse(args).unwrap();
@@ -174,18 +209,55 @@ fn a_missing_command_and_conflicting_flags_are_usage_errors() {
     );
 }
 
-#[cfg(unix)]
 #[test]
-fn a_command_that_is_not_utf8_is_refused_by_name() {
-    use std::os::unix::ffi::OsStringExt as _;
-    let bad = std::ffi::OsString::from_vec(vec![b'a', 0xff]);
+fn a_command_that_is_not_unicode_is_refused_by_name() {
+    let bad = crate::platform::not_unicode("a");
     for args in [
         vec!["rex-rune".into(), "-e".into(), "cat".into(), bad.clone()],
         vec!["rex-rune".into(), "-e".into(), bad],
+        vec!["rex-rune".into(), crate::platform::not_unicode("-e")],
     ] {
         let error = Options::try_from_arguments(args, false).err().unwrap();
         assert_eq!(error.kind(), clap::error::ErrorKind::InvalidUtf8);
         assert_eq!(error.exit_code(), 2);
+    }
+}
+
+#[test]
+fn every_spelling_of_exec_starts_the_command() {
+    for flag in [
+        &["-e", "htop"][..],
+        &["-ehtop"],
+        &["-e=htop"],
+        &["--exec", "htop"],
+        &["--exec=htop"],
+    ] {
+        let mut args = vec!["rex-rune", "--title", "T"];
+        args.extend(flag);
+        args.extend(["-d", "5", "--", "--snap"]);
+        let options = parse(&args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+        assert_eq!(
+            options.exec,
+            strings(&["htop", "-d", "5", "--", "--snap"]),
+            "{args:?}"
+        );
+        assert!(options.rune.is_empty(), "{args:?}");
+        for word in flag.iter().take(1) {
+            assert!(is_exec_flag(std::ffi::OsStr::new(word)), "{word}");
+        }
+    }
+    for word in ["--exe", "--execute", "-x", "e", "--", "--title=-e"] {
+        assert!(!is_exec_flag(std::ffi::OsStr::new(word)), "{word}");
+    }
+    for args in [
+        &["rex-rune", "-e="][..],
+        &["rex-rune", "--session", "s", "-etrue"],
+    ] {
+        assert_eq!(
+            parse(args).err().map(|e| e.exit_code()),
+            Some(2),
+            "{args:?}"
+        );
     }
 }
 

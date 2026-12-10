@@ -228,8 +228,15 @@ impl Options {
         self.new.is_some() || !self.exec.is_empty() || self.dir.is_some() || self.title.is_some()
     }
 
+    /// Whether this launch creates a session only to run or place one terminal (`--exec`,
+    /// `--dir` or `--title` without `--new`): a session the host should not reopen next time.
+    pub fn creates_launch_session(&self) -> bool {
+        self.new.is_none() && self.creates_session()
+    }
+
     /// The session this launch creates on the active host, whose terminal starts `shell`.
-    /// `--new` names the session, else `--title` does; `--title` also names its tab.
+    /// `--new` names the session, else `--title` does; `--title` names its tab, else the tab
+    /// gets [`DEFAULT_TAB_LABEL`], so it shows its program's terminal title.
     pub fn new_session(&self, shell: Option<String>) -> Option<NewSession> {
         if !self.creates_session() {
             return None;
@@ -237,7 +244,7 @@ impl Options {
         let title = self.title.clone().filter(|t| !t.trim().is_empty());
         Some(NewSession {
             label: self.new.clone().or_else(|| title.clone()),
-            tab_label: title,
+            tab_label: Some(title.unwrap_or_else(|| DEFAULT_TAB_LABEL.into())),
             shell,
             command: self.exec.clone(),
             cwd: self.dir.clone(),
@@ -268,25 +275,46 @@ impl Options {
     }
 }
 
-/// Takes the command off a command line: everything after its first `-e`, `--exec` or
-/// `--exec=PROGRAM` that comes before any `--`. What is left ends with `--exec=PROGRAM` (or a
-/// bare `--exec` when no command follows), so clap still checks the option's conflicts and
-/// that a command was given.
+/// Whether a command-line argument is the `--exec` flag in any spelling clap accepts: `-e`,
+/// `-ePROGRAM`, `-e=PROGRAM`, `--exec` or `--exec=PROGRAM`. Everything after it is the
+/// command; [`Options::try_from_arguments`] and the restart after an update both decide with
+/// this, so they never disagree about where the command starts.
+pub fn is_exec_flag(argument: &std::ffi::OsStr) -> bool {
+    let bytes = argument.as_encoded_bytes();
+    bytes.starts_with(b"-e") || bytes == b"--exec" || bytes.starts_with(b"--exec=")
+}
+
+/// The program an [`is_exec_flag`] argument carries itself (`-eX`, `-e=X`, `--exec=X`), if
+/// any. One that is not UTF-8 is returned whole, for clap to refuse.
+fn attached_program(flag: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+    let Some(text) = flag.to_str() else {
+        return Some(flag.to_owned());
+    };
+    if text == "-e" || text == "--exec" {
+        return None;
+    }
+    let program = text
+        .strip_prefix("--exec=")
+        .or_else(|| text.strip_prefix("-e="))
+        .or_else(|| text.strip_prefix("-e"))?;
+    Some(program.into())
+}
+
+/// Takes the command off a command line: everything after its first [`is_exec_flag`]
+/// argument that comes before any `--`, starting with the program the flag carries, if any.
+/// What is left ends with `--exec=PROGRAM` (or a bare `--exec` when no command follows), so
+/// clap still checks the option's conflicts and that a command was given.
 fn split_exec(arguments: &mut Vec<std::ffi::OsString>) -> Option<Vec<std::ffi::OsString>> {
     let at = arguments
         .iter()
         .skip(1)
         .take_while(|argument| *argument != "--")
-        .position(|argument| {
-            argument == "-e"
-                || argument == "--exec"
-                || argument.to_str().is_some_and(|a| a.starts_with("--exec="))
-        })?
+        .position(|argument| is_exec_flag(argument))?
         + 1;
     let mut command = arguments.split_off(at + 1);
     let flag = arguments.pop().expect("the flag");
-    if let Some(program) = flag.to_str().and_then(|f| f.strip_prefix("--exec=")) {
-        command.insert(0, program.into());
+    if let Some(program) = attached_program(&flag) {
+        command.insert(0, program);
     }
     let mut marker = std::ffi::OsString::from("--exec");
     if let Some(program) = command.first() {
@@ -297,13 +325,15 @@ fn split_exec(arguments: &mut Vec<std::ffi::OsString>) -> Option<Vec<std::ffi::O
     Some(command)
 }
 
-/// A starting directory, absolute: a relative one is taken from this process's folder.
+/// A starting directory, absolute: a relative one is taken from this process's folder. One
+/// that starts with `/` is a path on the server's machine already, even where this client's
+/// own paths start with a drive, and is sent as given.
 fn parse_dir(value: &str) -> std::result::Result<String, String> {
     if value.is_empty() {
         return Err("Enter a directory.".into());
     }
     let path = std::path::Path::new(value);
-    if path.is_absolute() {
+    if value.starts_with('/') || path.is_absolute() {
         return Ok(value.to_owned());
     }
     let here = std::env::current_dir()
@@ -317,9 +347,16 @@ fn parse_dir(value: &str) -> std::result::Result<String, String> {
 /// The most a session or tab label may hold, in characters.
 pub const MAX_LABEL_CHARS: usize = 128;
 
-/// A title cut to [`MAX_LABEL_CHARS`], so a long one never stops the launch.
+/// A title Rex accepts, so it never stops the launch: control characters (which Rex refuses
+/// in a label) become spaces, the ends are trimmed and it is cut to [`MAX_LABEL_CHARS`]. A
+/// title left blank names nothing.
 fn parse_title(value: &str) -> std::result::Result<String, String> {
-    Ok(value.chars().take(MAX_LABEL_CHARS).collect())
+    let spaced: String = value
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let cut: String = spaced.trim().chars().take(MAX_LABEL_CHARS).collect();
+    Ok(cut.trim_end().to_owned())
 }
 
 fn parse_font_size(value: &str) -> std::result::Result<f32, String> {

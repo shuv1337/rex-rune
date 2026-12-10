@@ -2,6 +2,7 @@
 //! session and opens it instead of the saved workspace, and `--app-id` falls back to Rex
 //! Rune's own id when a desktop could not use it. No Rex server.
 use super::*;
+use rex_rune::connection::DEFAULT_TAB_LABEL;
 use rex_rune::settings::workspaces::{SavedLayout, SavedSlot, SavedWorkspace};
 
 /// One saved host with a saved session and a saved multi-server workspace that shows it.
@@ -87,6 +88,7 @@ fn a_command_launch_creates_one_session_instead_of_restoring_the_workspace() {
         (
             &["rex-rune", "--dir", "src"],
             NewSession {
+                tab_label: Some(DEFAULT_TAB_LABEL.into()),
                 shell: Some("fish".into()),
                 cwd: Some(here.join("src").into_os_string().into_string().unwrap()),
                 ..Default::default()
@@ -118,6 +120,52 @@ fn a_command_launch_creates_one_session_instead_of_restoring_the_workspace() {
             "{args:?} opens only its new session"
         );
     }
+}
+
+#[test]
+fn a_command_launch_leaves_the_hosts_remembered_session_alone() {
+    let scratch = crate::app::scratch::Folder::new("launch-remembered");
+    let (settings, path) = saved(&scratch);
+    let endpoint = settings.hosts[0].endpoint.clone();
+    let mut disk = settings.clone();
+    disk.save_merged(&path).unwrap();
+    let selects = |args: &[&str]| {
+        let (mut ws, _) = offline_launch(args, Settings::load(&path).unwrap(), path.clone(), None);
+        let mut model = ws.hosts[0].model.clone();
+        model.connected = true;
+        model.sessions = vec![rexrs::api::session::Session {
+            session_id: "created".into(),
+            label: "created".into(),
+        }];
+        model.selected = Some("created".into());
+        *ws.hosts[0].connection.model.lock().unwrap() = model;
+        ws.sync(0, &mut rune::Tx::default());
+        ws.save();
+        (
+            ws.settings.sessions.get(&endpoint).cloned(),
+            Settings::load(&path)
+                .unwrap()
+                .sessions
+                .get(&endpoint)
+                .cloned(),
+        )
+    };
+    for args in [
+        &["rex-rune", "-e", "htop"][..],
+        &["rex-rune", "--dir", "/d"],
+        &["rex-rune", "--title", "T"],
+    ] {
+        assert_eq!(
+            selects(args),
+            (Some("previous".into()), Some("previous".into())),
+            "{args:?}: the next plain launch reopens the session it would have"
+        );
+    }
+    assert_eq!(
+        selects(&["rex-rune", "--new", "work", "-e", "htop"]),
+        (Some("created".into()), Some("created".into())),
+        "a session made with --new is remembered as before"
+    );
 }
 
 #[test]

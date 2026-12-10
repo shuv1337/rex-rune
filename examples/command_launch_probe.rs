@@ -70,13 +70,14 @@ fn main() -> Result<()> {
         Some((id, label, m.connection_epoch, m.sessions.len()))
     })?;
     host.commands.send(HostCommand::Reconnect)?;
-    let after = wait(&host, "reconnect", |m| {
-        (m.connected && m.connection_epoch > epoch).then_some(m.sessions.len())
+    let (after, revision) = wait(&host, "reconnect", |m| {
+        (m.connected && m.connection_epoch > epoch)
+            .then_some((m.sessions.len(), m.protocol.api_revision))
     })?;
     println!(
         "{}",
         json!({"session_id": session, "label": label, "sessions_before_reconnect": before,
-            "sessions_after_reconnect": after})
+            "sessions_after_reconnect": after, "api_revision": revision})
     );
     drop(host);
     Ok(())

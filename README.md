@@ -168,14 +168,18 @@ session. Missing or ambiguous session names never pick an arbitrary session.
 `--check-update` verifies the signed manifest and exits without starting the UI.
 The full option table is in [Configuration and settings](docs/configuration.md#command-line-options).
 
-`-e`/`--exec` must come last: everything after it is the command, as given.
-`--exec`, `--dir` and `--title` each create one new session, like `--new`, and
-open it instead of the saved session. `--dir` names a folder on the server's
-machine (a relative one is taken from the current folder; Rex starts in home
-if it is missing). Without `--hold`, Rex closes the command's terminal when it
-exits, but the session stays on the server, empty, and the Rex Rune window
+`-e`/`--exec` must come last: everything after it is the command, as given, so
+it cannot be combined with Rune's own flags (after `--`). `--exec`, `--dir` and
+`--title` each create one new session, like `--new`, and open it instead of
+the saved session; unlike `--new`, that session is not the one the next plain
+launch reopens. `--dir` names a folder on the server's machine (a relative one
+is taken from the current folder; Rex starts in home if it is missing). Without
+`--hold`, Rex closes the command's terminal and tab when it exits, unless it
+failed within about a quarter of a second, which Rex keeps open so the error
+can be read; the session stays on the server, empty, and the Rex Rune window
 stays open. `--app-id` sets the window's app id or X11 class on Linux and the
-BSDs; macOS and Windows ignore it.
+BSDs; macOS and Windows ignore it. Checked against Rex 1.0.2-snapshot.3043 (API
+37) and an older snapshot that negotiates API 21.
 
 ### Use as the default terminal (xdg-terminal-exec)
 
@@ -185,10 +189,12 @@ arguments (`X-TerminalArgExec=-e`, `--app-id=`, `--title=`, `--dir=` and
 Rex Rune. Make it the default by putting `dev.shuv.rex-rune.desktop` on the
 first line of `~/.config/xdg-terminals.list` (create the file if needed).
 
-Each launch opens a new Rex Rune window with its own new session on the
-active host; it does not reuse an open window. When the program exits, its
-terminal closes (or stays, with `--hold`), and the empty session and the window
-stay until you close them.
+A launch that runs a program opens a new Rex Rune window with its own new
+session on the active host; it does not reuse an open window. When the program
+exits, its terminal closes (or stays, with `--hold`, or after a quick failure),
+and the empty session and the window stay until you close them. Opening the
+terminal with no program runs plain `rex-rune`, which opens the saved workspace
+as usual.
 
 ## Configuration
 

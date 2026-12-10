@@ -80,6 +80,10 @@ pub struct Workspace {
     pub options: Options,
     pub settings: Settings,
     force_close_confirmation: bool,
+    /// The host a command launch (`--exec`, `--dir` or `--title` without `--new`) created
+    /// its session on. Its remembered session is left as it was for this window's lifetime,
+    /// so the next plain launch, and other windows, do not reopen that launch's session.
+    launch_endpoint: Option<String>,
     pub settings_path: PathBuf,
     /// Tests: the private folder this window's settings file lives in, removed with the
     /// window. A relaunch on the same path borrows the first window's folder and owns none.
@@ -379,6 +383,7 @@ impl Workspace {
             options,
             settings,
             force_close_confirmation: false,
+            launch_endpoint: None,
             settings_path: path,
             #[cfg(test)]
             test_folder: None,
@@ -527,6 +532,13 @@ impl Workspace {
         }
         if this.unlink_orphaned_shared_hosts() {
             this.save();
+        }
+        if this.options.creates_launch_session() {
+            this.launch_endpoint = this
+                .settings
+                .hosts
+                .get(this.active)
+                .map(|h| h.endpoint.clone());
         }
         for index in 0..this.settings.hosts.len() {
             connect(&mut this, index, explicit_launch);
@@ -851,16 +863,14 @@ impl Workspace {
         }
         self.terminals
             .retain(|(host, block), _| *host != id || model.terminals.contains_key(block));
-        let changed_session = self
-            .settings
-            .sessions
-            .get(&self.settings.hosts[index].endpoint)
-            != model.selected.as_ref();
-        if let Some(selected) = &model.selected {
-            self.settings.sessions.insert(
-                self.settings.hosts[index].endpoint.clone(),
-                selected.clone(),
-            );
+        let endpoint = &self.settings.hosts[index].endpoint;
+        let remembers = self.launch_endpoint.as_ref() != Some(endpoint);
+        let changed_session =
+            remembers && self.settings.sessions.get(endpoint) != model.selected.as_ref();
+        if remembers && let Some(selected) = &model.selected {
+            self.settings
+                .sessions
+                .insert(endpoint.clone(), selected.clone());
         }
         if model.theme_declared {
             self.note_theme_declared();

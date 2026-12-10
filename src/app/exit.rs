@@ -148,8 +148,9 @@ pub fn restart_args(args: Vec<OsString>) -> Vec<OsString> {
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let text = arg.to_string_lossy();
-        if arg == "-e" || arg == "--exec" || text.starts_with("--exec=") {
-            // Everything after it is the command, Rune's `--` included.
+        if rex_rune::connection::is_exec_flag(&arg) {
+            // Everything after it is the command, Rune's `--` included; the parser decides
+            // where the command starts with the same test.
             break;
         } else if CREATING.contains(&&*text) {
             args.next();
@@ -247,11 +248,22 @@ mod tests {
             ["--app-id", "org.example.App", "--font-size=18"],
             "a `--` after the command is the command's"
         );
-        assert_eq!(
-            restart(&["--exec=vim", "a"]),
-            Vec::<String>::new(),
-            "the command and everything after it"
-        );
+        for flag in [
+            &["-e", "true"][..],
+            &["-etrue"],
+            &["-e=true"],
+            &["--exec", "true"],
+            &["--exec=true"],
+        ] {
+            let mut args = vec!["--app-id=a", "--title=T"];
+            args.extend(flag);
+            args.extend(["--", "--snap", "x"]);
+            assert_eq!(
+                restart(&args),
+                ["--app-id=a"],
+                "{args:?}: the command and everything after it"
+            );
+        }
         assert_eq!(
             restart(&["--title-bar", "--hold-x", "--", "-e", "--title", "x"]),
             ["--title-bar", "--hold-x", "--", "-e", "--title", "x"],

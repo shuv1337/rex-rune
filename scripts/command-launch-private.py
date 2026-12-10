@@ -10,7 +10,7 @@ the folder removed. No default Rex, socket, session or display is used.
 
 Checked: a held `--exec` with `--title` and a relative `--dir` runs its arguments word for
 word in that folder and keeps its terminal after it exits; without `--hold` the terminal and
-tab close and the empty session stays; a missing `--dir` falls back to home; each launch
+tab close and the empty session stays, and a title's control characters become spaces; a missing `--dir` falls back to home; each launch
 creates exactly one session, also across a reconnect.
 """
 import argparse
@@ -46,6 +46,9 @@ class Server:
         deadline = time.monotonic() + 10
         while not self.socket.is_socket():
             if self.process.poll() is not None or time.monotonic() >= deadline:
+                # Never leave it running: the caller has no handle on it yet.
+                self.stop()
+                print(self.log.read_text())
                 raise RuntimeError("the private server did not start")
             time.sleep(0.05)
 
@@ -89,7 +92,7 @@ def launch(probe, server, cwd, *args):
     created = set(after) - set(before)
     assert created == {report["session_id"]}, (before, after, report)
     assert report["sessions_before_reconnect"] == report["sessions_after_reconnect"] == len(after), report
-    print(f"created and selected {report['label']!r}, once across a reconnect: {args}")
+    print(f"API {report['api_revision']}: created and selected {report['label']!r}, once across a reconnect: {args}")
     return report
 
 
@@ -133,11 +136,12 @@ def run(probe, rex):
         assert len(view) == 1 and view[0].get("label") == "Launch Test", view
         print(f"held: ran in {work} with its arguments word for word; tab 'Launch Test' kept after exit")
 
-        quick = launch(probe, server, root, f"--dir={work}", "-e", "sh", "-c", "echo bye")
+        quick = launch(probe, server, root, f"--dir={work}", "--title=a\nb\tc", "-e", "sh", "-c", "echo bye")
+        assert quick["label"] == "a b c", quick
         qid = quick["session_id"]
         until("the unheld terminal to close", lambda: windows(server, qid) == [])
         assert qid in server.sessions()
-        print(f"unheld: terminal and tab closed after exit; session {quick['label']!r} stays, empty")
+        print("title with control characters sent as 'a b c'; unheld: terminal and tab closed after exit; the session stays, empty")
 
         home = server.env["HOME"]
         missing = launch(probe, server, root, "--title", "Fallback", "--hold",
