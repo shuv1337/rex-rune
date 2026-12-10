@@ -1130,6 +1130,70 @@ fn model_and_ui_changes_cancel_an_armed_drag_before_release() {
     }
 }
 
+fn pane_resizes(rx: &flume::Receiver<HostCommand>) -> Vec<Value> {
+    rx.try_iter()
+        .filter_map(|cmd| match cmd {
+            HostCommand::Request { method, payload } if method == "session.resize_pane" => {
+                Some(payload)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_cancelled_divider_drag_never_rearms_on_later_motion_or_release() {
+    for reason in [
+        None,
+        Some("cleared"),
+        Some("pointer"),
+        Some("session switch"),
+    ] {
+        let (s, rx) = workspace_for_drag(false, false);
+        let mut rt = runtime(s);
+        settle(&mut rt);
+        let divider = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref().is_some_and(|k| k.starts_with("divider:")))
+            .expect("the split tab has a divider")
+            .rect;
+        let from = (divider[0] + divider[2] / 2., divider[1] + divider[3] / 2.);
+        down(&mut rt, from);
+        motion(&mut rt, (from.0 + 40., from.1 + 40.));
+        assert!(rt.state.drag.is_some(), "{reason:?}");
+        rx.try_iter().for_each(drop);
+        match reason {
+            None => {}
+            Some("cleared") => rt.update(|s, _| s.drag = None),
+            Some("pointer") => rt.cancel_pointer(),
+            Some("session switch") => rt.update(|s, tx| {
+                let mut model = s.hosts[0].model.clone();
+                model.selected = Some("second".into());
+                *s.hosts[0].connection.model.lock().unwrap() = model;
+                s.sync(0, tx);
+            }),
+            Some(_) => unreachable!(),
+        }
+        frame(&mut rt);
+        let to = (from.0 + 80., from.1 + 80.);
+        motion(&mut rt, to);
+        if reason.is_some() {
+            assert!(rt.state.drag.is_none(), "{reason:?} re-armed on motion");
+        }
+        up(&mut rt, to);
+        assert!(rt.state.drag.is_none(), "{reason:?}");
+        let sent = pane_resizes(&rx);
+        if reason.is_some() {
+            assert!(sent.is_empty(), "{reason:?} committed {sent:?}");
+        } else {
+            assert_eq!(sent.len(), 1, "an uncancelled drag resizes once");
+            let ratio = sent[0]["ratio"].as_f64().unwrap();
+            assert!(ratio.is_finite() && (0.1..=0.9).contains(&ratio), "{ratio}");
+        }
+    }
+}
+
 #[test]
 fn saved_downloads_offer_drag_out_at_gesture_start_without_capturing_the_folder_button() {
     let folder = Folder::new("download-drag");

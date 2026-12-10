@@ -1666,7 +1666,7 @@ fn slot_area(s: &Workspace, cx: SlotCtx<'_>, mut area: El, m: &Metrics) -> El {
             let Some(session) = s.model().selected.clone() else {
                 return;
             };
-            if g.phase == Phase::Down || s.drag.is_none() {
+            if g.phase == Phase::Down {
                 s.cancel_slot_drag();
                 s.clear_focus_history_walk();
                 s.cancel_rearrange();
@@ -1678,17 +1678,22 @@ fn slot_area(s: &Workspace, cx: SlotCtx<'_>, mut area: El, m: &Metrics) -> El {
                     start: d.ratio,
                     ratio: d.ratio,
                 });
+            } else if s.drag.is_none() {
+                // Cancelled (Escape, a host or session change): later motion never re-arms it.
+                return;
             }
             let [_, _, iw, ih] = inner(s);
             let scale = s.ui_scale() as f64;
             if let Some(drag) = &mut s.drag {
                 let [_, _, w, h] = drag.divider.rect;
-                let moved = if drag.divider.horizontal {
-                    g.dx as f64 / (iw as f64 * w * scale)
+                let (delta, span) = if drag.divider.horizontal {
+                    (g.dx, iw as f64 * w * scale)
                 } else {
-                    g.dy as f64 / (ih as f64 * h * scale)
+                    (g.dy, ih as f64 * h * scale)
                 };
-                drag.ratio = (drag.start + moved).clamp(0.1, 0.9);
+                if let Some(ratio) = dragged_ratio(drag.start, delta as f64, span) {
+                    drag.ratio = ratio;
+                }
             }
             tx.instant();
             if g.phase == Phase::Up {
@@ -1734,6 +1739,16 @@ fn slot_area(s: &Workspace, cx: SlotCtx<'_>, mut area: El, m: &Metrics) -> El {
     area
 }
 
+/// A divider's ratio after a drag of `delta` points across a split `span` points long, kept
+/// between 0.1 and 0.9; `None` while the span is empty or not finite, so no `NaN` reaches it.
+fn dragged_ratio(start: f64, delta: f64, span: f64) -> Option<f64> {
+    if !(start.is_finite() && span.is_finite() && span > 0.) {
+        return None;
+    }
+    let moved = delta / span;
+    moved.is_finite().then(|| (start + moved).clamp(0.1, 0.9))
+}
+
 /// A drag target with a permanent straight separator in Compact density, otherwise a hover line.
 pub fn divider_handle(e: El, vertical_line: bool, dragging: bool, compact: bool) -> El {
     let (offset, inset, thickness) = if compact { (5., 0., 1.) } else { (4., 8., 2.) };
@@ -1765,4 +1780,38 @@ pub fn divider_handle(e: El, vertical_line: bool, dragging: bool, compact: bool)
     .hover_group()
     .preserve_focus_on_press(true)
     .child(line)
+}
+
+#[cfg(test)]
+#[test]
+fn a_divider_drag_never_takes_a_ratio_from_an_empty_or_broken_span() {
+    assert_eq!(dragged_ratio(0.5, 100., 1000.), Some(0.6));
+    assert_eq!(dragged_ratio(0.5, -1000., 1000.), Some(0.1));
+    assert_eq!(dragged_ratio(0.5, 1000., 1000.), Some(0.9));
+    // The span is the area's width or height times the divider's share times the UI scale:
+    // an empty area or split, or a zero, negative or broken scale, leaves the ratio alone.
+    for (iw, w, scale) in [
+        (0., 0.5, 1.),
+        (800., 0., 1.),
+        (800., 0.5, 0.),
+        (800., 0.5, -2.),
+        (800., 0.5, f64::NAN),
+        (800., 0.5, f64::INFINITY),
+        (f64::INFINITY, 0.5, 1.),
+    ] {
+        for delta in [0., 40., -40.] {
+            assert_eq!(
+                dragged_ratio(0.5, delta, iw * w * scale),
+                None,
+                "{iw} * {w} * {scale}, moved {delta}"
+            );
+        }
+    }
+    assert_eq!(dragged_ratio(0.5, f64::NAN, 1000.), None);
+    assert_eq!(dragged_ratio(f64::NAN, 100., 1000.), None);
+    assert_eq!(
+        dragged_ratio(0.5, 40., f64::MIN_POSITIVE),
+        None,
+        "moved overflows"
+    );
 }
