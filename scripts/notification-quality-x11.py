@@ -43,6 +43,14 @@ def fake_service(work):
             record(method="GetServerInformation", pid=os.getpid())
             return ("Private fake", "Rex tests", "1", "1.2")
 
+        @dbus.service.method(interface, in_signature="", out_signature="as")
+        def GetCapabilities(self):
+            config = work / "capabilities.json"
+            if not config.exists():
+                raise dbus.exceptions.DBusException("No capabilities method",
+                                                     name="org.freedesktop.DBus.Error.UnknownMethod")
+            return json.loads(config.read_text())
+
         @dbus.service.method(interface, in_signature="susssasa{sv}i", out_signature="u")
         def Notify(self, app, replaces, icon, summary, body, actions, hints, expire):
             if self.reject:
@@ -52,7 +60,7 @@ def fake_service(work):
             ident = int(replaces) if replaces in self.live else self.next_id
             self.next_id = max(self.next_id, ident + 1)
             self.live.add(ident)
-            record(method="Notify", id=ident, replaces=int(replaces), summary=str(summary),
+            record(method="Notify", id=ident, replaces=int(replaces), summary=str(summary), body=str(body),
                    urgency=int(hints["urgency"]), actions=list(actions), live=sorted(self.live), pid=os.getpid())
             return dbus.UInt32(ident)
 

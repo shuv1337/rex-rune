@@ -57,8 +57,8 @@ pub struct Desktop {
 }
 
 /// The service answered a call on its pinned connection with an error: the connection
-/// and its signals are still good. Only asked of `Notify` and `CloseNotification`, never
-/// of connecting: an error while finding or starting the service comes from the bus.
+/// and its signals are still good. Never asked while connecting: an error while finding
+/// or starting the service comes from the bus.
 fn answered(error: &zbus::Error) -> bool {
     use zbus::fdo::Error::*;
     match error {
@@ -83,6 +83,29 @@ fn answered(error: &zbus::Error) -> bool {
         ),
         _ => false,
     }
+}
+
+fn body_markup(reply: zbus::Result<Vec<String>>) -> zbus::Result<bool> {
+    match reply {
+        Ok(caps) => Ok(caps.iter().any(|cap| cap == "body-markup")),
+        // Minimal daemons may not implement GetCapabilities.
+        Err(error) if answered(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn notification_body(text: &str, markup: bool) -> String {
+    let mut body = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\0' => {}
+            '&' if markup => body.push_str("&amp;"),
+            '<' if markup => body.push_str("&lt;"),
+            '>' if markup => body.push_str("&gt;"),
+            _ => body.push(ch),
+        }
+    }
+    body
 }
 
 /// A call to the pinned service, bounded. `Rejected` is its refusal; the flag says the
@@ -125,6 +148,19 @@ async fn bounded<T>(
         .map_err(failure)
 }
 
+async fn notification_proxy(conn: Connection) -> zbus::Result<Proxy<'static>> {
+    let service = Proxy::new(&conn, DEST, PATH, DEST).await?;
+    // A real answer, not merely a connection to the session bus. Also allows D-Bus
+    // activation of an installed notification daemon.
+    let _: (String, String, String, String) = service.call("GetServerInformation", &()).await?;
+    let owner = zbus::fdo::DBusProxy::new(&conn)
+        .await?
+        .get_name_owner(DEST.try_into().expect("constant bus name"))
+        .await?;
+    // Use one daemon for capabilities, delivery and signals. Its ids are local to it.
+    Proxy::new_owned(conn, owner.to_string(), PATH, DEST).await
+}
+
 impl Desktop {
     pub fn new() -> Self {
         Self {
@@ -134,18 +170,12 @@ impl Desktop {
     }
 
     async fn connect() -> zbus::Result<Bus> {
-        let conn = Connection::session().await?;
-        let service = Proxy::new(&conn, DEST, PATH, DEST).await?;
-        // A real answer, not merely a connection to the session bus. Also allows D-Bus
-        // activation of an installed notification daemon.
-        let _: (String, String, String, String) = service.call("GetServerInformation", &()).await?;
-        let owner = zbus::fdo::DBusProxy::new(&conn)
-            .await?
-            .get_name_owner(DEST.try_into().expect("constant bus name"))
-            .await?;
-        let identity = format!("{}:{owner}", conn.server_guid());
-        // Pin calls/signals to this daemon: ids from a replaced service are never reused.
-        let proxy = Proxy::new_owned(conn, owner.to_string(), PATH, DEST).await?;
+        let proxy = notification_proxy(Connection::session().await?).await?;
+        let identity = format!(
+            "{}:{}",
+            proxy.connection().server_guid(),
+            proxy.destination()
+        );
         let signals = proxy.receive_all_signals().await?;
         Ok(Bus {
             proxy,
@@ -203,19 +233,30 @@ impl Backend for Desktop {
         } else {
             vec![]
         };
-        let body = (
-            "Rex",
-            replaces,
-            "dev.shuv.rex-rune",
-            &note.summary,
-            &note.body,
-            actions,
-            hints,
-            -1i32,
-        );
         // A refusal keeps the connection: reconnecting would take a new bus name and
         // lose the clicks and closes of notifications already sent.
-        let result = pinned(bus.proxy.call::<_, _, u32>("Notify", &body)).await;
+        let result = pinned(async {
+            // Ask per send: a daemon can reload its markup setting without changing owners.
+            let markup = body_markup(bus.proxy.call("GetCapabilities", &()).await)?;
+            let summary = note.summary.replace('\0', "");
+            let body = notification_body(&note.body, markup);
+            bus.proxy
+                .call(
+                    "Notify",
+                    &(
+                        "Rex",
+                        replaces,
+                        "dev.shuv.rex-rune",
+                        summary,
+                        body,
+                        actions,
+                        hints,
+                        -1i32,
+                    ),
+                )
+                .await
+        })
+        .await;
         result.map_err(|(error, lost)| {
             if lost {
                 self.bus = None;
@@ -281,8 +322,8 @@ pub fn restart_failure(message: &str) -> anyhow::Result<()> {
         .build()?;
     runtime.block_on(async {
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            let conn = Connection::session().await?;
-            let proxy = Proxy::new(&conn, DEST, PATH, DEST).await?;
+            let proxy = notification_proxy(Connection::session().await?).await?;
+            let markup = body_markup(proxy.call("GetCapabilities", &()).await)?;
             let hints = HashMap::from([
                 ("desktop-entry", Variant::from("dev.shuv.rex-rune")),
                 ("urgency", Variant::from(2u8)),
@@ -295,7 +336,7 @@ pub fn restart_failure(message: &str) -> anyhow::Result<()> {
                         0u32,
                         "dev.shuv.rex-rune",
                         "Rex restart failed",
-                        message,
+                        notification_body(message, markup),
                         Vec::<String>::new(),
                         hints,
                         0i32,
@@ -312,6 +353,34 @@ pub fn restart_failure(message: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notification_markup_requires_the_exact_body_capability() {
+        for (caps, markup) in [
+            (vec![], false),
+            (vec!["body", "body-hyperlinks"], false),
+            (vec!["body", "body-markup"], true),
+        ] {
+            assert_eq!(
+                body_markup(Ok(caps.into_iter().map(str::to_owned).collect())).unwrap(),
+                markup
+            );
+        }
+        let absent = zbus::fdo::Error::UnknownMethod("GetCapabilities".into());
+        assert!(!body_markup(Err(absent.into())).unwrap());
+        let lost = zbus::fdo::Error::Disconnected("bus".into());
+        assert!(body_markup(Err(lost.into())).is_err());
+    }
+
+    #[test]
+    fn notification_body_escapes_markup_and_preserves_plain_text() {
+        let text = "猫 &amp; <\0b>done</b>\n'\"";
+        assert_eq!(
+            notification_body(text, true),
+            "猫 &amp;amp; &lt;b&gt;done&lt;/b&gt;\n'\""
+        );
+        assert_eq!(notification_body(text, false), "猫 &amp; <b>done</b>\n'\"");
+    }
 
     #[test]
     fn urgency_is_critical_only_for_blocked_and_error() {

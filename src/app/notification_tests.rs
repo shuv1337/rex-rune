@@ -267,7 +267,7 @@ fn notification_worker_reconnects_after_a_private_bus_restart() {
     let send = |worker: &Notifier, summary: &str| {
         assert!(worker.send(Command::Send(Note {
             summary: summary.into(),
-            body: String::new(),
+            body: "\0cat < tuna & water > milk\0".into(),
             kind: Kind::Activity(Blocked),
             target: Some(NoteTarget {
                 host: crate::app::workspace::HostId(1),
@@ -280,6 +280,23 @@ fn notification_worker_reconnects_after_a_private_bus_restart() {
     let worker = Notifier::spawn(workspace().handle);
     send(&worker, "before bus loss");
     wait(&|| notifications().len() == 1);
+    assert_eq!(notifications()[0]["body"], "cat < tuna & water > milk");
+    for (index, (caps, body)) in [
+        (r#"["body-markup"]"#, "cat &lt; tuna &amp; water &gt; milk"),
+        (r#"["body-hyperlinks"]"#, "cat < tuna & water > milk"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // Reload the fake daemon's capabilities without changing its bus owner.
+        std::fs::write(root.join("capabilities.json"), caps).unwrap();
+        send(&worker, "<summary>\0 & text");
+        wait(&|| notifications().len() == index + 2);
+        let sent = notifications();
+        assert_eq!(sent[index + 1]["summary"], "<summary> & text");
+        assert_eq!(sent[index + 1]["body"], body);
+        assert_eq!(sent[index + 1]["pid"], sent[0]["pid"]);
+    }
     drop(service);
     drop(bus);
     std::fs::remove_file(root.join("bus")).ok();
@@ -289,12 +306,12 @@ fn notification_worker_reconnects_after_a_private_bus_restart() {
     std::thread::sleep(Duration::from_secs(4));
     let (_bus, _service) = start();
     send(&worker, "after bus loss");
-    wait(&|| notifications().len() >= 2);
+    wait(&|| notifications().len() >= 4);
     let sent = notifications();
-    assert_eq!(sent.len(), 2, "failed note was not replayed");
-    assert_eq!(sent[1]["summary"], "after bus loss");
+    assert_eq!(sent.len(), 4, "failed note was not replayed");
+    assert_eq!(sent[3]["summary"], "after bus loss");
     assert_eq!(
-        sent[1]["replaces"], 0,
+        sent[3]["replaces"], 0,
         "new bus never inherits the old daemon id"
     );
 }
