@@ -169,11 +169,38 @@ pub(super) async fn prompt_barrier(host: &HostConnection, ws: &mut Ws, id: &str)
 }
 
 pub(super) async fn close(host: HostConnection, ws: &mut Ws) {
+    use std::io::ErrorKind;
+    use tokio_tungstenite::tungstenite::error::{Error as WsError, ProtocolError};
+
     drop(host);
-    assert!(matches!(
-        tokio::time::timeout(WAIT, ws.next()).await.unwrap(),
-        Some(Ok(Message::Close(_)))
-    ));
+    tokio::time::timeout(WAIT, async {
+        loop {
+            match ws.next().await {
+                // The worker attempts a Close before dropping the socket. Pending
+                // mock replies can still make the peer observe TCP teardown first.
+                None
+                | Some(Ok(Message::Close(_)))
+                | Some(Err(WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake))) => {
+                    break;
+                }
+                Some(Err(WsError::Io(error)))
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::ConnectionAborted
+                            | ErrorKind::ConnectionReset
+                            | ErrorKind::BrokenPipe
+                            | ErrorKind::UnexpectedEof
+                    ) =>
+                {
+                    break;
+                }
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                other => panic!("unexpected control WebSocket frame during shutdown: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("control WebSocket did not close after dropping the host");
 }
 
 /// Exercise both sockets: the control server holds Enter while the data server sends stale
