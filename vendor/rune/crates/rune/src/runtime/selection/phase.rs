@@ -41,12 +41,22 @@ pub(in crate::runtime) struct TextSel {
     /// Canonical tree paths of `El::selection_group` nodes whose Rune highlight and selectable
     /// `touch_selection_snapshot` are hidden while an embedding host draws native selection UI.
     pub(in crate::runtime) hidden_ui_groups: HashSet<String>,
+    /// Active frozen read-only text snapshots (`El::freeze_while_selected`), keyed by path.
+    pub(in crate::runtime) frozen_texts: super::freeze::FrozenMap,
+    /// Set only when releasing a frozen snapshot that had deferred app commit changes, so the
+    /// current commit/frame runs one immediate reveal pass without altering default commit paths.
+    pub(in crate::runtime) unfroze_dirty: bool,
 }
 
 impl TextSel {
     #[inline]
     pub(in crate::runtime) fn bump_revision(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn take_unfroze_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.unfroze_dirty)
     }
 }
 
@@ -66,8 +76,25 @@ impl Default for TextSel {
             edge_scroll_rev: 0,
             host_scroll_delta: [0.0, 0.0],
             hidden_ui_groups: HashSet::default(),
+            frozen_texts: HashMap::default(),
+            unfroze_dirty: false,
         }
     }
+}
+
+/// How a [`Phase::Armed`] press waits for drag motion before starting a selection drag.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::runtime) enum Arm {
+    /// A list-marker press: drags on any move without slop and keeps a focused caret-browsing
+    /// host's collapsed caret on a bare click.
+    Marker,
+    /// A press on an inline link or an element with `El::click_slop`: waits for the held press
+    /// to cross its click slop (`Held::moved`).
+    HeldSlop,
+    /// A non-touch primary press on empty whitespace inside an `El::selection_group(true)`:
+    /// waits for pointer travel past `CLICK_SLOP` from `(x, y)` (whether or not a primary target
+    /// holds the press) and clears to `Phase::Empty` on a bare click.
+    GroupSpace(f32, f32),
 }
 
 #[derive(Default)]
@@ -80,11 +107,10 @@ pub(in crate::runtime) enum Phase {
     /// A selection last stepped by keyboard `Shift`+navigation, kept extendable even while
     /// transiently crossing `anchor == focus` until cleared or replaced.
     Keyboard(Selection),
-    /// A primary press on a non-selectable list marker or an inline link armed a drag anchored
-    /// at `selection.origin` without placing a selection or moving any caret unless the pointer
-    /// drags (past drag slop when `wait_slop` is true). `prior` keeps a collapsed caret to restore
-    /// on a bare click.
-    Armed { selection: Selection, prior: Option<Box<Selection>>, wait_slop: bool },
+    /// A primary press armed a drag anchored at `selection.origin` without placing a selection or
+    /// moving any caret unless the pointer drags (following `arm`). `prior` keeps a collapsed caret
+    /// to restore on a bare click when `arm` preserves it.
+    Armed { selection: Selection, prior: Option<Box<Selection>>, arm: Arm },
     /// The held press is extending this selection by `unit`, keeping whole the unit it began on
     /// (`Selection::origin`).
     Dragging { selection: Selection, unit: Unit },
@@ -118,13 +144,22 @@ impl Phase {
         matches!(self, Phase::Dragging { .. } | Phase::Armed { .. })
     }
 
-    /// Active drag selection, granularity, and armed state (`None` while dragging,
-    /// `Some(wait_slop)` while armed).
-    pub(in crate::runtime) fn drag_selection(&self) -> Option<(&Selection, Unit, Option<bool>)> {
+    /// Active drag selection, granularity, and armed mode (`None` while dragging,
+    /// `Some(arm)` while armed).
+    pub(in crate::runtime) fn drag_selection(&self) -> Option<(&Selection, Unit, Option<Arm>)> {
         match self {
             Phase::Dragging { selection, unit } => Some((selection, *unit, None)),
-            Phase::Armed { selection, wait_slop, .. } => Some((selection, Unit::Char, Some(*wait_slop))),
+            Phase::Armed { selection, arm, .. } => Some((selection, Unit::Char, Some(*arm))),
             Phase::Empty | Phase::Placed(_) | Phase::Keyboard(_) => None,
+        }
+    }
+
+    /// Shifts an armed group-space press origin when the host moves its window by `(dx, dy)`.
+    #[inline]
+    pub(in crate::runtime) fn window_moved(&mut self, dx: f32, dy: f32) {
+        if let Phase::Armed { arm: Arm::GroupSpace(ax, ay), .. } = self {
+            *ax -= dx;
+            *ay -= dy;
         }
     }
 }
@@ -183,9 +218,8 @@ pub(in crate::runtime) enum Reach<'a> {
 pub(in crate::runtime) enum Event<'a> {
     /// A primary press placed a new selection, `origin` in text `path`, to be extended by `unit`.
     Press { path: String, content: String, unit: Unit, origin: (usize, usize) },
-    /// A primary press on a non-selectable list marker or an inline link armed a drag anchored
-    /// at byte `at` of `path`, waiting for drag slop when `wait_slop` is true.
-    Arm { path: String, content: String, at: usize, wait_slop: bool },
+    /// A primary press armed a drag anchored at byte `at` of `path` with `arm` semantics.
+    Arm { path: String, content: String, at: usize, arm: Arm },
     /// A Shift-press keeps the anchor and moves the focus to `focus`, in `far` or the anchor's
     /// text; the drag that follows extends by character.
     Extend { focus: usize, far: Option<Far> },
@@ -217,12 +251,17 @@ pub(in crate::runtime) fn step(phase: &mut Phase, event: Event<'_>) -> Effects<E
             *phase = Phase::Dragging { selection: Selection::new(path, content, origin, origin), unit };
             Effects::one(Effect::Seal)
         }
-        Event::Arm { path, content, at, wait_slop } => {
-            let prior = match std::mem::take(phase) {
-                Phase::Placed(prev) | Phase::Keyboard(prev) if prev.anchor == prev.focus && prev.far.is_none() => Some(Box::new(prev)),
+        Event::Arm { path, content, at, arm } => {
+            let prior = match (arm, std::mem::take(phase)) {
+                (Arm::GroupSpace(..), _) => None,
+                (_, Phase::Placed(prev) | Phase::Keyboard(prev))
+                    if prev.anchor == prev.focus && prev.far.is_none() =>
+                {
+                    Some(Box::new(prev))
+                }
                 _ => None,
             };
-            *phase = Phase::Armed { selection: Selection::new(path, content, (at, at), (at, at)), prior, wait_slop };
+            *phase = Phase::Armed { selection: Selection::new(path, content, (at, at), (at, at)), prior, arm };
             Effects::one(Effect::SyncPins)
         }
         Event::Extend { focus, far } => {

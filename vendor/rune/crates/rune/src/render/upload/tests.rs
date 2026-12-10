@@ -48,8 +48,9 @@ fn a_steady_animating_frame_creates_no_buffers_and_skips_unchanged_globals() {
         assert_eq!(created, 0, "frame {frame} created buffers");
         assert_eq!(now.chunks, stats.chunks, "frame {frame} made a staging chunk");
         assert_eq!(renderer.uploads.globals_writes, globals, "frame {frame} rewrote unchanged globals");
-        assert_eq!((now.writes - stats.writes, now.bytes - stats.bytes), (1, size_of::<Instance>() as u64),
-            "frame {frame} writes only the instance that moved");
+        assert_eq!((now.writes - stats.writes, now.bytes - stats.bytes), (1, (scene(frame).len() * size_of::<Instance>()) as u64),
+            "frame {frame} writes only the changed block");
+        assert_eq!(renderer.uploads.shadow_capacity(), 0, "non-UI prepare holds no Instance CPU shadow");
         // Written in place where the backend can (`rune_staging::set_direct`), else staged.
         let staged = u64::from(now.direct == stats.direct);
         assert_eq!((now.flushes - stats.flushes, now.submits - stats.submits), (staged, 0), "recorded into the frame");
@@ -69,9 +70,9 @@ fn instances_are_written_in_the_spans_that_changed() {
     let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
     let target = Offscreen::new(device, SIZE.0, SIZE.1);
     let hidden = square(-100.0, -100.0);
-    // Two short of a power of two, so the instances added below fit the buffer.
-    let (far, last) = (2 * BLOCK + 10, 4 * BLOCK - 3);
-    let mut instances = vec![hidden; last + 1];
+    // Five full blocks (blocks 0, 2, 4 separated by unchanged blocks 1, 3); fits 512-slot buffer when extended.
+    let (far, last) = (2 * BLOCK + 10, 4 * BLOCK + 5);
+    let mut instances = vec![hidden; 5 * BLOCK];
     let mut frame = |instances: &[Instance]| {
         let stats = renderer.uploads.stats();
         renderer.prepare(device, queue, &mut text.atlas, instances, SIZE);
@@ -85,19 +86,20 @@ fn instances_are_written_in_the_spans_that_changed() {
     frame(&instances);
     (instances[3], instances[far], instances[last]) = (square(0.0, 0.0), square(20.0, 0.0), square(40.0, 0.0));
     let (written, pixels) = frame(&instances);
-    assert_eq!(written, (3, 3), "three far apart instances, written alone");
+    assert_eq!(written, (3, 3 * BLOCK as u64), "three separated blocks, written alone");
     for x in [4, 24, 44] { assert_eq!(pixel(&pixels, x, 4), RED, "the square at {x} landed"); }
     (instances[far], instances[far + 10], instances[far + 25]) = (hidden, square(20.0, 20.0), square(40.0, 20.0));
     let (written, pixels) = frame(&instances);
-    assert_eq!(written, (1, 26), "close together, one span from the first to the last");
+    assert_eq!(written, (1, BLOCK as u64), "changes within one block write one block");
     assert_eq!(pixel(&pixels, 24, 4), CLEAR, "the square that left");
     for x in [24, 44] { assert_eq!(pixel(&pixels, x, 24), RED, "the square at {x}, 24 landed"); }
     instances.extend([square(56.0, 0.0), hidden]);
     let (written, pixels) = frame(&instances);
-    assert_eq!(written, (1, 2), "added instances");
+    assert_eq!(written, (1, 2), "added tail block writes only the added instances");
     assert_eq!(pixel(&pixels, 60, 4), RED);
     instances.iter_mut().for_each(|i| i.rect[1] += 1.0);
-    assert_eq!(frame(&instances).0, (1, last as u64 + 3), "everything moved: one span");
+    assert_eq!(frame(&instances).0, (1, instances.len() as u64), "everything moved: one merged span");
+    assert_eq!(renderer.uploads.shadow_capacity(), 0, "non-UI prepare diffs via block hashes only");
 }
 
 /// The upload has no encoder to go into when the first draw is into a caller's pass, and a
@@ -416,14 +418,16 @@ fn arm_loop_replans_rotating_glyph_inside_open_opacity_layer() {
         Instance::end_layer(),
     ];
 
-    // Frame 0: establish kept frame and held instances for paint 1.
-    renderer.next_instances(1, None, &instances);
-    renderer.arm_damage(device, queue, &[[0, 0, size.0, size.1]], clear, size, OFFSCREEN_FORMAT, true);
-    renderer.prepare(device, queue, &mut text.atlas, &instances, size);
-    let mut enc = device.create_command_encoder(&Default::default());
-    assert!(renderer.draw_armed(&mut enc, &view));
-    renderer.submit(queue, enc);
-    assert_eq!(renderer.damage_drawn(), Ok(damaged::KeptDraw::Whole));
+    // Frames 0..2: prime then establish kept frame and held instances for paint 1.
+    for _ in 0..2 {
+        renderer.next_instances(1, None, &instances);
+        renderer.arm_damage(device, queue, &[[0, 0, size.0, size.1]], clear, size, OFFSCREEN_FORMAT, true);
+        renderer.prepare(device, queue, &mut text.atlas, &instances, size);
+        let mut enc = device.create_command_encoder(&Default::default());
+        assert!(renderer.draw_armed(&mut enc, &view));
+        renderer.submit(queue, enc);
+        assert_eq!(renderer.damage_drawn(), Ok(damaged::KeptDraw::Whole));
+    }
     let runs_before = renderer.uploads.batch_runs;
     let edges_upright = renderer.layers.plan_edges(0);
 

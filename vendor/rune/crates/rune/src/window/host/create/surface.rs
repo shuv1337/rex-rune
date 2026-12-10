@@ -42,11 +42,17 @@ impl Host {
         }
         drop(w.surface.take());
         self.frame_presented.reset();
+        if let Some(p) = self.app.rt_mut().paint.present.as_deref_mut() { p.notify_device_lost(); }
         self.recover_wake.disconnect();
+        let mut lost_epoch = None;
         let old_gpu = self.gpu.take().map(|(gpu, renderer)| {
+            if gpu.is_lost() {
+                lost_epoch = Some(renderer.device_key().as_u64());
+            }
             drop(renderer);
             gpu
         });
+        super::super::gpu_loss::clear_gpu_residency_fields(self.app.rt(), &self.native_handle, lost_epoch);
         #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
         {
             self.parked_gpu = None;
@@ -56,7 +62,7 @@ impl Host {
         drop(old_gpu);
         {
             let rt = self.app.rt_mut();
-            rt.text.atlas.invalidate();
+            rt.invalidate_text_atlas();
             rt.images.invalidate();
         }
         let features = self.app.compositor_features();

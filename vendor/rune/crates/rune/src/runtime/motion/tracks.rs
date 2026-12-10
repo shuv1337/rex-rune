@@ -262,14 +262,10 @@ impl MotionState {
         self.loops.is_empty()
     }
 
+    #[cfg(test)]
     #[inline]
     pub(in crate::runtime) fn loops_len(&self) -> usize {
         self.loops.len()
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn loop_ids(&self) -> impl Iterator<Item = NodeId> + '_ {
-        self.loops.keys().copied()
     }
 
     #[inline]
@@ -452,6 +448,7 @@ impl MotionState {
         id: NodeId,
         content: &str,
         fade: f32,
+        unit: crate::el::RevealUnit,
         now: f64,
         time_scaled: bool,
         was_present: bool,
@@ -487,6 +484,7 @@ impl MotionState {
         let effects = st.step(RevealEvent::Commit {
             content,
             fade,
+            unit,
             arrival,
             chain,
             now,
@@ -888,7 +886,9 @@ impl RuntimeCore {
             for (k, id) in stack.order.iter().enumerate() {
                 let Some(g) = self.motion.grows.get_mut(id) else { continue };
                 let h0 = g.h;
-                let in_run = in_runs.contains(id);
+                let run_row = in_runs.iter().find(|&&(rid, _)| rid == *id).copied();
+                let in_run = run_row.is_some();
+                let started_zero = run_row.map_or(h0 <= 1e-4, |(_, z)| z);
                 if let Some(&at) = stack.closing.get(id)
                     && now >= at
                 {
@@ -912,8 +912,8 @@ impl RuntimeCore {
                     left -= step;
                 }
                 // A row nobody saw last frame draws no feather: it has none to ease, and grows one
-                // again as it comes into view.
-                if g.mask > 0.0 && self.tree.built
+                // again as it comes into view. Skip rows just starting from zero height.
+                if g.mask > 0.0 && !started_zero && self.tree.built
                     && self.tree.node_index.get(id).is_some_and(|&i| !self.paint.was_seen(i, true))
                 {
                     g.mask = 0.0;
@@ -1071,7 +1071,7 @@ impl RuntimeCore {
                 ScrollMode::Pinned(_) if sp.stick_bottom && !handled_stop => {
                     let before = st.offset;
                     // A reader stuck on a shrinking stack's end doesn't rise with its rows' last fraction.
-                    st.offset = laid.filter(|&end| st.offset <= end + 1e-6).map_or(st.max, |end| st.max.min(end));
+                    st.offset = st.collapse_tail_end(laid).map_or(st.max, |end| st.max.min(end));
                     if (st.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
                 }
                 ScrollMode::Glide { direct, to, .. } => {

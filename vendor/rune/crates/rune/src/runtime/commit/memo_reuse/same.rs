@@ -21,7 +21,7 @@ fn same_visual_cold(a: &crate::el::VisualCold, b: &crate::el::VisualCold) -> boo
     let crate::el::VisualCold {
         surface, surface_place, border_bottom, border_sides, border_layout, border_dash, border_dash_phase, shadows, shadow_outside, blur_motion,
         clip, clip_axes, clip_radius, clip_corners, clip_in_scroll, clip_fade_while_moving, cutouts, icon, icon_inked, icon_one_color, icon_stroke_scale, icon_anim_rate, icon_playback, gradient, radial, outline, shape, shape_builder,
-        grid, pixels, pixels_fit, pixels_wrap, pixels_tint, web_image, image_filter, image_menu, effect, shader, backdrop_blur, hover_motion, hover_motion_default, hover_within, press_motion,
+        grid, dot_cycle, pixels, pixels_fit, pixels_wrap, pixels_tint, web_image, image_filter, image_menu, effect, shader, backdrop_blur, hover_motion, hover_motion_default, hover_within, press_motion,
         group_opacity, group_color, group_fill, group_border, hover_alone, hover_share, hover_pointer_only, group_focus, group_motion, icon_turn, cache_key, offset_motion, scale_motion,
         origin, rotate_motion, rotate_y_motion, child_exit, child_exit_motion, child_exit_opacity_motion, enter_delay, motion_intent, instant_motion, clip_to_content, flight_crop, flight_in_place,
         hold_landing, row_face, press_color, hover_fill, press_fill, hover_border, press_border, brightness, hover_brightness, press_brightness, hover_scale, group_scale, brightness_motion, color_matrix, blend_mode, paint_contain, motion_snaps, hairline, growth_card, offset, paint_alpha, layer_opacity, blur, rotate, rotate_y, perspective, slant, affine, mask, motion_blur, mark, mirror_rtl, paint_order, screen_units,
@@ -58,6 +58,7 @@ fn same_visual_cold(a: &crate::el::VisualCold, b: &crate::el::VisualCold) -> boo
             (Some(pa), Some(pb)) => Arc::ptr_eq(&pa.source, &pb.source),
             _ => false,
         }
+        && opt_box_eq(&a.dot_cycle, dot_cycle)
         && a.pixels_fit == *pixels_fit && a.pixels_wrap == *pixels_wrap && a.pixels_tint == *pixels_tint && opt_rc_eq(&a.web_image, web_image) && a.image_filter == *image_filter && opt_rc_eq(&a.image_menu, image_menu) && a.effect == *effect && a.backdrop_blur == *backdrop_blur
         && match (&a.hover_motion, hover_motion) {
             (None, None) => true,
@@ -113,7 +114,7 @@ fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold, expanded_virtual_r
     let crate::el::ElCold {
         focus, looping, loop_times, trace_name, trace_namespace, ride_bottom, role, label, live, above, above_boundary, portal, span_y_of, motion, frame_motion, opacity_motion, lead,
         animated_changes, instant_entrances, option_as_alt, ime_purpose, window_resize, transition, transition_motion, transition_opacity_motion, enter_in_instant, matched, matched_motion, scroll, scroll_axes, sticky, scroll_edges, growth, virtual_estimate, virtual_axis, virtual_grid, virtual_rows,
-        virtual_rows_version, virtual_rows_append_only, virtual_selection_skip_eager, virtual_overscan, virtual_row_heights, virtual_row_heights_version, virtual_row_estimates, virtual_row_estimates_version, virtual_row_set_pos, virtual_sticky_headers, virtual_items, retained, glide, input, time_scale, help, help_icons, help_cut, help_cut_target, help_cut_rest, help_side, help_delay, help_anchor, help_open, material, native_view, aspect_fit, list_disc, a11y, selection_enabled, trailing_space_on_double_click, wheel_scrolls, stick_bottom_stop, scroll_snap, on_path, data,
+        virtual_rows_version, virtual_rows_append_only, virtual_selection_skip_eager, virtual_overscan, virtual_row_heights, virtual_row_heights_version, virtual_row_estimates, virtual_row_estimates_version, virtual_row_set_pos, virtual_sticky_headers, virtual_items, retained, retained_layer, glide, input, time_scale, help, help_icons, help_cut, help_cut_target, help_cut_rest, help_side, help_delay, help_anchor, help_open, material, native_view, aspect_fit, list_disc, a11y, selection_enabled, trailing_space_on_double_click, freeze_while_selected, wheel_scrolls, stick_bottom_stop, scroll_snap, on_path, data,
         expanded_memo: _,
         memo_identity: _,
         virtual_flat: _,
@@ -189,6 +190,11 @@ fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold, expanded_virtual_r
         && a.virtual_sticky_headers == *virtual_sticky_headers
         && opt_rc_eq(&a.virtual_items, virtual_items)
         && opt_rc_eq(&a.retained, retained)
+        && match (&a.retained_layer, retained_layer) {
+            (Some(x), Some(y)) => x.same_bits(y),
+            (None, None) => true,
+            _ => false,
+        }
         && a.glide == *glide
         && a.input.is_none()
         && input.is_none()
@@ -209,6 +215,7 @@ fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold, expanded_virtual_r
         && a.a11y == *a11y
         && a.selection_enabled == *selection_enabled
         && a.trailing_space_on_double_click == *trailing_space_on_double_click
+        && a.freeze_while_selected == *freeze_while_selected
         && a.wheel_scrolls == *wheel_scrolls
         && a.stick_bottom_stop == *stick_bottom_stop
         && a.scroll_snap == *scroll_snap
@@ -368,6 +375,7 @@ fn same_handlers(
         on_intersection,
         on_mount,
         drawn_rect,
+        reveal_caret,
         on_scroll_offset,
         selection_copy,
         selection_copy_html,
@@ -470,6 +478,11 @@ fn same_handlers(
         }
         && opt_rc_eq(&a.on_mount, on_mount)
         && match (&a.drawn_rect, drawn_rect) {
+            (None, None) => true,
+            (Some(la), Some(lb)) => std::sync::Arc::ptr_eq(&la.source, &lb.source),
+            _ => false,
+        }
+        && match (&a.reveal_caret, reveal_caret) {
             (None, None) => true,
             (Some(la), Some(lb)) => std::sync::Arc::ptr_eq(&la.source, &lb.source),
             _ => false,

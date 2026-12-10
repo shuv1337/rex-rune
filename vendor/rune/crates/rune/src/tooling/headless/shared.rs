@@ -58,7 +58,7 @@ impl HostedWindow {
             .on_frame_encoded
             .take()
             .map(|mut f| Box::new(move |e: &crate::FrameEncoded| f(e)) as crate::frame::encoded::OnFrameEncoded);
-        let observability = crate::frame::stage::HostObservability::new(
+        let observability = crate::frame::stage::new_host_observability(
             crate::frame::stage::WindowObservability {
                 on_frame_stage,
                 on_frame_observation,
@@ -84,7 +84,7 @@ impl HostedWindow {
         let comp = spec.take_compositor();
         let on_ready = spec
             .on_ready
-            .filter(|_| args.realtime)
+            .filter(|_| args.realtime || args.headless_inspect_socket())
             .map(|mut f| Box::new(move |h: &WindowHandle| f(h)) as crate::app::OnWindow);
         let mut typed: Box<dyn HeadlessApp> = Box::new(TypedHeadlessApp {
             rt: HostRuntime::Shared(shared_rt),
@@ -160,6 +160,7 @@ impl HostedWindow {
             last_down: (0.0, 0.0),
             drag_target: None,
             quit_hook_ran: false,
+            #[cfg(not(target_arch = "wasm32"))] inspect: Default::default(),
         }
     }
 }

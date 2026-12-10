@@ -182,7 +182,7 @@ impl Host {
         if let Some(w) = &mut self.win {
             w.first_frame.hide();
             #[cfg(target_os = "macos")]
-            { w.native.prime.stop(); w.reset_launch_display(); }
+            { w.native.prime.stop(); w.reset_launch_display(); w.native.dot_cycles.clear(); }
         }
         self.secure_input.set(false);
         self.idle_inhibit.release();
@@ -461,7 +461,7 @@ impl Host {
         if let Some(w) = &mut self.win {
             w.first_frame.hide();
             #[cfg(target_os = "macos")]
-            { w.native.prime.stop(); w.reset_launch_display(); }
+            { w.native.prime.stop(); w.reset_launch_display(); w.native.dot_cycles.clear(); }
         }
         #[cfg(target_os = "windows")]
         self.look_stale();
@@ -522,6 +522,7 @@ impl Host {
             native.materials.teardown(native.mode.handover_mut());
         }
         self.reset_frame_presented();
+        self.shutdown_retained_present();
         #[cfg(target_os = "windows")]
         self.menus.detach_window();
         self.win = None;
@@ -551,9 +552,16 @@ impl Host {
                 #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
                 if can_park {
                     renderer.clear_for_park();
+                    let rt = self.app.rt();
+                    let snap = renderer.residency_snapshot(rt.residency_window_id(), Some(&rt.text.atlas), Some(&rt.images));
+                    rt.set_gpu_residency(Some(snap));
+                    self.native_handle.set_residency(Some(snap));
+                    crate::render::residency::publish_window_residency(snap);
                     self.retire.retire_now(&gpu, crate::time::now());
                     self.parked_gpu = Some((gpu, renderer));
                 } else {
+                    let lost_epoch = gpu.is_lost().then(|| renderer.device_key().as_u64());
+                    self.clear_gpu_residency(lost_epoch);
                     drop(renderer);
                     if std::sync::Arc::strong_count(&gpu) > 1 {
                         self.retire.retire_now(&gpu, crate::time::now());
@@ -564,6 +572,8 @@ impl Host {
                 #[cfg(any(target_os = "macos", target_arch = "wasm32"))]
                 {
                     let _ = (allow_park, &mut renderer);
+                    let lost_epoch = gpu.is_lost().then(|| renderer.device_key().as_u64());
+                    self.clear_gpu_residency(lost_epoch);
                     drop(renderer);
                     if std::sync::Arc::strong_count(&gpu) > 1 {
                         self.retire.retire_now(&gpu, crate::time::now());
@@ -573,6 +583,7 @@ impl Host {
                 }
             }
             None => {
+                self.clear_gpu_residency(None);
                 self.terminal_loss.prepare_clean_gpu_drop(None);
                 self.retire.clear();
             }
@@ -589,8 +600,7 @@ impl Host {
             rt.set_wayland_blur_materials(false);
             rt.set_backdrop_opaque_fallback(false);
         }
-        rt.text.atlas.invalidate();
-        rt.drop_images();
+        rt.release_hidden();
     }
 
     /// Drops this host's GPU-owning state (`trace`, `idle_inhibit`, `win`, compositor GPU holds,
@@ -639,6 +649,7 @@ impl Host {
             self.app.release_compositor_gpu();
             self.subtree_readbacks = Default::default();
         }
+        self.clear_gpu_residency(None);
         #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
         let parked = &mut self.parked_gpu;
         #[cfg(any(target_os = "macos", target_arch = "wasm32"))]

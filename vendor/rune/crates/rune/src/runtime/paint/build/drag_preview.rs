@@ -97,20 +97,23 @@ fn clone_visual_node(old: &Node, id: NodeId, parent: Option<usize>, local: MRect
     let mut text_node = old.text_node.clone();
     let mut cold = old.cold.clone();
     if let Some(c) = cold.get_mut_if_some() {
-        // Materialize direct-borrowed input text before dropping `c.input` so standalone preview
-        // nodes stay self-contained (zero extra allocation by moving the cloned `edit.text`).
-        if let Some(mut inp) = c.input.take()
-            && text_node.as_deref().is_some_and(|tn| tn.spec.is_input_plain_content())
-            && let Some(tn) = text_node.as_deref_mut()
-        {
-            tn.spec.content = std::mem::take(&mut inp.edit.text);
-            tn.spec.set_input_plain_content(false);
-        }
         c.focus = Default::default();
         c.time_scale = 1.0;
-        c.live.clear();
-        (c.looping, c.above, c.above_boundary, c.portal, c.span_y_of, c.resolved_anchor) = (None, None, None, None, None, None);
-        (c.scroll, c.sticky, c.growth, c.glide, c.matched, c.matched_motion, c.native_view) = (None, None, None, None, None, None, None);
+        c.scroll = None;
+        if let Some(r) = c.rare.get_mut_if_some() {
+            // Materialize direct-borrowed input text before dropping `r.input` so standalone preview
+            // nodes stay self-contained (zero extra allocation by moving the cloned `edit.text`).
+            if let Some(mut inp) = r.input.take()
+                && text_node.as_deref().is_some_and(|tn| tn.spec.is_input_plain_content())
+                && let Some(tn) = text_node.as_deref_mut()
+            {
+                tn.spec.content = std::mem::take(&mut inp.edit.text);
+                tn.spec.set_input_plain_content(false);
+            }
+            r.live.clear();
+            (r.looping, r.above, r.above_boundary, r.portal, r.span_y_of, r.resolved_anchor) = (None, None, None, None, None, None);
+            (r.sticky, r.growth, r.glide, r.matched, r.matched_motion, r.native_view) = (None, None, None, None, None, None);
+        }
     }
     let mut node_flags = types::NodeFlags::default();
     node_flags.set(types::NodeFlags::INSTANT_CHANGES, true);
@@ -235,7 +238,7 @@ impl RuntimeCore {
             committing: false, committed: &empty_committed, committed_lists: &empty_lists,
             pending: Vec::new(), reused: Vec::new(),
             path_ids: &mut path_ids, next_id: &mut next_id,
-            foreground: self.commit.defaults.foreground, live_clock: Some((&self.frame.live_clock, self.clock)), lands: false, missed_virtual_memo: false,
+            foreground: self.commit.defaults.foreground, live_clock: Some((&self.frame.live_clock, self.clock)), lands: false, missed_virtual_memo: false, frozen_texts: None, frozen_applied: 0,
         };
         let (root_id, _) = flatten::flatten_with_buf(
             el,
@@ -640,7 +643,7 @@ impl RuntimeCore {
                     draw: p.draw, m, clip, hit_clip, fade, fade_origin, vp, pressed: 0.0, press_to: None,
                     loop_value: None, blur_hole, effect_emitted, cover: None,
                     scale_motion: ScaleMotion::Still, scale_lands_at_one: false, snap_rest: None, next, default_ring: None,
-                    primitive_start, mark: 0, isolate, in_cache, skip_paint, loop_vis: false,
+                    primitive_start, mark: 0, isolate, in_cache, skip_paint, in_open_layer: true, loop_vis: false,
                     gliding: false, pos_gliding: false, unscaled, un_snapped_offset: self.tree.nodes[i].vis.offset != [0.0; 2],
                     turn_index, direct_shape_turn: None, caret: None, video_clock,
                     sel_ranges: &[], mark_ranges: &[],
@@ -666,8 +669,8 @@ impl RuntimeCore {
             }
 
             if self.tree.nodes[i].vis.clip.is_some() { clip = self.tree.nodes[i].clip_axes().unwrap_or(crate::el::ClipAxes::Both).intersect(clip, r); }
-            inherit_fade(&mut hit_fade, &mut hit_origin, fade_origin, fade);
             let full_clip = intersect(hit_clip, clip);
+            inherit_fade(&mut hit_fade, &mut hit_origin, full_clip, fade_origin, fade);
             let mut next_cold = pcold;
             (next_cold.fade, next_cold.fade_origin, next_cold.paint_fade, next_cold.paint_fade_origin) = (hit_fade, hit_origin, fade, fade_origin);
             (next_cold.rounded, next_cold.anchor, next_cold.anchor_to, next_cold.blur, next_cold.screen_units) = (rounded, anchor, anchor_to, blur, screen_units);

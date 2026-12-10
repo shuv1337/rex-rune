@@ -22,6 +22,8 @@ pub(super) struct ListPlan {
     pub(super) list_group: Option<String>,
     pub(super) inert: bool,
     pub(super) selection_off: bool,
+    pub(super) freeze_while_selected: bool,
+    pub(super) in_secure: bool,
     pub(super) quiet: Vec<bool>,
     pub(super) built_rows: Vec<(usize, usize, El)>,
     #[allow(clippy::type_complexity)]
@@ -64,9 +66,11 @@ impl Node {
     pub(in crate::runtime) fn take_moved(slot: &mut Self) -> Self {
         let stub = Self::moved_stub(slot);
         let mut n = std::mem::replace(slot, stub);
-        if !n.text().is_some_and(|t| t.cold.live.is_some()) {
+        if n.is_secure() {
             n.set_text_layout(None);
             n.set_elided(None);
+            n.clear_tabular_layout();
+        } else if !n.text().is_some_and(|t| t.cold.live.is_some()) {
             n.clear_tabular_layout();
         }
         n.clear_commit_marks();
@@ -123,6 +127,7 @@ pub(super) struct EmitCtx<'a> {
     pub(super) path_ids: &'a mut HashMap<types::NodePath, NodeId>,
     pub(super) next_id: &'a mut u64,
     pub(super) foreground: Option<Color>,
+    pub(super) frozen_texts: Option<&'a selectable::freeze::FrozenMap>,
     pub(super) scale: f32,
     pub(super) virtuals: &'a HashMap<String, crate::el::virtual_list::VirtualList>,
     pub(super) on_spine: &'a [bool],
@@ -220,6 +225,8 @@ impl EmitCtx<'_> {
             live_clock: None,
             lands: false,
             missed_virtual_memo: false,
+            frozen_texts: self.frozen_texts,
+            frozen_applied: 0,
         };
         let res = flatten::flatten_with_buf(
             el,

@@ -139,6 +139,7 @@ impl RuntimeCore {
     /// it that scrolls an axis it asks for, clamped to its content. Axes the viewport doesn't
     /// scroll are left alone.
     pub(in crate::runtime) fn scroll_to_offsets(&mut self, app: &mut dyn AppDriver, requests: Vec<ScrollRequest>) {
+        self.resolve_stale_virtuals_for_offsets(app, &requests);
         // This frame's commit may have changed the content: measure the extent first.
         self.step_scroll(0.0);
         let animate = !self.reduced_motion && !self.settled;
@@ -479,6 +480,12 @@ impl ScrollState {
 
     /// The growth stack's layout end while its rows still move.
     pub(in crate::runtime) fn laid(&self) -> Option<f64> { self.mode.hand().laid }
+
+    /// The growth stack's layout end while a pinned viewport waits out the last half-point of a
+    /// collapse tail (not while rows stand or grow further past `end`).
+    pub(in crate::runtime) fn collapse_tail_end(&self, laid: Option<f64>) -> Option<f64> {
+        laid.filter(|&end| self.offset <= end + 1e-6 && self.max <= end + 0.5)
+    }
 
     /// A hand or an app put the offset where it is.
     pub(in crate::runtime) fn moved(&mut self) { let _ = mode::step(&mut self.mode, mode::Event::Moved); }

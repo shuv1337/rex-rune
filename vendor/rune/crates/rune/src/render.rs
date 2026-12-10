@@ -22,6 +22,7 @@ mod offscreen;
 mod outlines;
 mod pass;
 mod pipelines;
+pub mod residency;
 mod renderer_kind;
 // The kept frame it checks exists on every desktop target (`damaged`).
 #[cfg(not(target_arch = "wasm32"))]
@@ -65,6 +66,7 @@ pub mod cpu_boot;
 #[cfg_attr(not(target_os = "windows"), allow(unused_imports))]
 pub(crate) use layers::isolated_surfaces;
 pub use loss_latch::GpuLossPolicy;
+pub(crate) use upload::occluder_opaque_box_max_area;
 
 #[cfg(test)]
 mod abi_tests;
@@ -87,6 +89,8 @@ mod native_surface;
 mod opacity_tests;
 #[cfg(test)]
 mod prewarm_tests;
+#[cfg(test)]
+mod residency_tests;
 #[cfg(test)]
 pub(crate) use prewarm_tests::lock_prewarm_for_test;
 #[cfg(test)]
@@ -174,6 +178,12 @@ pub use device::set_gpu_power_preference;
 pub use effect_warm::PrewarmEffects;
 pub use element_shader::ELEMENT_SHADER_PRELUDE_WGSL;
 pub use renderer_kind::RendererKind;
+pub use residency::{
+    LedgerSummary, MemoryDomain, OwnerResidency, ResidencyLedger, ResourceOwner, SharedAllocation,
+    SharedHandleKey, WindowResidency, mip_chain_bytes, residency_ledger_snapshot,
+    residency_tracking_enabled, set_residency_tracking, texture_logical_bytes,
+    window_residency_snapshot,
+};
 #[doc(hidden)]
 pub use fill::FillDrift;
 pub use first_use::builtin_wgsl_hash;
@@ -207,6 +217,11 @@ pub use instance::pack_clip_radii;
 pub use instance::pack_fade;
 pub use instance::unpack_clip_radii;
 pub use instance::unpack_fade;
+pub use draw::{
+    COMPACT_GLYPH_BYTES, COMPACT_MAX_STYLES, COMPACT_STYLE_ENTRY_BYTES,
+    GLYPH_PACK_SAVED_BYTES_PER_GLYPH, GlyphPackReasonBucket, GlyphPackRejectReasons,
+    GlyphPackStats, LogicalGlyphStats, WIDE_INSTANCE_BYTES, classify_logical_instances,
+};
 pub use layers::LayerStats;
 pub use offscreen::OFFSCREEN_FORMAT;
 pub use offscreen::OFFSCREEN_FORMAT_LINEAR;
@@ -501,6 +516,8 @@ pub struct Renderer {
     frame_wake: Option<std::sync::Arc<crate::live::Wake>>,
     /// The 1×1 image the base bind group holds until the first image page.
     stand_in: wgpu::Texture,
+    /// Shared linear clamp sampler for hardware-filtered `KIND_IMAGE` atlas sampling.
+    image_sampler: wgpu::Sampler,
     /// Secondary glyph atlas pages (`1..`).
     atlas_pages: Vec<(wgpu::Texture, wgpu::BindGroup)>,
     /// Stable image pages; the initial bind group uses a 1×1 stand-in.
@@ -691,13 +708,43 @@ pub(super) fn pinned_forced() -> Option<bool> {
 #[cfg(feature = "frame-profile")]
 static PINNED_DRAWN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// Frame-profile builds with `RUNE_PINNED` set: every 60th frame, how many instances of the window's pass the
-/// pinned pipelines drew and how many went unsplit, so a comparison shows it exercised the pinned path.
+#[cfg(feature = "frame-profile")]
+pub(super) fn glyph_pack_env_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUNE_GLYPH_PACK_STATS").is_some())
+}
+
+#[cfg(feature = "frame-profile")]
+static GLYPH_PACK_REPORT: std::sync::Mutex<GlyphPackStats> =
+    std::sync::Mutex::new(GlyphPackStats::new());
+
+#[cfg(feature = "frame-profile")]
+pub(super) fn record_glyph_pack_report(stats: &GlyphPackStats) {
+    if glyph_pack_env_enabled()
+        && let Ok(mut guard) = GLYPH_PACK_REPORT.lock()
+    {
+        guard.merge(stats);
+    }
+}
+
+/// Frame-profile builds with `RUNE_PINNED` or `RUNE_GLYPH_PACK_STATS` set: every 60th frame,
+/// prints how many instances the pinned pipelines drew and the compact gray-glyph eligibility
+/// summary accumulated since the last report.
 #[cfg(feature = "frame-profile")]
 pub(crate) fn report_pinned() {
     static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let frame = FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if std::env::var_os("RUNE_PINNED").is_none() || frame % 60 != 0 { return; }
-    let [whole, split] = [0, 1].map(|i| PINNED_DRAWN[i].swap(0, std::sync::atomic::Ordering::Relaxed));
-    eprintln!("rune-pinned: {split} instances split into runs, {whole} drawn unsplit (frame {frame})");
+    let pinned_env = std::env::var_os("RUNE_PINNED").is_some();
+    let pack_env = glyph_pack_env_enabled();
+    if (!pinned_env && !pack_env) || frame % 60 != 0 { return; }
+    if pinned_env {
+        let [whole, split] = [0, 1].map(|i| PINNED_DRAWN[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+        eprintln!("rune-pinned: {split} instances split into runs, {whole} drawn unsplit (frame {frame})");
+    }
+    if pack_env && let Ok(mut guard) = GLYPH_PACK_REPORT.lock() {
+        let snap = std::mem::take(&mut *guard);
+        if snap.emitted_draws > 0 || snap.actual_upload_spans > 0 {
+            eprintln!("rune-glyph-pack (frame {frame}): {}", snap.format_summary());
+        }
+    }
 }

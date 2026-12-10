@@ -190,11 +190,10 @@ patches are in [Building and development](docs/building.md). The code layout,
 conventions and platform boundary rules are in [AGENTS.md](AGENTS.md). Release
 signing and verification are in [Publishing a binary release](docs/releases.md).
 
-The Rune toolkit is pinned to `4d37ba9ddc9264b548f79e6526b1d5c26d79b8d0`.
+The Rune toolkit is pinned to `9917f7d5adfcb9b37f6b0f1d85a82c2a1dcb2749`.
 The [vendoring notes](vendor/rune/README.md) cover the presentation override,
-system appearance, GSettings bus handling, native titlebar drag threshold, the
-IME purpose read-back used by tests and the guard that keeps live text from
-reading a stale layout slot.
+system appearance, GSettings bus handling, native titlebar drag threshold and
+the IME purpose read-back used by tests.
 
 ## Documentation
 

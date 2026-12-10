@@ -28,8 +28,11 @@ pub(crate) struct ApplyScratch {
     /// Per node: held at its landing width this commit (`El::hold_landing_width`).
     pub(in crate::runtime) held: Vec<bool>,
     /// Per parent node: unkeyed direct child counts in the previous and current commits.
+    /// Kept zeroed between commits by resetting only `unkeyed_touched` indices.
     pub(in crate::runtime) old_unkeyed: Vec<u32>,
     pub(in crate::runtime) new_unkeyed: Vec<u32>,
+    /// Parent indices touched during the current `check_unkeyed_shifts` call.
+    pub(in crate::runtime) unkeyed_touched: Vec<usize>,
     /// Per node: reused unkeyed `Position::Absolute` sibling whose frame must snap this commit.
     pub(in crate::runtime) unkeyed_snap: Vec<bool>,
     pub(in crate::runtime) old_ids: Vec<NodeId>,
@@ -48,6 +51,46 @@ pub(crate) struct ApplyScratch {
     pub(in crate::runtime) pruned: Vec<Node>,
     /// What `unseen_before_and_after` works in.
     pub(in crate::runtime) unseen: crate::runtime::motion::unseen_presence::UnseenScratch,
+    /// Sparse feature indices of the previously committed present tree, reused across memo spans.
+    pub(in crate::runtime) prev_summary: super::apply::scan::TreeScanSummary,
+    /// Reusable buffer for building the incoming commit's sparse feature indices.
+    pub(in crate::runtime) next_summary: super::apply::scan::TreeScanSummary,
+    /// Node IDs mounted or re-entered in a non-`Present` phase, pruned in O(|entering|) before
+    /// `clean_apply_spans` so reused nodes avoid per-node `scene.phase` map probes.
+    pub(in crate::runtime) entering_ids: HashSet<NodeId>,
+    /// Structural snapshot of the last `update_layer_paint_order` pass.
+    pub(in crate::runtime) layer_order_guard: super::apply::scan::LayerOrderGuard,
+    /// `Scene::mutation_gen()` observed at the end of the previous `apply`, guarding
+    /// `assume_old_present` against external mutations through `Runtime::scene`.
+    pub(in crate::runtime) last_apply_scene_gen: Option<u64>,
+}
+
+impl CommitState {
+    #[inline]
+    pub(in crate::runtime) fn summary_ready_for_apply(
+        &self,
+        nodes_gen: u64,
+        present_len: usize,
+        total_len: usize,
+        nodes_ptr: usize,
+    ) -> bool {
+        self.apply_scratch.prev_summary.is_ready_for_apply(nodes_gen, present_len, total_len, nodes_ptr)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn advance_summary_gen(&mut self, nodes_gen: u64, ready_for_apply: bool) {
+        self.apply_scratch.prev_summary.advance_gen(nodes_gen, ready_for_apply);
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn prev_summary_inputs(&self) -> &[usize] {
+        &self.apply_scratch.prev_summary.flags.inputs
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn prev_summary_return_to(&self) -> &[usize] {
+        &self.apply_scratch.prev_summary.flags.return_to
+    }
 }
 
 impl ApplyScratch {
@@ -72,6 +115,7 @@ impl ApplyScratch {
         shrink_clear(&mut self.held, 64);
         shrink_clear(&mut self.old_unkeyed, 64);
         shrink_clear(&mut self.new_unkeyed, 64);
+        shrink_clear(&mut self.unkeyed_touched, 64);
         shrink_clear(&mut self.unkeyed_snap, 64);
         shrink_clear(&mut self.old_ids, 64);
         shrink_clear(&mut self.moved_spans, 64);
@@ -80,6 +124,39 @@ impl ApplyScratch {
         self.old_finder.rest();
         shrink_clear(&mut self.pruned, 16);
         self.unseen.rest();
+        self.prev_summary.rest();
+        self.next_summary.rest_clear();
+        shrink_set(&mut self.entering_ids, 16);
+    }
+
+    pub(in crate::runtime) fn estimated_bytes(&self) -> usize {
+        self.culled.capacity() * size_of::<bool>()
+            + self.concealed.capacity() * size_of::<bool>()
+            + self.rows.capacity() * size_of::<usize>()
+            + self.new_ids.capacity() * size_of::<NodeId>()
+            + self.new_set.capacity() * size_of::<NodeId>()
+            + self.order.capacity() * size_of::<NodeId>()
+            + self.order_seen.capacity() * size_of::<NodeId>()
+            + self.time_scales.capacity() * size_of::<f32>()
+            + self.arrivals.capacity() * size_of::<(Rc<str>, usize, bool)>()
+            + self.mounted.capacity() * size_of::<bool>()
+            + self.slid.capacity() * size_of::<bool>()
+            + self.top_moved.capacity() * size_of::<f32>()
+            + self.rides_y.capacity() * size_of::<bool>()
+            + self.parent_dh.capacity() * size_of::<f32>()
+            + self.held.capacity() * size_of::<bool>()
+            + self.old_unkeyed.capacity() * size_of::<u32>()
+            + self.new_unkeyed.capacity() * size_of::<u32>()
+            + self.unkeyed_touched.capacity() * size_of::<usize>()
+            + self.unkeyed_snap.capacity() * size_of::<bool>()
+            + self.old_ids.capacity() * size_of::<NodeId>()
+            + self.moved_spans.capacity() * size_of::<(usize, usize)>()
+            + self.remap.capacity() * size_of::<Option<usize>>()
+            + self.released_layouts.capacity() * size_of::<Option<(NodeId, crate::text::LayoutId)>>()
+            + self.pruned.capacity() * size_of::<Node>()
+            + self.entering_ids.capacity() * size_of::<NodeId>()
+            + self.prev_summary.estimated_bytes()
+            + self.next_summary.estimated_bytes()
     }
 }
 

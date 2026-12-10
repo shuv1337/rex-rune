@@ -139,6 +139,56 @@ pub(super) fn mark_focus_dirty(
     sync_focus_stamp(k, cur_focus, cur_flags, cur_default_ring);
 }
 
+/// Marks only nodes whose link hover/press/focus paint is active on the current or previous
+/// frame so idle link-bearing text nodes keep cleanly without poisoning their ancestors.
+pub(super) fn mark_links_dirty(tree: &crate::runtime::types::TreeState, k: &mut PaintKeep, cur_links: [Option<NodeId>; 2]) {
+    let n = tree.nodes.len();
+    for id in k.prev_link_nodes.into_iter().chain(cur_links).flatten() {
+        if let Some(&i) = tree.node_index.get(&id) && i < n { k.moved_at[i] = true; }
+    }
+    k.prev_link_nodes = cur_links;
+}
+
+/// Marks every raised or lifted-anchor subtree and its ancestor chain in `k.lifted_excl` so
+/// Pass-0 siblings with no lifted descendants record and copy cleanly.
+pub(super) fn prepare_lifted(rt: &mut RuntimeCore, tree_order: bool) {
+    let nodes = &rt.tree.nodes;
+    let n = nodes.len();
+    let lifted_anchors = &rt.paint.lifted_anchors;
+    let is_lifted_root = |i: usize| {
+        nodes[i].vis_flags.raise() || (tree_order && lifted_anchors.binary_search(&i).is_ok())
+    };
+    let k = &mut rt.paint.keep;
+    k.lifted_excl.clear();
+    k.lifted_excl.resize(n, false);
+    for i in 0..n {
+        if is_lifted_root(i) || nodes[i].parent().is_some_and(|p| k.lifted_excl[p]) {
+            k.lifted_excl[i] = true;
+        }
+    }
+    for i in (0..n).rev() {
+        if k.lifted_excl[i] && let Some(p) = nodes[i].parent() {
+            k.lifted_excl[p] = true;
+        }
+    }
+}
+
+/// Inherited state keys for node `i`, folding the enclosing scroll viewport's sticky band when the
+/// tree has sticky elements so a resized viewport cannot copy stale `sticky_frame` bounds.
+pub(in crate::runtime::paint) fn inh_keys_for(nodes: &[Node], has_sticky: bool, sticky_frame: &[[f32; 8]], i: usize, p: &Inh, c: &InhCold, is_default_cold: bool) -> (u64, u64) {
+    let (inh, inh_base) = inh_keys(p, c, is_default_cold);
+    if !has_sticky { return (inh, inh_base); }
+    let band = nodes[i].parent().map_or([f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY], |pr| {
+        let sf = sticky_frame[pr];
+        [sf[0], sf[1], sf[4], sf[5]]
+    });
+    let mut h = rune_motion::Fx::default();
+    h.write_u64(inh_base);
+    bits(&mut h, &band);
+    let base = h.finish();
+    (shift::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], c.group_rect, p.clip, p.paint_clip), base)
+}
+
 /// Single-entry memo key for `inh_keys` across sibling rows sharing `pinh.cold` and non-scroll `Inh` fields.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::runtime) struct InhBaseKey {
@@ -237,6 +287,7 @@ pub(super) struct ScanCtx {
     has_static_scales: bool,
     has_keeps: bool,
     has_exits: bool,
+    has_lifted: bool,
     collapsed_caret: Option<usize>,
 }
 
@@ -261,6 +312,7 @@ impl ScanCtx {
             has_static_scales: !rt.paint.static_scales.is_empty(),
             has_keeps: rt.scroll.requests.has_keeps(),
             has_exits: !rt.scene.exiting().is_empty(),
+            has_lifted: rt.paint.keep.has_lifted,
             collapsed_caret,
         }
     }
@@ -309,7 +361,8 @@ fn own_key_with(
             .parent()
             .is_some_and(|p| rt.paint.dissolve_scratch.get(p).copied().unwrap_or(false));
     let modal = !has_modal || rt.modal_member(i);
-    h.write_u8((dissolve as u8) | ((modal as u8) << 1) | ((additive_parent as u8) << 2));
+    let in_cached = rt.tree.has_cache && rt.paint.cache_inside_scratch.get(i).copied().unwrap_or(false);
+    h.write_u8((dissolve as u8) | ((modal as u8) << 1) | ((additive_parent as u8) << 2) | ((in_cached as u8) << 3));
     if has_versioned_shape
         && let Some(sb) = rt.tree.nodes[i].vis.cold.get().and_then(|vc| vc.shape_builder.as_ref())
         && sb.is_versioned()
@@ -323,7 +376,7 @@ fn own_key_with(
 pub(super) fn own_and_dynamic(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> (u64, bool) {
     let own = own_key_with(rt, ctx.has_dissolve, ctx.has_modal, ctx.has_versioned_shape, ctx.passive_shape_mode, None, i);
     let k = &rt.paint.keep;
-    let fit = k.fits[i] && dynamic_ok_with(rt, ctx, i, &k.ranged);
+    let fit = k.fits[i] && (!ctx.has_lifted || !k.lifted_excl[i]) && dynamic_ok_with(rt, ctx, i, &k.ranged);
     (own, fit)
 }
 
@@ -380,6 +433,7 @@ pub(super) fn unmark_after(k: &mut PaintKeep, owner: usize, start: usize) {
             rec.keep = false;
         }
     }
+    RuntimeCore::unmark_dot_cycles_after(k, start);
     #[cfg(test)]
     { k.unmarked += 1; }
     #[cfg(test)]
@@ -402,6 +456,7 @@ pub(super) fn static_ok(n: &Node) -> bool {
             && c.sticky.is_none()
             && c.above.is_none()
             && c.matched.is_none()
+            && c.retained_layer.is_none()
             && !c.help_open
     });
     let vis_cold_ok = n.vis.cold.get().is_none_or(|vc| {
@@ -413,8 +468,7 @@ pub(super) fn static_ok(n: &Node) -> bool {
             && vc.web_image.is_none()
     });
     let text_cold_ok = n.text().and_then(|t| t.cold.get()).is_none_or(|tc| {
-        tc.links.is_empty()
-            && tc.advance_in.is_none()
+        tc.advance_in.is_none()
             && !tc.pills.iter().any(crate::text::PillChip::has_image)
     });
     n.input.is_none()
@@ -434,7 +488,11 @@ pub(super) fn static_ok(n: &Node) -> bool {
 /// What the runtime holds for a node besides it: selection and marks (`ranged`, per node),
 /// reveals, loops, scales settling, sticky holds, exiting subtrees and folds.
 pub(super) fn dynamic_ok(rt: &RuntimeCore, i: usize, ranged: &[bool]) -> bool {
-    if ranged[i] || rt.paint.row_mask[i] >= 0.0 || rt.caret_browse_collapsed_on(i).is_some() {
+    if ranged[i]
+        || (rt.paint.keep.has_lifted && rt.paint.keep.lifted_excl[i])
+        || rt.paint.row_mask[i] >= 0.0
+        || rt.caret_browse_collapsed_on(i).is_some()
+    {
         return false;
     }
     let id = rt.tree.nodes[i].id;
@@ -505,36 +563,31 @@ impl PaintKeep {
         shrink_vec(&mut self.recs, nf);
         shrink_vec(&mut self.shift, nf);
         shrink_vec(&mut self.pages, 64);
-        shrink_vec(&mut self.images, 64);
+        shrink_vec(&mut self.images, 64); shrink_vec(&mut self.dot_cycles, 16);
         shrink_vec(&mut self.moved, 64);
         shrink_clear(&mut self.prev, scratch_nf);
         shrink_clear(&mut self.prev_shift, scratch_nf);
         shrink_clear(&mut self.prev_pages, 64);
-        shrink_clear(&mut self.prev_images, 64);
+        shrink_clear(&mut self.prev_images, 64); shrink_clear(&mut self.prev_dot_cycles, 16);
         shrink_clear(&mut self.instances, inst_floor);
         shrink_clear(&mut self.marks, inst_floor);
-        shrink_clear(&mut self.hits, scratch_nf);
-        shrink_clear(&mut self.wheel, scratch_nf);
+        for v in [&mut self.hits, &mut self.wheel] { shrink_clear(v, scratch_nf); }
         shrink_clear(&mut self.overlay, 32);
         shrink_clear(&mut self.help, 32);
         shrink_clear(&mut self.drop, 32);
         shrink_clear(&mut self.drawn, scratch_nf);
         shrink_clear(&mut self.drawn_scale, scratch_nf);
-        shrink_clear(&mut self.seen, scratch_nf);
         shrink_clear(&mut self.inh, scratch_nf);
         shrink_clear(&mut self.inh_cold, 32);
         shrink_clear(&mut self.sticky_frame, 32);
-        shrink_clear(&mut self.moved_at, scratch_nf);
-        shrink_clear(&mut self.old, scratch_nf);
+        for v in [&mut self.seen, &mut self.moved_at, &mut self.clean, &mut self.fits, &mut self.ranged, &mut self.keep_at, &mut self.lifted_excl] {
+            shrink_clear(v, scratch_nf);
+        }
+        for v in [&mut self.old, &mut self.end] { shrink_clear(v, scratch_nf); }
+        shrink_clear(&mut self.own_at, scratch_nf);
+        shrink_clear(&mut self.open, 64);
         self.fits_stamp = None;
         self.base_cache = None;
-        shrink_clear(&mut self.end, scratch_nf);
-        shrink_clear(&mut self.clean, scratch_nf);
-        shrink_clear(&mut self.fits, scratch_nf);
-        shrink_clear(&mut self.ranged, scratch_nf);
-        shrink_clear(&mut self.own_at, scratch_nf);
-        shrink_clear(&mut self.keep_at, scratch_nf);
-        shrink_clear(&mut self.open, 64);
         self.by_id.clear();
         shrink_map(&mut self.by_id, scratch_nf);
         #[cfg(debug_assertions)]
@@ -625,7 +678,7 @@ impl state::PaintState {
         let acrylic = (self.windows_acrylic_materials as u8) << 2;
         #[cfg(not(any(test, all(target_os = "windows", feature = "windows-system-material"))))]
         let acrylic = 0;
-        (self.native_materials as u8) | ((self.wayland_blur_materials as u8) << 1) | acrylic
+        (self.native_materials as u8) | ((self.wayland_blur_materials as u8) << 1) | acrylic | ((self.native_dot_cycles as u8) << 3)
     }
 
     /// Whether the next paint has been forced fresh via `PaintKeep::off_once`.
@@ -647,35 +700,12 @@ impl state::PaintState {
         self.keep.frame_misses = 0;
     }
 
-    #[inline]
-    pub(in crate::runtime) fn clear_web_images(&mut self) {
-        self.web_images.clear();
-    }
-
-    #[inline]
-    pub(crate) fn push_web_image(&mut self, draw: crate::web_image::WebImageDraw) {
-        self.web_images.push(draw);
-    }
-
-    #[inline]
-    pub(crate) fn web_images(&self) -> &[crate::web_image::WebImageDraw] {
-        &self.web_images
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn clear_native_views(&mut self) {
-        self.native_views.clear();
-    }
-
-    #[inline]
-    pub(crate) fn push_native_view(&mut self, draw: crate::native_view::NativeViewDraw) {
-        self.native_views.push(draw);
-    }
-
-    #[inline]
-    pub(crate) fn native_views(&self) -> &[crate::native_view::NativeViewDraw] {
-        &self.native_views
-    }
+    #[inline] pub(in crate::runtime) fn clear_web_images(&mut self) { self.web_images.clear(); }
+    #[inline] pub(crate) fn push_web_image(&mut self, draw: crate::web_image::WebImageDraw) { self.web_images.push(draw); }
+    #[inline] pub(crate) fn web_images(&self) -> &[crate::web_image::WebImageDraw] { &self.web_images }
+    #[inline] pub(in crate::runtime) fn clear_native_views(&mut self) { self.native_views.clear(); }
+    #[inline] pub(crate) fn push_native_view(&mut self, draw: crate::native_view::NativeViewDraw) { self.native_views.push(draw); }
+    #[inline] pub(crate) fn native_views(&self) -> &[crate::native_view::NativeViewDraw] { &self.native_views }
 
     pub(in crate::runtime) fn note_unresolved_anchor(&mut self, path: &str, key: &str) -> bool {
         if self.unresolved_anchor_warnings.iter().any(|(p, k)| p == path && k == key) {
@@ -702,61 +732,30 @@ pub(in crate::runtime::paint) fn rest_paint_state(
 ) {
     use crate::runtime::rest::{shrink_clear, shrink_map, shrink_set, shrink_vec};
     let nf = (live_nodes.saturating_mul(2)).max(64);
-    shrink_vec(&mut ps.inh_scratch, nf);
-    shrink_vec(&mut ps.inh_cold, 32);
-    shrink_vec(&mut ps.drawn, nf);
-    shrink_vec(&mut ps.element_shaders, 16);
-    shrink_vec(&mut ps.layer_masks, 16);
-    shrink_vec(&mut ps.layer_motion_blurs, 16);
-    shrink_vec(&mut ps.row_dy, nf);
-    shrink_vec(&mut ps.row_h, nf);
-    shrink_vec(&mut ps.row_mask, nf);
+    shrink_vec(&mut ps.inh_scratch, nf); shrink_vec(&mut ps.inh_cold, 32); shrink_vec(&mut ps.drawn, nf);
+    shrink_vec(&mut ps.element_shaders, 16); shrink_vec(&mut ps.layer_masks, 16); shrink_vec(&mut ps.layer_motion_blurs, 16);
+    for v in [&mut ps.row_dy, &mut ps.row_h, &mut ps.row_mask, &mut ps.drawn_scale] { shrink_vec(v, nf); }
     ps.edge_top.retain(|id, _| tree.node_index.contains_key(id));
     shrink_map(&mut ps.edge_top, 32);
-    shrink_vec(&mut ps.drawn_scale, nf);
-    shrink_vec(&mut ps.seen, nf);
-    shrink_vec(&mut ps.turn_scratch, 16);
-    shrink_vec(&mut ps.unturned_drawn, 16);
-    shrink_vec(&mut ps.self_origin_delta, 16);
-    shrink_vec(&mut ps.offset_snap_now, 16);
-    shrink_vec(&mut ps.row_lifts, 16);
-    shrink_vec(&mut ps.layer_paint_order, 32);
-    shrink_vec(&mut ps.lifted_anchors, 16);
-    shrink_vec(&mut ps.dissolve_scratch, 32);
-    shrink_clear(&mut ps.glyph_scratch, 64);
-    shrink_clear(&mut ps.deco_scratch, 32);
-    shrink_clear(&mut ps.pill_icons_scratch, 16);
-    shrink_clear(&mut ps.pill_images_scratch, 16);
-    shrink_clear(&mut ps.bare_scratch, 16);
-    shrink_clear(&mut ps.bare_all_scratch, 16);
-    shrink_clear(&mut ps.pages_scratch, 16);
-    shrink_clear(&mut ps.quad_inst_scratch, 64);
-    shrink_clear(&mut ps.extra_carets_scratch, 8);
+    shrink_vec(&mut ps.seen, nf); shrink_vec(&mut ps.turn_scratch, 16); shrink_vec(&mut ps.unturned_drawn, 16);
+    shrink_vec(&mut ps.self_origin_delta, 16); shrink_vec(&mut ps.offset_snap_now, 16); shrink_vec(&mut ps.row_lifts, 16);
+    shrink_vec(&mut ps.layer_paint_order, 32); shrink_vec(&mut ps.lifted_anchors, 16); shrink_vec(&mut ps.dissolve_scratch, 32);
+    shrink_clear(&mut ps.glyph_scratch, 64); shrink_clear(&mut ps.deco_scratch, 32);
+    shrink_clear(&mut ps.pill_icons_scratch, 16); shrink_clear(&mut ps.pill_images_scratch, 16);
+    for v in [&mut ps.bare_scratch, &mut ps.bare_all_scratch] { shrink_clear(v, 16); }
+    shrink_clear(&mut ps.pages_scratch, 16); shrink_clear(&mut ps.quad_inst_scratch, 64); shrink_clear(&mut ps.extra_carets_scratch, 8);
     for v in [&mut ps.order_first, &mut ps.order_next, &mut ps.order_base_rank] { shrink_clear(v, 32); }
     for v in [&mut ps.order_lifted, &mut ps.order_above] { shrink_clear(v, 16); }
-    shrink_clear(&mut ps.order_ranks, 32);
-    shrink_clear(&mut ps.order_lifted_pos, 32);
-    shrink_vec(&mut ps.layer_scratch, 32);
-    shrink_vec(&mut ps.cache_live_scratch, 32);
-    shrink_vec(&mut ps.cache_check_scratch, 32);
+    shrink_clear(&mut ps.order_ranks, 32); shrink_clear(&mut ps.order_lifted_pos, 32); shrink_vec(&mut ps.layer_scratch, 32);
+    for v in [&mut ps.cache_live_scratch, &mut ps.cache_check_scratch, &mut ps.cache_inside_scratch] { shrink_vec(v, 32); }
     shrink_vec(&mut ps.cache_paint_scratch, 32);
-    shrink_vec(&mut ps.cache_inside_scratch, 32);
-    shrink_vec(&mut ps.materials, 16);
-    shrink_vec(&mut ps.web_images, 16);
-    shrink_vec(&mut ps.native_views, 16);
-    shrink_vec(&mut ps.wayland_material_blurs, 16);
+    shrink_vec(&mut ps.materials, 16); shrink_vec(&mut ps.web_images, 16); shrink_vec(&mut ps.native_views, 16); shrink_vec(&mut ps.ca_dot_candidates, 16); shrink_vec(&mut ps.host_dot_cycles, 16);
+    shrink_vec(&mut ps.wayland_material_blurs, 16); shrink_vec(&mut ps.material_fallbacks, 16); shrink_vec(&mut ps.icon_aprons, 16);
     #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
     shrink_vec(&mut ps.windows_material_draws, 16);
-    shrink_vec(&mut ps.material_fallbacks, 16);
-    if let Some(rank) = ps.paint_rank.as_mut() {
-        shrink_vec(rank, nf);
-    }
-    shrink_vec(&mut ps.icon_aprons, 16);
-    shrink_map(&mut ps.node_caches, 16);
-    shrink_map(&mut ps.text_rows, 16);
-    shrink_map(&mut ps.static_scales, 16);
-    shrink_map(&mut ps.icon_anim_clocks, 16);
-    shrink_map(&mut ps.last_anchor_targets, 16);
+    if let Some(rank) = ps.paint_rank.as_mut() { shrink_vec(rank, nf); }
+    shrink_map(&mut ps.node_caches, 16); shrink_map(&mut ps.text_rows, 16);
+    shrink_map(&mut ps.static_scales, 16); shrink_map(&mut ps.icon_anim_clocks, 16); shrink_map(&mut ps.last_anchor_targets, 16);
     ps.unresolved_anchor_warnings.retain(|(path, _)| {
         tree.path_ids.get(path.as_str()).is_some_and(|id| tree.node_index.contains_key(id))
     });
@@ -766,7 +765,9 @@ pub(in crate::runtime::paint) fn rest_paint_state(
     }
     shrink_set(&mut ps.unresolved_anchor_warnings, 16);
     ps.pixel_snap.rest(&tree.node_index);
-    ps.text_quads.rest(|id| tree.node_index.contains_key(&id));
+    ps.text_quads.rest(idle_rest, |id| {
+        tree.node_index.get(&id).is_some_and(|&i| !idle_rest || ps.seen.get(i).copied().unwrap_or(false))
+    });
     ps.gradient_glyphs.rest();
     ps.fast.rest(tree);
     ps.keep.rest(live_nodes, live_inst, idle_rest);

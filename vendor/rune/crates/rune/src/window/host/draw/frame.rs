@@ -161,7 +161,7 @@ impl FrameHost for WindowFrame<'_> {
         let app_wake_pending = self.host.app_woken.is_pending();
         if untouched && app_wake_pending { self.state.profile.set_loop_why_if_none("an app wake on its way"); }
         #[cfg(target_os = "macos")]
-        let native_blocking = macos_native_blocking(self.state.shown.is_some(), l.native.materials.requires_sync() || l.native.native_views.requires_sync());
+        let native_blocking = macos_native_blocking(self.state.shown.is_some(), l.native.materials.requires_sync() || l.native.native_views.requires_sync() || l.native.dot_cycles.requires_sync());
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         let native_blocking = l.native.materials.native();
         #[cfg(not(any(target_os = "macos", all(target_os = "windows", feature = "windows-system-material"))))]
@@ -175,7 +175,7 @@ impl FrameHost for WindowFrame<'_> {
             compositor_animating: self.host.app.compositor_animating(),
             native_blocking,
         }
-        .allowed();
+        .allowed() && !self.host.app.rt().has_active_retained_layers();
         // Only a timer woke the resting window: build the frame first, and take no drawable
         // when it draws what's on screen.
         let quiet = l.timer_frame.take_quiet() && !hidden && !live_resize && Presented::is_valid(&l.presented)
@@ -195,7 +195,7 @@ impl FrameHost for WindowFrame<'_> {
             l.set_live_resize(false);
             l.backoff_step(BackoffEvent::Lapsed);
             #[cfg(target_os = "macos")]
-            { self.host.app.rt_mut().paint.set_native_materials(l.native.materials.native()); }
+            { let nd = Self::wants_native_dot_cycles(self.state.hidden, self.host.app.rt(), self.host.trace.is_some() || self.host.args.trace.is_some()); let p = &mut self.host.app.rt_mut().paint; p.set_native_materials(l.native.materials.native()); p.set_native_dot_cycles(nd); }
             #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
             { self.host.app.rt_mut().paint.set_windows_acrylic_materials(l.native.materials.native()); }
             if self.host.frame_reports.wanted() { self.host.frame_reports.set_refresh(display_hz(l)); }
@@ -222,7 +222,7 @@ impl FrameHost for WindowFrame<'_> {
         // Acquire before latching live values so a drawable wait cannot age the input.
         l.backoff_step(BackoffEvent::Lapsed);
         #[cfg(target_os = "macos")]
-        { self.host.app.rt_mut().paint.set_native_materials(l.native.materials.native()); }
+        { let nd = Self::wants_native_dot_cycles(self.state.hidden, self.host.app.rt(), self.host.trace.is_some() || self.host.args.trace.is_some()); let p = &mut self.host.app.rt_mut().paint; p.set_native_materials(l.native.materials.native()); p.set_native_dot_cycles(nd); }
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         { self.host.app.rt_mut().paint.set_windows_acrylic_materials(l.native.materials.native()); }
         if self.host.frame_reports.wanted() { self.host.frame_reports.set_refresh(display_hz(l)); }
@@ -282,7 +282,7 @@ impl FrameHost for WindowFrame<'_> {
         let next_tick = if self.state.deferred { l.native.pacing.as_ref().map(|p| p.tick_after(now)) } else { l.next_tick(now) };
         #[cfg(not(target_os = "macos"))]
         let next_tick = l.next_tick(now);
-        self.state.looped.is_none()
+        self.state.looped.is_none() && !self.host.app.rt().has_uncomposited_retained_frame()
             && renderer.srgb_blend() == self.host.app.rt().srgb_blend()
             && l.presented.as_ref().is_some_and(|p| p.unchanged_core(self.host.app.rt(), &l.config, info.animating, next_tick))
     }
@@ -379,6 +379,7 @@ impl FrameHost for WindowFrame<'_> {
         #[cfg(target_os = "macos")]
         if let Some(l) = self.host.win.as_ref() {
             self.state.drawable = l.native.present.as_ref().and(l.native.present_log.as_ref()).and_then(|log| log.acquired());
+            self.state.transactional = l.native.materials.presents_with_transaction();
         }
         Acquire::Ready(frame)
     }
@@ -424,7 +425,7 @@ impl FrameHost for WindowFrame<'_> {
     }
 
     fn post_step_check(&mut self, info: &mut StepInfo) -> PostStepCheck {
-        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        #[cfg(not(any(target_os = "macos", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
         let _ = info;
         // frame-profile, `RUNE_MISS_LOOP_FRAMES=<n>`: every nth loop-only frame ends here as if its
         // drawable never came, after the step: what the next frame redraws (with
@@ -439,13 +440,17 @@ impl FrameHost for WindowFrame<'_> {
         #[cfg(target_os = "macos")]
         if !self.state.materials_checked {
             self.state.materials_checked = true;
-            let (draws, scale) = crate::system_material::present_draws(self.host.app.rt());
-            let (nv_draws, _) = crate::native_view::present_draws(self.host.app.rt());
-            let transparent = self.host.app.rt().transparent;
+            self.ensure_dot_cycles_for_capture(info);
+            let rt = self.host.app.rt();
+            let (draws, scale) = crate::system_material::present_draws(rt);
+            let (nv_draws, _) = crate::native_view::present_draws(rt);
+            let dc_draws = rt.paint.host_dot_cycles();
+            let transparent = rt.transparent;
             if let Some(l) = self.host.win.as_mut()
                 && l.surface.as_ref().is_some_and(|surface| {
                     l.native.materials.update_draws(transparent, draws, scale, &l.window, surface)
                         | l.native.native_views.update_draws(nv_draws, scale, &l.window, surface)
+                        | l.native.dot_cycles.update_draws(dc_draws, scale, &l.window, surface)
                 })
             {
                 return PostStepCheck::Reacquire(ReacquireReason::NativeMaterials);
@@ -562,7 +567,7 @@ impl FrameHost for WindowFrame<'_> {
                 });
             }
             crate::haptics::flush_live(self.host.app.rt_mut(), false);
-            self.host.frame_reports.skipped(crate::FrameSkip::from_missed(missed));
+            self.host.frame_reports.skipped(crate::frame::encoded::skip_from_missed(missed));
             return;
         }
         self.host.missed_frame(missed, stepped);
@@ -575,11 +580,8 @@ impl FrameHost for WindowFrame<'_> {
         let menu_scheme = self.host.effective_menu_scheme();
         let Some(l) = self.host.win.as_mut() else { return };
         #[cfg(target_os = "macos")]
-        {
-            self.state.transactional = l.native.materials.presents_with_transaction();
-            if !self.state.hidden && self.host.app.rt().has_pending_after_presented() && l.native.present.is_some()
-                && let Some(log) = l.native.present_log.as_ref() { log.set_after_presented_active(true); }
-        }
+        if !self.state.hidden && (self.host.app.rt().has_pending_after_presented() || self.host.app.rt().wants_present_feedback()) && l.native.present.is_some()
+            && let Some(log) = l.native.present_log.as_ref() { log.set_after_presented_active(true); }
         l.backoff_step(BackoffEvent::Presented);
         if self.state.hidden { l.hidden_pace.rendered(now); }
         let (update_ms, report_started) = quiet_adjusted_timing(now, crate::time::now(), self.state.quiet_step);
@@ -602,7 +604,7 @@ impl FrameHost for WindowFrame<'_> {
     }
 
     fn submit_and_present(&mut self, prepared: PreparedWindowFrame, info: &StepInfo) -> Instant {
-        submit_and_present_window(self.host, prepared, self.state.looped.as_ref(), &mut self.state.profile, &mut self.state.encoded, &mut self.state.drawable, &mut self.state.present_returned, info)
+        submit_and_present_window(self.host, prepared, self.state.looped.as_ref(), &mut self.state.profile, &mut self.state.encoded, &mut self.state.drawable, &mut self.state.present_returned, #[cfg(target_os = "macos")] self.state.transactional, info)
     }
 
     fn present_targets(&mut self) -> (Option<&mut FrameClock>, &mut RuntimeCore) {
@@ -616,7 +618,7 @@ impl FrameHost for WindowFrame<'_> {
             self.state.frame_scope.end();
             #[cfg(target_os = "windows")]
             self.host.on_resize_sync_event(crate::window::win32::resize_sync::Event::DeviceLost);
-            self.host.reset_frame_presented();
+            self.host.reset_frame_presented(); self.host.note_retained_present_device_lost();
             self.host.cancel_window_after_presented();
             let outcome = if let Some(l) = self.host.win.as_mut() {
                 #[cfg(target_os = "windows")]
@@ -665,8 +667,20 @@ impl FrameHost for WindowFrame<'_> {
         self.host.frame_reports.set_cache_counts(cache);
         let report_started = self.state.report_started.unwrap_or(now);
         let frame_seq = self.host.frame_reports.drawn_with_present(self.state.encoded, self.state.present_returned, info.presents_at, report_started, info.update_ms, self.state.urgent_admitted);
+        if crate::render::residency_tracking_enabled() && let Some((_, renderer)) = &self.host.gpu {
+            let rt = self.host.app.rt();
+            if let Some(snap) = crate::render::residency::publish_frame_residency_if_enabled(
+                renderer,
+                rt.residency_window_id(),
+                &rt.text.atlas,
+                &rt.images,
+            ) {
+                rt.set_gpu_residency(Some(snap));
+                self.host.native_handle.set_residency(Some(snap));
+            }
+        }
         self.host.app.inspect_frame();
-        let drawable = self.state.drawable;
+        let drawable = self.state.drawable; self.host.note_retained_frame_encoded(frame_seq, drawable, info.presents_at);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if !self.state.hidden && self.host.wayland && let Some(seq) = drawable {
             self.host.rearm_window_wayland_presentation(seq);
@@ -702,15 +716,15 @@ impl FrameHost for WindowFrame<'_> {
             let _ = (frame_seq, drawable_seq);
         }
         #[cfg(target_os = "macos")]
-        if self.host.after_presented.has_pending_drawable() && !self.host.frame_presented.has_pending() {
+        if (self.host.after_presented.has_pending_drawable() || self.host.app.rt().has_pending_present_confirmations()) && !self.host.frame_presented.has_pending() {
             self.host.drain_macos_after_presented_only();
         }
         #[cfg(target_os = "windows")]
-        if self.host.frame_presented.has_pending() || self.host.after_presented.has_pending_drawable() {
+        if self.host.frame_presented.has_pending() || self.host.after_presented.has_pending_drawable() || self.host.app.rt().has_pending_present_confirmations() {
             self.host.poll_dxgi_present();
         }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if self.host.frame_presented.has_pending() || self.host.after_presented.has_in_flight_wayland_presentation() {
+        if self.host.frame_presented.has_pending() || self.host.after_presented.has_in_flight_wayland_presentation() || self.host.app.rt().has_pending_present_confirmations() {
             self.host.poll_wayland_present();
         }
         let trace_drawable = if cfg!(target_os = "macos") { drawable } else { None };
@@ -728,7 +742,7 @@ impl FrameHost for WindowFrame<'_> {
             &mut l.presented,
             self.host.app.rt(),
             &l.config,
-            info.animating || window_moving,
+            info.animating || window_moving || self.host.app.rt().retained_present_animating(),
             next_tick,
             rests,
             self.host.app.compositor_draws_own(),

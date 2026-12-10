@@ -78,7 +78,7 @@ pub(super) struct OpacityPlan {
 
 #[inline]
 pub(super) fn opacity_slot_source(scene: &rune_motion::Scene, n: &Node) -> Option<OpacitySource> {
-    if n.looping.is_some() { return None; }
+    if n.looping.is_some() || n.vis.cold.get().is_some_and(|c| c.dot_cycle.is_some()) { return None; }
     let store = scene.store();
     let has_active = store.active_len() > 0;
     if !has_active && n.live.is_empty() { return None; }
@@ -256,7 +256,8 @@ impl paint_state::PaintState {
         if ot.disqualified || now_counts != ot.counts { return; }
         let mut descendants = Vec::with_capacity(ot.end.saturating_sub(ot.node + 1));
         for (j, m) in nodes.iter().enumerate().take(ot.end).skip(ot.node + 1) {
-            if m.looping.is_some() || m.vis_flags.raise() || m.above.is_some() || m.matched.is_some()
+            if m.looping.is_some() || m.vis.cold.get().is_some_and(|c| c.dot_cycle.is_some())
+                || m.vis_flags.raise() || m.above.is_some() || m.matched.is_some()
                 || self.is_lifted_anchor(j) || node_blocks_cycle(m)
             {
                 return;
@@ -488,6 +489,7 @@ impl RuntimeCore {
                 let node = &self.tree.nodes[i];
                 if let Some(lt) = node.text().and_then(|t| t.cold.live.as_ref())
                     && lt.is_dirty(node.cold.get().and_then(|c| c.live_text_seen))
+                    && !crate::runtime::selectable::freeze::has_frozen_live_node(&self.edit.selectable.frozen_texts, node)
                 {
                     return Err("a live value");
                 }
@@ -559,8 +561,8 @@ impl RuntimeCore {
                     (s.node, s.node_id)
                 };
                 let mut v_commit = None;
-                if let Some(cold) = self.tree.nodes[node_idx].cold.get_mut_if_some() {
-                    for bound in &mut cold.live {
+                if let Some(rare) = self.tree.nodes[node_idx].cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
+                    for bound in &mut rare.live {
                         if bound.property == Property::Opacity && bound.is_tween() && bound.enter.is_none() && bound.leave.is_none() {
                             let prev_seen = bound.seen;
                             let (op, act) = bound.read(&self.frame.live_clock, wall);

@@ -182,8 +182,8 @@ pub(crate) struct CommitState {
     pub(in crate::runtime) memo: crate::memo::MemoCache,
     apply_scratch: apply_scratch::ApplyScratch,
     pub(in crate::runtime) watch: crate::tooling::perf_warn::Watch,
-    /// Opt-in tooling checks. None keeps release commits free of key traversal/allocation.
-    key_warnings: Option<Vec<String>>,
+    /// Per-runtime sibling key diagnostics (duplicate keys, opt-in `--tree` warnings, strict mode).
+    pub(in crate::runtime) key_diagnostics: crate::input::key_diagnostics::KeyDiagnostics,
     /// Bounded missing/duplicate/cyclic `OverlayTarget` diagnostics from the last commit.
     portal_warnings: portal::PortalWarnings,
     pub(crate) virtuals: HashMap<String, crate::el::virtual_list::VirtualList>,
@@ -246,7 +246,7 @@ impl CommitState {
             commit_why: 0,
             last_commit_kind: None,
             watch: Default::default(),
-            key_warnings: None,
+            key_diagnostics: Default::default(),
             portal_warnings: Default::default(),
             defaults: Default::default(),
             virtuals: HashMap::default(), recent_virtuals: Default::default(),
@@ -351,6 +351,7 @@ impl CommitState {
     #[inline]
     pub(in crate::runtime) fn note_revealed(&mut self) {
         self.apply_scratch.has_revealed = true;
+        self.apply_scratch.prev_summary.invalidate();
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -372,7 +373,7 @@ impl CommitState {
     /// Syncs `rune.runtime.layout` (exact on `trim_unused`/`rest`, commit-sampled otherwise).
     #[inline]
     pub(in crate::runtime) fn sync_layout_gauge(&mut self) {
-        if procwatch::gauges_enabled() { self.layout_gauge.set(self.layout.storage_stats().total_retained_bytes); }
+        if procwatch::gauges_enabled() { self.layout_gauge.set(self.layout.storage_stats().total_retained_bytes + self.apply_scratch.estimated_bytes()); }
     }
 
     fn shrink_tables(&mut self) {
@@ -395,6 +396,7 @@ impl CommitState {
         self.resize_proportions.rest();
         shrink_set(&mut self.virtual_culled, 16);
         shrink_map(&mut self.virtual_inputs, 16);
+        self.key_diagnostics.rest();
         self.portal_warnings.rest();
         let fit_cap = (self.reuse.above_fit_styles.len().saturating_mul(2)).max(16);
         if self.reuse.above_fit_styles.capacity() > fit_cap {
@@ -430,40 +432,22 @@ impl CommitState {
     }
 
     #[inline] pub(crate) fn clear_memo(&mut self) { self.memo.clear(); self.recent_virtuals.clear(); for v in self.virtuals.values_mut() { v.clear_heights_stamp(); } }
-    #[inline] pub(in crate::runtime) fn memo_counts(&self) -> (u64, u64) { (self.memo.hits, self.memo.misses) }
+    #[inline] pub(crate) fn memo_counts(&self) -> (u64, u64) { (self.memo.hits, self.memo.misses) }
     #[inline] pub(crate) fn memo_has_pixels(&self) -> bool { self.memo.has_pixels() }
     #[inline] pub(crate) fn evict_memo_prefix(&mut self, prefix: &str) { self.memo.evict_prefix(prefix); }
     #[cfg(test)] #[inline] pub(in crate::runtime) fn memo_builds(&self) -> usize { self.memo.builds }
     #[cfg(test)] #[inline] pub(crate) fn memo_len(&self) -> usize { self.memo.len() }
     #[cfg(test)] #[inline] pub(crate) fn memo_live_len(&self) -> usize { self.memo.live_len() }
 
-    #[inline]
-    pub(crate) fn enable_key_warnings(&mut self) {
-        self.key_warnings = Some(Vec::new());
-    }
-
-    #[inline]
-    pub(crate) fn key_warnings(&self) -> Option<&[String]> {
-        self.key_warnings.as_deref()
-    }
-
-    #[inline]
-    pub(crate) fn portal_warnings(&self) -> &[String] {
-        self.portal_warnings.warnings()
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn portal_relocation_scans(&self) -> u64 {
-        self.portal_warnings.scans()
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn push_key_warning(&mut self, msg: impl FnOnce() -> String) {
-        if let Some(warnings) = self.key_warnings.as_mut() {
-            warnings.push(msg());
-        }
-    }
+    #[inline] pub(crate) fn enable_key_warnings(&mut self) { self.key_diagnostics.enable_warnings(); }
+    #[inline] pub(crate) fn key_warnings(&self) -> Option<&[String]> { self.key_diagnostics.warnings() }
+    #[inline] pub(crate) fn duplicate_keys(&self) -> &[crate::input::key_diagnostics::DuplicateKey] { self.key_diagnostics.duplicate_keys() }
+    #[inline] pub(crate) fn take_duplicate_keys(&mut self) -> Vec<crate::input::key_diagnostics::DuplicateKey> { self.key_diagnostics.take_duplicate_keys() }
+    #[inline] pub(crate) fn set_strict_keys(&mut self, strict: Option<bool>) { self.key_diagnostics.set_strict(strict); }
+    #[inline] pub(crate) fn is_strict_keys(&self) -> bool { self.key_diagnostics.is_strict() }
+    #[inline] pub(crate) fn portal_warnings(&self) -> &[String] { self.portal_warnings.warnings() }
+    #[cfg(test)] #[inline] pub(crate) fn portal_relocation_scans(&self) -> u64 { self.portal_warnings.scans() }
+    #[inline] pub(in crate::runtime) fn push_key_warning(&mut self, msg: impl FnOnce() -> String) { self.key_diagnostics.push_warning(msg); }
 
     #[cfg(test)]
     #[inline]
@@ -677,7 +661,7 @@ pub(super) struct Measurement<'a> {
     pub(super) virtual_culled: &'a mut HashSet<String>,
     pub(super) virtual_inputs: &'a mut HashMap<String, Box<InputSpec>>,
     pub(super) stats: &'a mut FrameStats,
-    pub(super) key_warnings: &'a mut Option<Vec<String>>,
+    pub(super) key_diagnostics: &'a mut crate::input::key_diagnostics::KeyDiagnostics,
     pub(super) portal_warnings: Option<&'a mut portal::PortalWarnings>,
     /// The focused element's path, so an index-built row holding it is still built.
     pub(super) focused: Option<&'a str>,
@@ -706,40 +690,11 @@ pub(super) struct Measurement<'a> {
     pub(super) layout_reads: layout_read::LayoutReads,
     pub(super) released_layouts: &'a mut Vec<Option<(NodeId, crate::text::LayoutId)>>,
     pub(super) panic: &'a mut panic_recovery::PanicRecovery,
+    pub(super) frozen_texts: Option<&'a selectable::freeze::FrozenMap>,
     pub(super) keyboard_cues: bool, pub(super) clock: f64, pub(super) live_clock: &'a Arc<()>,
 }
 
-/// Owned result of completed measurement. Scene mutation consumes this once; retries never
-/// return it. Keeping this separate from El makes unmeasured views invalid commit inputs.
-pub(super) struct Measured {
-    pub(super) kind: relayout::CommitKind,
-    pub(super) layout: LayoutEngine,
-    pub(super) nodes: Vec<Node>,
-    pub(super) reduced_motion: bool,
-    pub(super) time_scale: f32,
-    pub(super) zoom: f32,
-    pub(super) defaults: cx::ViewDefaults,
-    pub(super) titlebar: crate::titlebar::TitlebarSet,
-    pub(super) caret_read: bool,
-    pub(super) window_size_read: Option<bool>,
-    pub(super) wm_state_read: Option<bool>,
-    pub(super) primary_pointer_read: Option<bool>,
-    pub(super) edr_headroom_read: Option<bool>,
-    pub(super) app_drag_read: Option<AppDragCommitRead>,
-    pub(super) layout_reads: layout_read::LayoutReads,
-    pub(super) memo_flattened: Option<Vec<memo_reuse::PendingFlat>>,
-    pub(super) memo_reused: Vec<memo_reuse::ReusedSpan>,
-    /// The selection as the measure began, before reused `memo` subtrees left the last
-    /// commit's nodes.
-    pub(super) selection: Vec<layout_read::SelectedRange>,
-    /// Authored styles of `anchored_fit` overlays whose max-size `fit_anchored` clamped in this
-    /// pass, so a later `Relayout` restores them before re-fitting at the new viewport.
-    pub(super) above_fit_styles: Vec<(usize, CompactStyle)>,
-    /// Dirty [`RetainedRegion`](crate::RetainedRegion) builders executed when `kind == CommitKind::Retained`.
-    pub(super) retained_rebuilt: u64,
-    #[cfg(debug_assertions)]
-    pub(super) retained_snapshots: Vec<(u64, Vec<String>)>,
-}
+pub(super) use measure::{Measured, unwrapped_width};
 
 impl RuntimeCore {
     pub(super) fn commit(&mut self, app: &mut dyn AppDriver, tx: &Tx) {
@@ -767,6 +722,7 @@ impl RuntimeCore {
         self.note_drawn_rows();
         self.capture_resize_proportions(tx);
         self.commit.apply_scratch.released_layouts.clear();
+        self.edit.selectable.unfroze_dirty = false;
         self.prepare_keymap_cx();
         let mut measured = self.measure_commit(app, tx);
         // A new zoom lays the view out again at the scale and size it gives, in this commit.
@@ -791,9 +747,15 @@ impl RuntimeCore {
         }
         self.finish_resize_proportions();
         let mut focus_follow_up = self.apply(app, measured, tx) | self.sync_keymap_after_commit();
+        let mut pruned = false;
         for _ in 0..2 {
-            if !focus_follow_up { break; }
+            if !focus_follow_up {
+                self.prune_text_selection();
+                pruned = true;
+                if !self.take_unfroze_dirty() { break; }
+            }
             let follow_tx = Tx { commit: Commit::Instant, ..Tx::default() };
+            self.edit.selectable.unfroze_dirty = false;
             self.prepare_keymap_cx();
             let mut next_measured = self.measure_commit(app, &follow_tx);
             next_measured = self.settle_layout_reads(app, next_measured, &follow_tx);
@@ -805,6 +767,7 @@ impl RuntimeCore {
                 if self.kbd.focus_request.is_none() { break; }
             }
             focus_follow_up = self.apply(app, next_measured, &follow_tx) | self.sync_keymap_after_commit();
+            pruned = false;
         }
         self.resolve_caret_follow();
         self.scene.keep_flights(false);
@@ -813,7 +776,7 @@ impl RuntimeCore {
         self.track_focused_rows();
         #[cfg(debug_assertions)]
         if COMMITS.get() % 16 == 1 { self.a11y_warn_nameless(); }
-        self.prune_text_selection();
+        if !pruned { self.prune_text_selection(); }
         self.flush_pending_panic_hook(app);
         budget.end(self.commit.watch.cause);
     }
@@ -856,22 +819,4 @@ impl RuntimeCore {
             }
         }
     }
-}
-
-/// A horizontal scroll viewport's content without a width of its own, or one filling the
-/// viewport (`w_full`), takes its natural one, unwrapped, and at least the viewport's (CSS
-/// `width: max-content; min-width: 100%`). Any other width stays as set, narrower than the
-/// viewport too. The content never shrinks. The viewport lays it out as a row, where taffy
-/// measures a max-content main size unwrapped (a column measures its height wrapped at the
-/// viewport's width). With vertical scrolling too it keeps its natural height instead of
-/// stretching to the viewport's.
-pub(super) fn unwrapped_width(style: &mut CompactStyle, vertical: bool) {
-    let w = style.size().width;
-    if w.is_auto() || w == Dimension::percent(1.0) {
-        style.set_width(Dimension::max_content());
-        if style.flex_basis() == Dimension::ZERO { style.set_flex_basis(auto()); }
-        if style.min_size().width.is_auto() { style.set_min_width(percent(1.0)); }
-    }
-    style.set_flex_shrink(0.0);
-    if vertical && style.align_self().is_none() { style.set_align_self(Some(AlignSelf::FLEX_START)); }
 }

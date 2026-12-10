@@ -126,7 +126,18 @@ impl RuntimeCore {
 
     pub(in crate::runtime) fn measurement<'a>(&'a mut self, app: &'a dyn ViewDriver, committing: bool) -> (Measurement<'a>, &'a mut TextSystem) {
         let hold_windows = self.checking_live_only();
+        let summary_ok = self.commit.apply_scratch.prev_summary.matches(
+            self.tree.nodes_gen(),
+            self.commit.memo.present_len,
+            self.tree.nodes.len(),
+            self.tree.nodes.as_ptr() as usize,
+        );
         self.tree.nodes_changed();
+        if summary_ok {
+            self.commit.apply_scratch.prev_summary.advance_gen(self.tree.nodes_gen(), committing);
+        } else {
+            self.commit.apply_scratch.prev_summary.invalidate();
+        }
         let m = measurement!(self, {
             app,
             viewport: self.viewport,
@@ -170,7 +181,7 @@ impl RuntimeCore {
             virtual_culled: &mut self.commit.virtual_culled,
             virtual_inputs: &mut self.commit.virtual_inputs,
             stats: &mut self.stats,
-            key_warnings: &mut self.commit.key_warnings,
+            key_diagnostics: &mut self.commit.key_diagnostics,
             portal_warnings: committing.then_some(&mut self.commit.portal_warnings),
             focused: self.kbd.focus.path(),
             state_unchanged: std::mem::take(&mut self.commit.state_unchanged),
@@ -180,6 +191,7 @@ impl RuntimeCore {
             kept_lists: Vec::new(),
             released_layouts: &mut self.commit.apply_scratch.released_layouts,
             panic: &mut self.commit.panic,
+            frozen_texts: Some(&self.edit.selectable.frozen_texts),
         });
         (m, &mut self.text)
     }
@@ -262,17 +274,15 @@ impl Measurement<'_> {
     ) -> El {
         // Two siblings with one key would share a layout node, which Taffy panics on. Rename the
         // later ones so every build, debug or release, lays out; --tree still lists them.
+        self.key_diagnostics.begin_commit();
         let duplicates = crate::input::key_diagnostics::repair(&mut root);
-        match self.key_warnings.as_mut() {
-            Some(warnings) => *warnings = duplicates.into_iter().map(|d| d.message).collect(),
-            None => crate::input::key_diagnostics::warn_once(&duplicates),
-        }
+        self.key_diagnostics.record_duplicates(duplicates);
         self.expand_retained(&mut root, cx);
         // Index-built rows build here, so memos inside them share the view's cache. A window that
         // fits its content lays its root out at its natural height, which nothing bounds.
         let bound_w = if self.content_sizing.fits_width() { f32::INFINITY } else { self.viewport.0 };
         let bound = if self.content_sizing.fits_height() { f32::INFINITY } else { self.viewport.1 };
-        self.window_tree(&mut root, "", 0, None, tx, force_all, (bound_w, bound), false, false, false, None, false, keep_windows, false);
+        self.window_tree(&mut root, "", 0, None, tx, force_all, (bound_w, bound), false, false, false, false, false, None, false, keep_windows, false);
         // Expand any retained regions constructed lazily inside virtual rows (`O(1)` no-op otherwise).
         self.expand_retained(&mut root, cx);
         portal::relocate_portals(self, &mut root, cx, tx, force_all, (bound_w, bound), keep_windows, portal_marks);
@@ -606,6 +616,8 @@ impl Measurement<'_> {
                     live_clock: Some((self.live_clock, self.clock)),
                     lands: tx.commit.lands(),
                     missed_virtual_memo: false,
+                    frozen_texts: self.frozen_texts,
+                    frozen_applied: 0,
                 };
                 let (root_id, _) = flatten::flatten_with_buf(
                     root,
@@ -701,6 +713,56 @@ pub(in crate::runtime) struct Window {
     pad_end: f32,
     horizontal: bool,
     grid_columns: Option<(usize, f32)>,
+}
+
+/// Owned result of completed measurement. Scene mutation consumes this once; retries never
+/// return it. Keeping this separate from El makes unmeasured views invalid commit inputs.
+pub(in crate::runtime) struct Measured {
+    pub(in crate::runtime) kind: relayout::CommitKind,
+    pub(in crate::runtime) layout: LayoutEngine,
+    pub(in crate::runtime) nodes: Vec<Node>,
+    pub(in crate::runtime) reduced_motion: bool,
+    pub(in crate::runtime) time_scale: f32,
+    pub(in crate::runtime) zoom: f32,
+    pub(in crate::runtime) defaults: cx::ViewDefaults,
+    pub(in crate::runtime) titlebar: crate::titlebar::TitlebarSet,
+    pub(in crate::runtime) caret_read: bool,
+    pub(in crate::runtime) window_size_read: Option<bool>,
+    pub(in crate::runtime) wm_state_read: Option<bool>,
+    pub(in crate::runtime) primary_pointer_read: Option<bool>,
+    pub(in crate::runtime) edr_headroom_read: Option<bool>,
+    pub(in crate::runtime) app_drag_read: Option<AppDragCommitRead>,
+    pub(in crate::runtime) layout_reads: layout_read::LayoutReads,
+    pub(in crate::runtime) memo_flattened: Option<Vec<memo_reuse::PendingFlat>>,
+    pub(in crate::runtime) memo_reused: Vec<memo_reuse::ReusedSpan>,
+    /// The selection as the measure began, before reused `memo` subtrees left the last
+    /// commit's nodes.
+    pub(in crate::runtime) selection: Vec<layout_read::SelectedRange>,
+    /// Authored styles of `anchored_fit` overlays whose max-size `fit_anchored` clamped in this
+    /// pass, so a later `Relayout` restores them before re-fitting at the new viewport.
+    pub(in crate::runtime) above_fit_styles: Vec<(usize, CompactStyle)>,
+    /// Dirty [`RetainedRegion`](crate::RetainedRegion) builders executed when `kind == CommitKind::Retained`.
+    pub(in crate::runtime) retained_rebuilt: u64,
+    #[cfg(debug_assertions)]
+    pub(in crate::runtime) retained_snapshots: Vec<(u64, Vec<String>)>,
+}
+
+/// A horizontal scroll viewport's content without a width of its own, or one filling the
+/// viewport (`w_full`), takes its natural one, unwrapped, and at least the viewport's (CSS
+/// `width: max-content; min-width: 100%`). Any other width stays as set, narrower than the
+/// viewport too. The content never shrinks. The viewport lays it out as a row, where taffy
+/// measures a max-content main size unwrapped (a column measures its height wrapped at the
+/// viewport's width). With vertical scrolling too it keeps its natural height instead of
+/// stretching to the viewport's.
+pub(in crate::runtime) fn unwrapped_width(style: &mut CompactStyle, vertical: bool) {
+    let w = style.size().width;
+    if w.is_auto() || w == Dimension::percent(1.0) {
+        style.set_width(Dimension::max_content());
+        if style.flex_basis() == Dimension::ZERO { style.set_flex_basis(auto()); }
+        if style.min_size().width.is_auto() { style.set_min_width(percent(1.0)); }
+    }
+    style.set_flex_shrink(0.0);
+    if vertical && style.align_self().is_none() { style.set_align_self(Some(AlignSelf::FLEX_START)); }
 }
 
 #[cfg(test)]

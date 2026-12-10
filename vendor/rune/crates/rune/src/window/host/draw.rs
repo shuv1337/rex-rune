@@ -71,7 +71,7 @@ fn apply_missed_core(
     if !stepped { state.app.covered_wake(); }
     state.clipboard.flush_core(state.app.rt_mut());
     crate::haptics::flush_live(state.app.rt_mut(), false);
-    state.reports.skipped(crate::FrameSkip::from_missed(missed));
+    state.reports.skipped(crate::frame::encoded::skip_from_missed(missed));
     effects
 }
 
@@ -296,7 +296,7 @@ impl WindowFrame<'_> {
                     &mut self.host.meter,
                 );
                 if !l.surface_ok {
-                    self.host.meter.failed(Missed::Unconfigured);
+                    self.host.meter.failed(crate::frame::surface_stats::failure_from_missed(Missed::Unconfigured));
                     return Err(Missed::Unconfigured);
                 }
                 #[cfg(x11)]
@@ -337,6 +337,30 @@ impl WindowFrame<'_> {
     }
 
     #[cfg(target_os = "macos")]
+    fn wants_native_dot_cycles(hidden: bool, rt: &RuntimeCore, tracing: bool) -> bool {
+        !hidden
+            && !rt.has_pending_frame_captures()
+            && !rt.has_pending_subtree_captures()
+            && !tracing
+            && !rt.loop_check_on()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn ensure_dot_cycles_for_capture(&mut self, info: &mut StepInfo) {
+        let tracing = self.host.trace.is_some() || self.host.args.trace.is_some();
+        if !Self::wants_native_dot_cycles(self.state.hidden, self.host.app.rt(), tracing)
+            && !self.host.app.rt().paint.host_dot_cycles().is_empty()
+        {
+            self.host.app.rt_mut().paint.set_native_dot_cycles(false);
+            self.state.ran_loop_step = false;
+            self.state.looped = None;
+            let more = self.host.app.frame(0.0);
+            info.runtime_animating |= more;
+            info.animating |= more;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     fn frame_needs_copy_src(&self) -> bool {
         let Some(l) = self.host.win.as_ref() else { return false };
         let rt = self.host.app.rt();
@@ -353,7 +377,7 @@ impl WindowFrame<'_> {
     fn prepare_macos_acquire(&mut self) -> bool {
         if let Some(l) = self.host.win.as_mut() {
             l.restore_hidden_drawable();
-            if !self.state.hidden && self.host.app.rt().has_pending_after_presented() {
+            if !self.state.hidden && (self.host.app.rt().has_pending_after_presented() || self.host.app.rt().wants_present_feedback()) {
                 l.ensure_after_presented_hook();
             }
         }
@@ -385,7 +409,7 @@ impl WindowFrame<'_> {
             Err(error) => {
                 eprintln!("rune: could not reconfigure a Metal surface for COPY_SRC: {error}");
                 l.surface_ok = false;
-                self.host.meter.failed(Missed::Unconfigured);
+                self.host.meter.failed(crate::frame::surface_stats::failure_from_missed(Missed::Unconfigured));
                 false
             }
         }

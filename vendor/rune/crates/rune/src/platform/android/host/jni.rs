@@ -24,7 +24,7 @@ use crate::platform::android::selection::{self, Presentation};
 use crate::platform::android::{a11y, document, haptics, links, logcat, presence_jni, selection_jni};
 use crate::Key;
 
-use super::emit::dispatch;
+use super::emit::{dispatch, dispatch_with_target};
 use super::selection::step_selection;
 use super::{APP_ENTRY, HOST, Host, PENDING_SPECS, ViewBridge};
 
@@ -54,7 +54,7 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
             jni_method(c"nativeSurfaceCreated", c"(Landroid/view/Surface;IIFZ)V", native_surface_created as *const () as *mut c_void),
             jni_method(c"nativeSurfaceChanged", c"(IIF)V", native_surface_changed as *const () as *mut c_void),
             jni_method(c"nativeSurfaceDestroyed", c"()V", native_surface_destroyed as *const () as *mut c_void),
-            jni_method(c"nativeFrame", c"()V", native_frame as *const () as *mut c_void),
+            jni_method(c"nativeFrame", c"(J)V", native_frame as *const () as *mut c_void),
             jni_method(c"nativeInsets", c"(IIIIIF)V", native_insets as *const () as *mut c_void),
             jni_method(c"nativeDisplayFeatures", c"([IF)V", native_display_features as *const () as *mut c_void),
             jni_method(c"nativeDarkMode", c"(Z)V", native_dark_mode as *const () as *mut c_void),
@@ -136,6 +136,7 @@ unsafe fn build_view_bridge(env: *mut JNIEnv, view: jobject) -> Option<ViewBridg
         let update_selection_ui = get_method(c"updateSelectionUi", selection_jni::UPDATE_SELECTION_UI_SIG);
         let set_surface_translucent = get_method(c"setSurfaceTranslucent", c"(Z)V");
         let start_user_presence = get_method(c"startUserPresence", c"(JLjava/lang/String;Ljava/lang/String;Z)V");
+        let target_refresh_hz = get_method(c"targetRefreshHz", c"()F");
         if let Some(del) = (**env).DeleteLocalRef { del(env, cls); }
         if !open_url.is_null() { bridge::set_link_target(env, view, open_url); }
         if !get_clipboard.is_null() { bridge::init_clipboard(env, view, get_clipboard); }
@@ -163,6 +164,7 @@ unsafe fn build_view_bridge(env: *mut JNIEnv, view: jobject) -> Option<ViewBridg
             open_document_fd,
             update_selection_ui,
             set_surface_translucent,
+            target_refresh_hz,
         })
     }
 }
@@ -315,9 +317,13 @@ unsafe extern "system" fn native_surface_destroyed(env: *mut JNIEnv, this: jobje
     })
 }
 
-unsafe extern "system" fn native_frame(env: *mut JNIEnv, this: jobject) {
+unsafe extern "system" fn native_frame(env: *mut JNIEnv, this: jobject, lag_nanos: jlong) {
     jni_guard((), || {
-        let _ = dispatch(env, this, Event::Frame, ptr::null_mut());
+        let target = crate::platform::android::surface::frame_target_from_lag_nanos(
+            crate::time::now(),
+            lag_nanos,
+        );
+        dispatch_with_target(env, this, Event::Frame, ptr::null_mut(), target);
     })
 }
 

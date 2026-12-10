@@ -120,7 +120,7 @@ impl HostedWindow {
         }
         shared_core.set_visible(drawing);
         let typed: Box<dyn HeadlessApp> = Box::new(OverlayHeadlessApp { overlay });
-        let observability = crate::frame::stage::HostObservability::new(Default::default(), Some(&key));
+        let observability = crate::frame::stage::new_host_observability(Default::default(), Some(&key));
         Ok(HostedWindow {
             key,
             app: typed,
@@ -153,6 +153,7 @@ impl HostedWindow {
             last_down: (0.0, 0.0),
             drag_target: None,
             quit_hook_ran: false,
+            inspect: Default::default(),
         })
     }
 

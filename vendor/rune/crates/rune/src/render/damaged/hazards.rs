@@ -277,13 +277,26 @@ impl DamageState {
     /// Captures the common prefix (and, only when seeding or changed, the new `0..=last_blur`
     /// slice) against the retained frame's active `BackdropBlur` prefix.
     pub(super) fn record_armed_prefix(&mut self, instances: &[Instance]) {
+        self.record_armed_prefix_with_dirty_image(instances, None);
+    }
+
+    /// Like [`Self::record_armed_prefix`], clamping `common` at `first_dirty_image` so an in-place
+    /// `Pixels` update painted before a `BackdropBlur` never falsely exempts its `+3σ` halo.
+    pub(super) fn record_armed_prefix_with_dirty_image(
+        &mut self,
+        instances: &[Instance],
+        first_dirty_image: Option<usize>,
+    ) {
         let Ok(count) = u32::try_from(instances.len()) else {
             self.hazard_scratch.reset_armed();
             return;
         };
-        if let Some(prev) = self.retained.as_ref().filter(|k| k.current) {
+        if let Some(prev) = self.retained.as_current() {
             let has_prefix = prev.hazards.blurs.is_empty() || !prev.hazards.prefix.is_empty();
-            let common = if has_prefix { common_prefix_len(&prev.hazards.prefix, instances) } else { 0 };
+            let mut common = if has_prefix { common_prefix_len(&prev.hazards.prefix, instances) } else { 0 };
+            if let Some(img_idx) = first_dirty_image {
+                common = common.min(img_idx);
+            }
             if has_prefix && common == prev.hazards.prefix.len() {
                 self.hazard_scratch.pending_prefix.clear();
                 self.hazard_scratch.state = ArmedPrefixState::Unchanged { common, count };
@@ -470,6 +483,16 @@ pub(super) fn check_patched_slots(
 }
 
 impl Renderer {
+    /// Clamps the armed `BackdropBlur` prefix check at `first_dirty_image` so an in-place
+    /// `Pixels` update painted at or before a blur forces a whole-frame redraw when its rect
+    /// overlaps that blur's `+3σ` sample region.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn note_armed_dirty_image(&self, instances: &[Instance], first_dirty_image: Option<usize>) {
+        if first_dirty_image.is_some() {
+            super::lock(&self.damage).record_armed_prefix_with_dirty_image(instances, first_dirty_image);
+        }
+    }
+
     fn hazard_render_mode(&self, size: (u32, u32), dst_copy_src: bool) -> FrameRenderMode {
         FrameRenderMode {
             viewport_matches: self.layers.viewport == size,
@@ -586,7 +609,7 @@ impl Renderer {
         let mode = self.hazard_render_mode(size, true);
         let hint = BlurPrefix { first_changed, allow_seed_halo: false };
         let res = self.collect_blur_hazards(size, &mut curr_blurs).and_then(|()| {
-            let prev = d.retained.as_ref().filter(|k| k.current).map(|k| &k.hazards);
+            let prev = d.retained.as_current().map(|k| &k.hazards);
             check_hazards_for_rects(prev, &curr_blurs, &self.layers.hazards, rects, mode, hint)
         });
         curr_blurs.clear();
@@ -631,7 +654,7 @@ impl Renderer {
         let mode = self.hazard_render_mode(dst_size, dst_copy_src);
         let mut verified_prefix = false;
         let res = self.collect_blur_hazards(dst_size, &mut scratch.blurs).and_then(|()| {
-            let prev = d.retained.as_ref().filter(|k| k.current).map(|k| &k.hazards);
+            let prev = d.retained.as_current().map(|k| &k.hazards);
             let hint = match (prev, scratch.state) {
                 (Some(p), ArmedPrefixState::Unchanged { common, count })
                     if count == self.count && prefix_matches_blurs(&p.prefix, &scratch.blurs) =>
@@ -658,10 +681,10 @@ impl Renderer {
             check_hazards_for_rects(prev, &scratch.blurs, &self.layers.hazards, &buf[..count], mode, hint)
         });
         if res.is_ok()
-            && let Some(k) = d.retained.as_mut()
+            && let Some((k, is_current)) = d.retained.as_allocated_mut()
         {
             let keep_len = max_blur_prefix_len(&scratch.blurs);
-            if !k.current {
+            if !is_current {
                 k.hazards.replace_from(&mut scratch.blurs, &self.layers.hazards.entries, mode);
                 if verified_prefix {
                     std::mem::swap(&mut k.hazards.prefix, &mut scratch.pending_prefix);
@@ -691,3 +714,6 @@ impl Renderer {
 #[cfg(test)]
 #[path = "hazards_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "pixels_tests.rs"]
+mod pixels_tests;

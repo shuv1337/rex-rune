@@ -258,6 +258,7 @@ impl Layers {
             return;
         }
         t.cache = None;
+        t.invalidate_render_reuse();
         t.clear_page_bindings();
         self.spare.push(t);
         self.trim_spare(limit);
@@ -282,6 +283,8 @@ impl Layers {
         self.tiled.clear();
         self.spare.clear();
         self.hazards.clear();
+        self.top_scopes = Vec::new();
+        self.plan_guard = None;
         self.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -339,6 +342,7 @@ impl Renderer {
     pub(crate) fn clear_layer_cache_tags(&mut self) {
         for t in self.layers.targets.iter_mut().flatten().chain(&mut self.layers.retained) {
             t.cache = None;
+            t.invalidate_render_reuse();
         }
         let bpp = u64::from(self.layer_format().block_copy_size(None).unwrap());
         self.layers.clear_tiled_cache_tags(spare_bytes_for_bpp(bpp));
@@ -360,6 +364,8 @@ impl Renderer {
         self.layers.tiled.clear();
         self.layers.spare.clear();
         self.layers.hazards.clear();
+        self.layers.top_scopes = Vec::new();
+        self.layers.plan_guard = None;
         self.layers.pipelines.clear();
         self.layers.blend_pipelines.clear();
         self.layers.additive = None;
@@ -380,16 +386,53 @@ impl Renderer {
         self.breakers.reset_all();
     }
 
+    /// Populates `LayerSurfaces` and `BlurSurfaces` residency across monolithic targets, tiled
+    /// `El::cache` layers, retained pools, and spares without double-counting blur scratches.
+    pub(in crate::render) fn collect_layer_and_blur_residency(
+        &self,
+        layers_out: &mut super::residency::OwnerResidency,
+        blur_out: &mut super::residency::OwnerResidency,
+    ) {
+        let base_bytes = |t: &Target| super::residency::texture_logical_bytes(&t.texture)
+            .saturating_add(t.projection.size()).saturating_add(t.quad.size());
+        for (index, slot) in self.layers.targets.iter().enumerate() {
+            let Some(t) = slot else { continue };
+            let b = base_bytes(t);
+            layers_out.add_pinned(b, b, 3);
+            let cached = matches!(self.layers.planner.dispositions.get(index), Some(Disposition::Cached { .. }));
+            if let Some(s) = &t.shader {
+                if cached { layers_out.add_evictable(s.bytes(), 0, 1); } else { layers_out.add_pinned(s.bytes(), s.bytes(), 1); }
+            }
+            if let Some(bl) = &t.blur {
+                if cached { blur_out.add_evictable(bl.bytes(), 0, bl.allocations()); } else { blur_out.add_pinned(bl.bytes(), bl.bytes(), bl.allocations()); }
+            }
+        }
+        for t in self.layers.tiled.active.iter().flat_map(|al| al.tiles.iter().map(|tile| &tile.target)) {
+            let b = base_bytes(t);
+            layers_out.add_pinned(b, b, 3);
+            if let Some(s) = &t.shader { layers_out.add_evictable(s.bytes(), 0, 1); }
+            if let Some(bl) = &t.blur { blur_out.add_evictable(bl.bytes(), 0, bl.allocations()); }
+        }
+        let mut add_evictable = |t: &Target, used_base: bool| {
+            let b = base_bytes(t);
+            layers_out.add_evictable(b, if used_base { b } else { 0 }, 3);
+            if let Some(s) = &t.shader { layers_out.add_evictable(s.bytes(), 0, 1); }
+            if let Some(bl) = &t.blur { blur_out.add_evictable(bl.bytes(), 0, bl.allocations()); }
+        };
+        for t in self.layers.retained.iter().chain(self.layers.tiled.retained.iter().map(|rt| &rt.target)) {
+            add_evictable(t, true);
+        }
+        for t in &self.layers.spare { add_evictable(t, false); }
+    }
+
     /// With `alloc-sites` (a measuring build), the heap dump's `rune-gpu` section lists what this
-    /// renderer's pools hold after its latest frame or rest, as `<pool> <count> <bytes>`.
+    /// renderer's pools hold after its latest frame or rest, as `<pool> <count> <bytes>` followed
+    /// by the structured per-owner residency breakdown.
     #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
     pub(in crate::render) fn report_pools(&self) {
         static POOLS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
         static ONCE: std::sync::Once = std::sync::Once::new();
-        fn texture_bytes(t: &wgpu::Texture) -> u64 {
-            let block = u64::from(t.format().block_copy_size(None).unwrap_or(4));
-            (0..t.mip_level_count()).map(|m| u64::from((t.width() >> m).max(1)) * u64::from((t.height() >> m).max(1)) * block).sum()
-        }
+        let texture_bytes = super::residency::texture_logical_bytes;
         let pool = |name: &str, ts: &mut dyn Iterator<Item = u64>| {
             let (n, bytes) = ts.fold((0, 0), |(n, b), x| (n + 1, b + x));
             format!("{name} {n} {bytes}\n")
@@ -403,6 +446,7 @@ impl Renderer {
             pool("backdrops", &mut self.backdrops.iter().map(|b| texture_bytes(&b.texture))),
             pool("glyph-atlas", &mut std::iter::once(&self.atlas).chain(self.atlas_pages.iter().map(|p| &p.0)).map(texture_bytes)),
             pool("image-pages", &mut self.images.iter().flatten().map(|p| texture_bytes(&p.0))),
+            self.format_residency_pools(),
         ].concat();
         *POOLS.lock().unwrap_or_else(|e| e.into_inner()) = out;
         ONCE.call_once(|| procwatch::alloc::sites::contribute("rune-gpu", || POOLS.lock().unwrap_or_else(|e| e.into_inner()).clone()));
@@ -583,6 +627,7 @@ impl Renderer {
         } else {
             self.prune_images(images);
             self.uploads.shrink_idle();
+            self.clear_damage_loop_units();
         }
         self.drop_cached_hit_scratches();
         // The backdrop copies and the blur pyramid: out of sight, or when the last frame read
@@ -603,9 +648,23 @@ impl Renderer {
         self.report_pools();
     }
 
+    /// Releases `wgpu-hal`'s internal DX12 HLSL/blob `shader_cache` on Windows so compiled
+    /// HLSL source strings and `ID3DBlob`/`IDxcBlob` COM buffers do not stay pinned at rest.
+    /// Already-compiled `ID3D12PipelineState` objects remain valid.
+    #[cfg(target_os = "windows")]
+    #[allow(unsafe_code)]
+    pub(crate) fn clear_dx12_shader_cache(device: &wgpu::Device) -> usize {
+        // SAFETY: borrows the live DX12 HAL device for the duration of this call only;
+        // `clear_shader_cache` swaps out its mutex-guarded map and drops COM blobs outside the lock
+        // without invalidating `wgpu`'s device state, pipelines, or ownership invariants.
+        unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }
+            .map_or(0, |hal| hal.clear_shader_cache())
+    }
+
     /// Drops retained `wgpu::ShaderModule` handles on this renderer and its device pipeline cache
     /// (so one window resting releases device-cached shader modules while keeping all compiled
     /// `RenderPipeline`s and layouts warm; any uncached pipeline recreates its module lazily).
+    /// On Windows DX12, also clears `wgpu-hal`'s internal `shader_cache` via the attached GPU.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn drop_shader_modules(&mut self) {
         self.shader = None;
@@ -614,6 +673,10 @@ impl Renderer {
         }
         if let Some(cache) = self.pipeline_cache.as_ref().and_then(std::sync::Weak::upgrade) {
             cache.drop_shader_modules();
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(handle) = self.gpu_handle() {
+            handle.with(|device, _| Self::clear_dx12_shader_cache(device));
         }
     }
 
@@ -702,7 +765,7 @@ impl Renderer {
             let Some(t) = t else { continue };
             stats.targets += 1;
             stats.bytes += Self::target_bytes(t);
-            if matches!(self.layers.planner.dispositions.get(index), Some(Disposition::Render { .. })) {
+            if matches!(self.layers.planner.dispositions.get(index), Some(Disposition::Render { .. })) && !t.skip_render {
                 stats.extra_passes += 1
                     + usize::from(t.shader.as_ref().is_some_and(element_shader::Scratch::active))
                     + t.blur.as_ref().map_or(0, layer_blur::Scratch::passes);

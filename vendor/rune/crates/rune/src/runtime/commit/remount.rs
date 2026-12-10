@@ -28,7 +28,7 @@ fn build_indexed_row(
     path: &str,
     key: &str,
     i: usize,
-    key_warnings: &mut Option<Vec<String>>,
+    key_diagnostics: &mut crate::input::key_diagnostics::KeyDiagnostics,
 ) -> El {
     let tag = crate::memo::virtual_row_tag(path, key);
     let mut row = crate::memo::in_virtual_row(tag, || rows.build_row(state, i)).key(key.to_owned());
@@ -36,16 +36,14 @@ fn build_indexed_row(
         return row;
     }
     let duplicates = crate::input::key_diagnostics::repair_at(&mut row, &format!("{path}/{key}"));
-    match key_warnings.as_mut() {
-        Some(out) => out.extend(duplicates.into_iter().map(|d| d.message)),
-        None => crate::input::key_diagnostics::warn_once(&duplicates),
-    }
+    key_diagnostics.record_duplicates(duplicates);
     row
 }
 
 impl Measurement<'_> {
     pub(in crate::runtime) fn remount_virtuals(mut self, text: &mut TextSystem) -> RemountOutcome {
         self.virtual_culled.clear();
+        self.key_diagnostics.begin_commit();
 
         let mut ordered_virtuals: Vec<(usize, String)> = Vec::with_capacity(self.virtuals.len());
         let mut skipped_virtuals: Vec<String> = Vec::new();
@@ -134,6 +132,8 @@ impl Measurement<'_> {
             let list_group = v.selection.scope.group_path.clone();
             let inert = v.selection.scope.inert;
             let selection_off = v.selection.scope.selection_off;
+            let freeze_while_selected = v.selection.scope.freeze_while_selected;
+            let in_secure = v.selection.scope.in_secure;
             // Cleared in place: a later plan that falls back keeps this list's buffers too.
             v.selection.pins.clear_texts();
             let rows = v.selection.pins.source().and_then(|s| s.rebuild())
@@ -182,6 +182,8 @@ impl Measurement<'_> {
                 list_group,
                 inert,
                 selection_off,
+                freeze_while_selected,
+                in_secure,
                 quiet: Vec::new(),
                 built_rows: Vec::new(),
                 keep_flat,
@@ -216,7 +218,7 @@ impl Measurement<'_> {
                     self.path_ids,
                     self.node_index,
                     self.focused,
-                    self.key_warnings,
+                    self.key_diagnostics,
                     self.virtual_culled,
                     |path| eligible_items.contains(path),
                 );
@@ -369,9 +371,10 @@ impl Measurement<'_> {
                 Plan::List(plan) => {
                     let v = self.virtuals.get_mut(&plan.path).unwrap();
                     if let Some(i) = plan.focused {
-                        let row = build_indexed_row(&plan.rows, state, &plan.path, &v.keys[i], i, self.key_warnings);
+                        let row = build_indexed_row(&plan.rows, state, &plan.path, &v.keys[i], i, self.key_diagnostics);
                         measure::collect_virtual_inputs(&row, &plan.path, i, plan.inert, self.virtual_inputs);
                         if plan.pinned.contains(&i) {
+                            let before = v.selection.pins.texts().len();
                             selectable::virtual_selection::collect_row_into_pins(
                                 &mut v.selection.pins,
                                 &row,
@@ -382,13 +385,17 @@ impl Measurement<'_> {
                                 plan.inert,
                                 plan.selection_off,
                             );
+                            if let Some(fm) = self.frozen_texts && let Some((texts, _)) = v.selection.pins.text_buffers() {
+                                selectable::freeze::apply_frozen_offscreen(&row, &plan.path, &v.keys[i], plan.freeze_while_selected, plan.in_secure, fm, &mut texts[before..]);
+                            }
                         }
                     }
                     for &i in &plan.pinned {
                         if Some(i) == plan.focused {
                             continue;
                         }
-                        let row = build_indexed_row(&plan.rows, state, &plan.path, &v.keys[i], i, self.key_warnings);
+                        let row = build_indexed_row(&plan.rows, state, &plan.path, &v.keys[i], i, self.key_diagnostics);
+                        let before = v.selection.pins.texts().len();
                         selectable::virtual_selection::collect_row_into_pins(
                             &mut v.selection.pins,
                             &row,
@@ -399,6 +406,9 @@ impl Measurement<'_> {
                             plan.inert,
                             plan.selection_off,
                         );
+                        if let Some(fm) = self.frozen_texts && let Some((texts, _)) = v.selection.pins.text_buffers() {
+                            selectable::freeze::apply_frozen_offscreen(&row, &plan.path, &v.keys[i], plan.freeze_while_selected, plan.in_secure, fm, &mut texts[before..]);
+                        }
                     }
                     let mounted_iter = plan.mounted_indices();
                     for (pos, row_i) in mounted_iter.enumerate() {
@@ -408,7 +418,7 @@ impl Measurement<'_> {
                             v.check_append_row_key(&plan.path, row_i, self.commits, |i| (plan.rows.key)(state, i));
                             let p_before = crate::el::portal::portal_gen();
                             let t_before = crate::el::portal::overlay_target_gen();
-                            let mut row = build_indexed_row(&plan.rows, state, &plan.path, key, row_i, self.key_warnings);
+                            let mut row = build_indexed_row(&plan.rows, state, &plan.path, key, row_i, self.key_diagnostics);
                             if row.flags.has(crate::el::ElFlags::HAS_VIRTUAL)
                                 || ((crate::el::portal::portal_gen() != p_before
                                     || crate::el::portal::overlay_target_gen() != t_before)
@@ -431,7 +441,7 @@ impl Measurement<'_> {
                         if !plan.mounted_items.contains_key(key) {
                             let p_before = crate::el::portal::portal_gen();
                             let t_before = crate::el::portal::overlay_target_gen();
-                            let item = virtual_items::build_item_el(&*plan.source, &plan.path, key, self.key_warnings);
+                            let item = virtual_items::build_item_el(&*plan.source, &plan.path, key, self.key_diagnostics);
                             if item.flags.has(crate::el::ElFlags::HAS_VIRTUAL)
                                 || ((crate::el::portal::portal_gen() != p_before
                                     || crate::el::portal::overlay_target_gen() != t_before)
@@ -525,6 +535,7 @@ impl Measurement<'_> {
             path_ids: self.path_ids,
             next_id: self.next_id,
             foreground: self.defaults.foreground,
+            frozen_texts: self.frozen_texts,
             scale,
             virtuals: self.virtuals,
             on_spine: &on_spine,

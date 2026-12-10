@@ -224,9 +224,9 @@ impl timer_wake::FrameState {
     ) {
         for &i in live {
             if let Some(node) = nodes.get_mut(i)
-                && let Some(cold) = node.cold.get_mut_if_some()
+                && let Some(rare) = node.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
             {
-                for bound in &mut cold.live { bound.attach(&self.live_clock, clock); }
+                for bound in &mut rare.live { bound.attach(&self.live_clock, clock); }
             }
         }
         if live.is_empty() && !has_live_pixels && self.live_subscriptions.is_empty() {
@@ -281,11 +281,15 @@ impl timer_wake::FrameState {
     }
 
     /// Latches live text and bindings on nodes `live` (`NodeLists::live`) of `nodes`.
+    /// Only `nodes[..present_len]` are mounted in `taffy`; retired exiting nodes at
+    /// `i >= present_len` keep updating their text in place without touching `taffy`.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn latch_live(
         &mut self,
         nodes: &mut [Node],
+        present_len: usize,
         live: &[usize],
+        frozen_texts: &crate::runtime::selectable::freeze::FrozenMap,
         scene: &mut Scene,
         text: &mut TextSystem,
         taffy: &mut LayoutEngine,
@@ -293,35 +297,56 @@ impl timer_wake::FrameState {
         clock: f64,
         pending: bool,
     ) -> bool {
+        self.last_latch_mutated = false;
         if !self.live.latch_begin(pending, !self.live_subscriptions.is_empty()) { return false; }
         let mut active = false;
+        let mut mutated = false;
         let mut text_changed = false;
+        let mut inline_placed = false;
+        let present_len = present_len.min(nodes.len());
         let exiting_any = !scene.exiting().is_empty();
         for &i in live {
+            if i >= nodes.len() {
+                continue;
+            }
+            let is_present = i < present_len;
             let mut layout_text_in_place = false;
             let mut deferred_reflow = false;
             let mut node_text_changed = false;
             let mut has_inline_boxes = false;
-            // Only a node that may reflow reads its layout slot: a plain live text node's slot can
-            // be one the layout store has since compacted away.
-            let may_reflow = nodes[i].text_node.as_deref().is_some_and(|tn| tn.spec.cold.live_reflow)
-                && scene.contains(nodes[i].id)
-                && !(exiting_any && matches!(scene.phase(nodes[i].id), Some(PresencePhase::Exiting { .. })));
-            let is_fixed_box = may_reflow && fixed_taffy_box(taffy, nodes, i);
+            let (can_reflow, is_fixed_box) = {
+                let node = &nodes[i];
+                let dirty_reflow = is_present
+                    && node.text_node.as_deref().is_some_and(|tn| {
+                        tn.spec.cold.live_reflow
+                            && tn.spec.cold.live.as_ref().is_some_and(|live| {
+                                live.is_dirty(node.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.live_text_seen))
+                            })
+                    })
+                    && scene.contains(node.id)
+                    && !(exiting_any && matches!(scene.phase(node.id), Some(PresencePhase::Exiting { .. })))
+                    && taffy.mounted_node_index(node.id.0) == Some(i);
+                (dirty_reflow, dirty_reflow && fixed_taffy_box(taffy, &nodes[..present_len], i))
+            };
             {
                 let node = &mut nodes[i];
-                if let Some(tn) = node.text_node.as_deref_mut()
+                let live_dirty = node.text_node.as_deref().is_some_and(|tn| {
+                    tn.spec.cold.live.as_ref().is_some_and(|live| {
+                        live.is_dirty(node.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.live_text_seen))
+                    })
+                });
+                if live_dirty
+                    && !crate::runtime::selectable::freeze::suppress_frozen_live_node(frozen_texts, node)
+                    && let Some(tn) = node.text_node.as_deref_mut()
                     && let Some(live) = tn.spec.cold.live.clone()
                 {
                     let spec = &mut tn.spec;
                     let cold = &mut *node.cold;
-                    let seen = &mut cold.live_text_seen;
+                    let rare = &mut *cold.rare;
+                    let seen = &mut rare.live_text_seen;
                     if let Some((live_text, instant)) = live.read_mode(seen) {
-                        let can_reflow = spec.cold.live_reflow
-                            && scene.contains(node.id)
-                            && !(exiting_any && matches!(scene.phase(node.id), Some(PresencePhase::Exiting { .. })));
                         if spec.source_text() != &*live_text {
-                            if !spec.cold.live_reflow && cold.live_placeholder.is_none() {
+                            if !spec.cold.live_reflow && rare.live_placeholder.is_none() {
                                 let (single_line_size, single_line_baseline) = (!spec.wrap && cold.elided.is_none())
                                     .then(|| {
                                         let TextLayout::Single(l) = tn.layout.as_ref()? else { return None };
@@ -337,7 +362,7 @@ impl timer_wake::FrameState {
                                     })
                                     .flatten()
                                     .unwrap_or((None, None));
-                                cold.live_placeholder = Some(Box::new(crate::runtime::types::LivePlaceholder {
+                                rare.live_placeholder = Some(Box::new(crate::runtime::types::LivePlaceholder {
                                     content: spec.content.clone(),
                                     shape: spec.shape(),
                                     inline_boxes: spec.cold.inline_boxes.clone(),
@@ -359,10 +384,10 @@ impl timer_wake::FrameState {
                                 let tabular_ok = spec.cold.text_indent == 0.0 && spec.cold.hanging_indent.is_none() && spec.cold.line_layouts.is_empty()
                                     && spec.dir() != crate::text::TextDir::Fixed(crate::el::Flow::Rtl);
                                 if tabular_ok {
-                                    let layout = text.layout_live_tabular_into(&spec.content, spec.style, scale, &mut cold.tabular_layout);
+                                    let layout = text.layout_live_tabular_into(&spec.content, spec.style, scale, &mut rare.tabular_layout);
                                     tn.layout = Some(TextLayout::Single(layout));
                                 } else {
-                                    cold.tabular_layout = None;
+                                    rare.tabular_layout = None;
                                     tn.layout = Some(TextLayout::Single(text.layout_live(&spec.content, spec.style, scale)));
                                 }
                                 tn.epoch = text.text_epoch();
@@ -384,7 +409,7 @@ impl timer_wake::FrameState {
                                 }
                             } else if can_reflow && !is_fixed_box {
                                 // Defer re-wrapping/elision until after Taffy assigns the new box width.
-                                cold.tabular_layout = None;
+                                rare.tabular_layout = None;
                                 cold.elided = None;
                                 node.set_text_layout(None);
                                 deferred_reflow = true;
@@ -394,7 +419,7 @@ impl timer_wake::FrameState {
                                     snap_only: false,
                                 });
                             } else {
-                                cold.tabular_layout = None;
+                                rare.tabular_layout = None;
                                 layout_text_in_place = true;
                             }
                         } else if can_reflow && instant && scene.store().running() {
@@ -407,6 +432,7 @@ impl timer_wake::FrameState {
                     }
                 }
                 if node_text_changed {
+                    mutated = true;
                     node.epoch = crate::runtime::paint_keep::next_epoch();
                     if !node.is_secure() && scene.contains(node.id) {
                         text_changed = true;
@@ -416,14 +442,29 @@ impl timer_wake::FrameState {
                     super::super::commit::relayout::lay_out_live_text_in_place(text, node, scale);
                 }
             }
-            if node_text_changed && has_inline_boxes && !deferred_reflow {
-                super::super::commit::inline::place_inline_children_live(taffy, text, nodes, scene, i, scale);
+            if node_text_changed
+                && has_inline_boxes
+                && !deferred_reflow
+                && is_present
+                && taffy.mounted_node_index(nodes[i].id.0) == Some(i)
+            {
+                super::super::commit::inline::place_inline_children_live(
+                    taffy,
+                    text,
+                    &mut nodes[..present_len],
+                    scene,
+                    i,
+                    scale,
+                );
+                inline_placed = true;
             }
             let node = &mut nodes[i];
             let Some(cold) = node.cold.get_mut_if_some() else { continue };
-            for bound in &mut cold.live {
+            let Some(rare) = cold.rare.get_mut_if_some() else { continue };
+            for bound in &mut rare.live {
                 let (op, active_now) = bound.read(&self.live_clock, clock);
                 active |= active_now;
+                mutated |= active_now || op.is_some();
                 let Some(op) = op else { continue };
                 let (enter, leave) = (bound.enter, bound.leave);
                 use crate::live::{LatchOp, LiveValue, Property};
@@ -621,6 +662,10 @@ impl timer_wake::FrameState {
         if text_changed {
             self.live_text_gen = self.live_text_gen.wrapping_add(1);
         }
+        if inline_placed {
+            self.live_layout_gen = self.live_layout_gen.wrapping_add(1);
+        }
+        self.last_latch_mutated = mutated || !self.live_text_reflows.is_empty();
         self.live.latch_end(active)
     }
 }
@@ -644,7 +689,8 @@ fn single_line_metrics(
 /// so changing its text cannot alter Taffy geometry or sibling positions.
 #[inline]
 fn fixed_taffy_box(taffy: &LayoutEngine, nodes: &[Node], i: usize) -> bool {
-    let st = taffy.style(nodes[i].taffy);
+    let Some(node) = nodes.get(i) else { return false };
+    let Some(st) = taffy.mounted_style(node.id.0, node.taffy) else { return false };
     let sz = st.size();
     if !super::super::commit::live_size::is_fixed_length(sz.width)
         || !super::super::commit::live_size::is_fixed_length(sz.height)
@@ -653,9 +699,14 @@ fn fixed_taffy_box(taffy: &LayoutEngine, nodes: &[Node], i: usize) -> bool {
     {
         return false;
     }
-    nodes[i]
-        .parent()
-        .is_none_or(|p| taffy::style::FlexboxContainerStyle::align_items(taffy.style(nodes[p].taffy)) != taffy::style::AlignItems::BASELINE)
+    node.parent().is_none_or(|p| {
+        nodes
+            .get(p)
+            .and_then(|pn| taffy.mounted_style(pn.id.0, pn.taffy))
+            .is_some_and(|pst| {
+                taffy::style::FlexboxContainerStyle::align_items(pst) != taffy::style::AlignItems::BASELINE
+            })
+    })
 }
 
 impl RuntimeCore {
@@ -731,7 +782,8 @@ impl RuntimeCore {
     #[inline]
     pub(in crate::runtime) fn latch_live(&mut self, pending: bool) -> bool {
         let lists = self.node_lists();
-        self.frame.latch_live(&mut self.tree.nodes, &lists.live, &mut self.scene, &mut self.text, &mut self.commit.layout, self.env.scale, self.clock, pending)
+        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
+        self.frame.latch_live(&mut self.tree.nodes, present_len, &lists.live, &self.edit.selectable.frozen_texts, &mut self.scene, &mut self.text, &mut self.commit.layout, self.env.scale, self.clock, pending)
     }
 }
 

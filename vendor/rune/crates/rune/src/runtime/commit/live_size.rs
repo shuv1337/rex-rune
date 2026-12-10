@@ -78,9 +78,13 @@ impl RuntimeCore {
             return LiveSizeResult::default();
         }
         let lists = self.node_lists();
+        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let mut any_running = false;
         let store = self.scene.store();
         for &i in &lists.live {
+            if i >= present_len {
+                continue;
+            }
             let Some(n) = self.tree.nodes.get(i) else { continue };
             let Some(cold) = n.cold.get() else { continue };
             for b in &cold.live {
@@ -112,21 +116,32 @@ impl RuntimeCore {
     #[cfg(debug_assertions)]
     pub(in crate::runtime) fn sync_live_sizes_for_check(&mut self, app: &dyn ViewDriver) -> bool {
         let lists = self.node_lists();
+        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let clock = self.clock;
         for &i in &lists.live {
-            let Some(n) = self.tree.nodes.get_mut(i) else { continue };
-            if let Some(tn) = n.text_node.as_deref_mut()
+            if i >= present_len {
+                continue;
+            }
+            let Some(id) = self.tree.nodes.get(i).map(|n| n.id) else { continue };
+            if !self.scene.contains(id) || self.is_exiting(id) {
+                continue;
+            }
+            let n = &mut self.tree.nodes[i];
+            if !crate::runtime::selectable::freeze::has_frozen_live_node(&self.edit.selectable.frozen_texts, n)
+                && let Some(tn) = n.text_node.as_deref_mut()
                 && tn.spec.cold.live_reflow
                 && let Some(live) = tn.spec.cold.live.clone()
-                && live.is_dirty(n.cold.get().and_then(|c| c.live_text_seen))
-                && let Some((cur, _)) = live.read_mode(&mut n.cold.live_text_seen)
+                && live.is_dirty(n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.live_text_seen))
+                && let Some((cur, _)) = live.read_mode(&mut n.cold.rare_mut().live_text_seen)
                 && tn.spec.source_text() != &*cur
             {
                 tn.spec.replace_content(cur.to_string());
                 tn.spec.remap_inline_boxes_for_live();
                 tn.spec.apply_case();
                 let cold = &mut *n.cold;
-                cold.tabular_layout = None;
+                if let Some(rare) = cold.rare.get_mut_if_some() {
+                    rare.tabular_layout = None;
+                }
                 cold.elided = None;
                 tn.layout = None;
                 self.frame.live_text_reflows.push(LiveTextReflow {
@@ -171,7 +186,11 @@ impl RuntimeCore {
                 continue;
             }
             let n = &self.tree.nodes[idx];
-            if n.id != patch.id || !self.scene.contains(n.id) || self.is_exiting(n.id) {
+            if n.id != patch.id
+                || !self.scene.contains(n.id)
+                || self.is_exiting(n.id)
+                || self.commit.layout.mounted_node_index(n.id.0) != Some(idx)
+            {
                 continue;
             }
             let dim = length(patch.value);
@@ -195,6 +214,7 @@ impl RuntimeCore {
                         && self.tree.nodes[idx].id == r.id
                         && self.scene.contains(r.id)
                         && !self.is_exiting(r.id)
+                        && self.commit.layout.mounted_node_index(r.id.0) == Some(idx)
                 })
         });
         if !would_dirty && !has_live_reflow {
@@ -289,7 +309,11 @@ impl RuntimeCore {
                 continue;
             }
             let n = &self.tree.nodes[idx];
-            if n.id != patch.id || !self.scene.contains(n.id) || self.is_exiting(n.id) {
+            if n.id != patch.id
+                || !self.scene.contains(n.id)
+                || self.is_exiting(n.id)
+                || self.commit.layout.mounted_node_index(n.id.0) != Some(idx)
+            {
                 continue;
             }
             let dim = length(patch.value);
@@ -320,7 +344,11 @@ impl RuntimeCore {
                 continue;
             }
             let n = &self.tree.nodes[idx];
-            if n.id != r.id || !self.scene.contains(n.id) || self.is_exiting(n.id) {
+            if n.id != r.id
+                || !self.scene.contains(n.id)
+                || self.is_exiting(n.id)
+                || self.commit.layout.mounted_node_index(r.id.0) != Some(idx)
+            {
                 continue;
             }
             reflow::mark_dirty_up_to(&mut self.commit.layout, &self.tree.nodes[..present_len], idx, 0);
@@ -731,7 +759,7 @@ impl RuntimeCore {
             virtual_culled: &mut self.commit.virtual_culled,
             virtual_inputs: &mut self.commit.virtual_inputs,
             stats: &mut self.stats,
-            key_warnings: &mut self.commit.key_warnings,
+            key_diagnostics: &mut self.commit.key_diagnostics,
             portal_warnings: None,
             focused: self.kbd.focus.path(),
             state_unchanged: true,
@@ -741,6 +769,7 @@ impl RuntimeCore {
             kept_lists: Vec::new(),
             released_layouts: &mut self.commit.apply_scratch.released_layouts,
             panic: &mut self.commit.panic,
+            frozen_texts: None,
         }
     }
 }

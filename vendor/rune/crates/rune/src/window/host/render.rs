@@ -236,6 +236,7 @@ pub(super) fn prepare_window_render(
     info: &mut StepInfo,
 ) -> RenderPrep<PreparedWindowFrame> {
     let _upload = StageGuard::enter(FrameStage::Upload);
+    host.sync_retained_present_before_render();
     let (Some(l), Some((gpu, renderer))) = (host.win.as_mut(), host.gpu.as_mut()) else {
         unreachable!("window and gpu live across frame");
     };
@@ -250,8 +251,8 @@ pub(super) fn prepare_window_render(
     if corners > 0. {
         crate::window::surface::corners::prepare(&mut l.corners, &gpu.device, &gpu.queue, size, target_format, corners);
     }
-    // An image's pixels changed where its instances didn't: the whole frame draws (`damage`).
-    let images_changed = host.app.rt().images.pages.iter().any(|p| p.dirty.is_some());
+    // Pending image atlas writes: in-place slot updates route to partial damage; full-page uploads draw whole.
+    let dirty_images = host.app.rt().images.dirty_images();
     {
         let rt = host.app.rt_mut();
         #[cfg(target_os = "windows")]
@@ -287,7 +288,7 @@ pub(super) fn prepare_window_render(
         let copy_dst = crate::render::damage_restore_via_copy(l.config.usage, gpu.backend());
         let whole = if l.alpha.is_some() {
             Some("alpha")
-        } else if images_changed {
+        } else if dirty_images.is_whole() {
             Some("image")
         } else if host.app.compositor_draws_own() && !host.app.compositor_partial_frames() {
             Some("compositor")
@@ -306,7 +307,7 @@ pub(super) fn prepare_window_render(
             Ok(()) => true,
             Err(why) => { profile.set_loop_why(why); false }
         });
-        let armed = looped.map(Vec::as_slice).filter(|_| whole.is_none() && loop_ok).and_then(|p| {
+        let armed = looped.map(Vec::as_slice).filter(|_| whole.is_none() && loop_ok && dirty_images.is_none()).and_then(|p| {
             match renderer.arm_loop(&gpu.device, &gpu.queue, rt.paint_count(), &rt.instances, p, rt.clear_color(), size, l.config.format, copy_dst) {
                 Ok(rects) => Some(rects),
                 Err(why) => { profile.set_loop_why(why); None }
@@ -315,10 +316,12 @@ pub(super) fn prepare_window_render(
         if let Some(present) = armed {
             (Some(present), None)
         } else {
-            match l.damage.plan(renderer.last_instances(), &rt.instances, size, rt.clear_color(), swap, atlas, whole.is_none()) {
+            let planned = l.damage.plan_with_images(renderer.last_instances(), &rt.instances, size, rt.clear_color(), swap, atlas, whole.is_none(), dirty_images.as_rects());
+            match planned.plan {
                 damage::Plan::All(why) => { let r = whole.unwrap_or(why); profile.set_whole_why(r); (None, Some(r)) }
                 damage::Plan::Part { draw, present } => {
                     renderer.arm_damage_culled(&gpu.device, &gpu.queue, &rt.instances, &draw, rt.clear_color(), size, l.config.format, copy_dst);
+                    renderer.note_armed_dirty_image(&rt.instances, planned.first_dirty_image);
                     (Some(present), None)
                 }
             }
@@ -414,7 +417,7 @@ pub(super) fn submit_and_present_window(
     encoded: &mut Option<Instant>,
     drawable: &mut Option<u64>,
     present_returned: &mut Option<Instant>,
-    info: &StepInfo,
+    #[cfg(target_os = "macos")] transactional: bool, info: &StepInfo,
 ) -> Instant {
     // macOS: the first frame of a window already on screen is taken as finished when it is
     // presented. The GPU takes 9,000 to 18,000 µs over it (an M4's, by the command buffer's own
@@ -500,10 +503,12 @@ pub(super) fn submit_and_present_window(
     l.window.pre_present_notify();
     #[cfg(target_os = "macos")]
     {
-        let (draws, scale) = crate::system_material::present_draws(host.app.rt());
-        let (nv_draws, _) = crate::native_view::present_draws(host.app.rt());
+        let rt = host.app.rt();
+        let (draws, scale) = crate::system_material::present_draws(rt);
+        let (nv_draws, _) = crate::native_view::present_draws(rt);
+        let (dc_draws, rt_clock) = (rt.paint.host_dot_cycles(), rt.clock);
         let native = &mut l.native;
-        native.native_views.present(nv_draws, scale, || native.materials.present(draws, scale, || gpu.queue.present(frame)));
+        native.dot_cycles.present(dc_draws, scale, rt_clock, || native.native_views.present(nv_draws, scale, || native.materials.present(draws, scale, || gpu.queue.present(frame))));
     }
     #[cfg(target_os = "windows")]
     if !gpu.forces_whole_frames()
@@ -536,7 +541,7 @@ pub(super) fn submit_and_present_window(
         );
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    if host.wayland && (host.frame_presented.wanted() || host.app.rt().has_pending_after_presented() || host.after_presented.has_pending_wayland_presentation()) {
+    if host.wayland && (host.frame_presented.wanted() || host.app.rt().has_pending_after_presented() || host.after_presented.has_pending_wayland_presentation() || host.app.rt().wants_present_feedback()) {
         if l.native.wayland_present.is_none() && !l.native.wayland_present_probed {
             l.native.wayland_present_probed = true;
             l.native.wayland_present = crate::platform::wayland::presentation::SurfacePresentation::for_window(&l.window);
@@ -582,7 +587,7 @@ pub(super) fn submit_and_present_window(
     #[cfg(target_os = "windows")]
     l.native.slot.presented();
     #[cfg(target_os = "windows")]
-    if (host.frame_presented.wanted() || host.app.rt().has_pending_after_presented())
+    if (host.frame_presented.wanted() || host.app.rt().has_pending_after_presented() || host.app.rt().wants_present_feedback())
         && !gpu.is_lost()
         && let Some(surface) = l.surface.as_ref()
     {
@@ -655,7 +660,7 @@ pub(super) fn submit_and_present_window(
         l.native.video_layers.drawn(l.native.mode.handover(), |key| renderer.surface_drew_isolated(key));
         l.note_gpu_frame_presented();
         #[cfg(target_os = "macos")]
-        if let Some(shadow) = &l.native.shadow { shadow.presented(); }
+        if let Some(shadow) = &l.native.shadow { shadow.presented(transactional); }
         renderer.warm_effects(&gpu.device);
         #[cfg(target_os = "linux")] crate::render::flush_pipeline_cache_async(&gpu.device);
         submit_gpu_subtree_captures(host);

@@ -8,6 +8,8 @@
 use std::ffi::c_void;
 #[cfg(target_os = "android")]
 use std::sync::Arc;
+#[cfg(target_os = "android")]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(target_os = "android")]
 use crate::compose::{Compositor, Frame};
@@ -25,7 +27,10 @@ use crate::platform::embed_frame::{EmbedSurfaceEvent, EmbedSurfaceHealth};
 use crate::render::{Gpu, Renderer};
 #[cfg(target_os = "android")]
 use crate::runtime::{AppDriver, Runtime, RuntimeCore};
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
+use std::time::Duration;
+
+#[cfg(any(target_os = "android", test))]
 use crate::time::Instant;
 use crate::window::Missed;
 
@@ -168,6 +173,46 @@ pub(super) fn apply_resize_config(
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
 pub(super) const ANDROID_FRAME_CALLBACK_PACED: bool = true;
 
+/// Upper bound on Choreographer callback lag (`System.nanoTime() - frameTimeNanos`) accepted
+/// when anchoring the frame clock to the vsync edge; older values fall back to `now`.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub(super) const MAX_CHOREOGRAPHER_LAG_NANOS: i64 = 100_000_000;
+/// Upper bound on negative lag (future target timestamp) accepted from Choreographer.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub(super) const MAX_CHOREOGRAPHER_LEAD_NANOS: i64 = 50_000_000;
+
+/// Whether an Android frame may hand `encoder.finish()`, `queue.submit()`, and `queue.present()`
+/// off to the dedicated `PresentWorker` thread so the UI/Choreographer thread never stalls behind
+/// a blocking `vkQueuePresentKHR` call.
+///
+/// Restricted to Vulkan (where `wgpu::Queue` submit/present is thread-safe by spec), plain
+/// submissions without pending native-video waits, and healthy devices; GLES stays inline to
+/// avoid thread-bound EGL context contention.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub(super) fn can_offload_present(
+    backend: wgpu::Backend,
+    submits_plainly: bool,
+    gpu_lost: bool,
+) -> bool {
+    backend == wgpu::Backend::Vulkan && submits_plainly && !gpu_lost
+}
+
+/// Converts a Choreographer `System.nanoTime() - frameTimeNanos` offset into an `Instant`
+/// anchored to `now`, returning `None` when `lag_nanos` is zero or outside sane vsync bounds.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn frame_target_from_lag_nanos(now: Instant, lag_nanos: i64) -> Option<Instant> {
+    if lag_nanos == 0 {
+        return None;
+    }
+    if lag_nanos > 0 && lag_nanos <= MAX_CHOREOGRAPHER_LAG_NANOS {
+        return now.checked_sub(Duration::from_nanos(lag_nanos as u64));
+    }
+    if lag_nanos < 0 && lag_nanos >= -MAX_CHOREOGRAPHER_LEAD_NANOS {
+        return now.checked_add(Duration::from_nanos((-lag_nanos) as u64));
+    }
+    None
+}
+
 /// The swapchain composite alpha mode and resulting runtime transparency for an Android surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct SurfaceAlpha {
@@ -240,7 +285,11 @@ struct PreparedPageFrame {
 /// activity's page stack.
 #[cfg(target_os = "android")]
 pub(crate) struct AndroidSurface {
+    /// Dedicated finish/submit/present thread for Vulkan frames; declared first so `Drop` drains
+    /// any in-flight `queue.present(frame)` before `surface` or `gpu` drops.
+    present: Option<crate::frame::present_worker::PresentWorker>,
     gpu: Arc<Gpu>,
+    is_vulkan: bool,
     surface: Option<AttachedSurface>,
     alpha: Option<crate::render::surface_alpha::AlphaSurface>,
     surface_srgb_blend: bool,
@@ -249,6 +298,8 @@ pub(crate) struct AndroidSurface {
     generation: u64,
     suspended: bool,
     surface_health: EmbedSurfaceHealth,
+    last_submit_nanos: Arc<AtomicU64>,
+    last_wait_present_nanos: u64,
 }
 
 #[cfg(target_os = "android")]
@@ -269,8 +320,11 @@ impl AndroidSurface {
         let (gpu, surface) = unsafe { android_gpu_and_surface(native_window, transparent) }?;
         let (attached, alpha, effective_transparent, size, scale) =
             Self::configure_surface(&gpu, surface, viewport, scale, srgb_blend, transparent)?;
+        let is_vulkan = gpu.adapter.get_info().backend == wgpu::Backend::Vulkan;
         let surface = Self {
+            present: None,
             gpu,
+            is_vulkan,
             surface: Some(attached),
             alpha,
             surface_srgb_blend: srgb_blend,
@@ -279,6 +333,8 @@ impl AndroidSurface {
             generation: 1,
             suspended: viewport.0 <= 0.0 || viewport.1 <= 0.0,
             surface_health: EmbedSurfaceHealth::default(),
+            last_submit_nanos: Arc::new(AtomicU64::new(0)),
+            last_wait_present_nanos: 0,
         };
         Ok((surface, size, scale))
     }
@@ -329,6 +385,29 @@ impl AndroidSurface {
         Ok((AttachedSurface { surface, config }, alpha_surface, alpha.transparent, size, scale))
     }
 
+    fn wait_present(&mut self) {
+        if let Some(worker) = &mut self.present {
+            let t0 = crate::time::now();
+            worker.wait();
+            let elapsed = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            self.last_wait_present_nanos = self.last_wait_present_nanos.saturating_add(elapsed);
+        }
+    }
+
+    /// Returns the Vulkan `PresentWorker` thread's Linux TID once spawned, for ADPF session registration.
+    pub(crate) fn present_worker_tid(&self) -> Option<i32> {
+        self.present.as_ref().and_then(|w| w.android_tid())
+    }
+
+    /// Drains the last frame's `wait_present` duration and reads the latest `PresentWorker`
+    /// `encoder.finish() + queue.submit()` duration in nanoseconds for ADPF reporting.
+    pub(crate) fn take_frame_timing_nanos(&mut self) -> (u64, u64) {
+        (
+            std::mem::replace(&mut self.last_wait_present_nanos, 0),
+            self.last_submit_nanos.load(Ordering::Acquire),
+        )
+    }
+
     /// Reattaches a fresh `ANativeWindow *` after [`Self::detach_surface`].
     ///
     /// # Safety
@@ -342,6 +421,7 @@ impl AndroidSurface {
         srgb_blend: bool,
         transparent: bool,
     ) -> Result<((f32, f32), f32), String> {
+        self.wait_present();
         self.surface = None;
         self.alpha = None;
         // SAFETY: caller upholds `attach_native_window`'s safety contract.
@@ -365,6 +445,7 @@ impl AndroidSurface {
         if self.requested_transparent == want_transparent {
             return self.effective_transparent;
         }
+        self.wait_present();
         let Some(attached) = &mut self.surface else {
             self.requested_transparent = want_transparent;
             self.effective_transparent = want_transparent;
@@ -414,6 +495,7 @@ impl AndroidSurface {
     }
 
     pub(crate) fn detach_surface(&mut self) {
+        self.wait_present();
         self.surface = None;
         self.alpha = None;
         self.suspended = true;
@@ -428,6 +510,7 @@ impl AndroidSurface {
         let max_dim = self.gpu.device.limits().max_texture_dimension_2d.max(1);
         let px_w = ((viewport.0 * scale).round() as u32).clamp(1, max_dim);
         let px_h = ((viewport.1 * scale).round() as u32).clamp(1, max_dim);
+        self.wait_present();
         let (applied_w, applied_h) = if let Some(attached) = &mut self.surface {
             self.suspended = false;
             if let Err(error) = apply_resize_config(
@@ -462,6 +545,7 @@ impl AndroidSurface {
     }
 
     /// Draws one stacked Android page onto this shared swapchain.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw_page<S: 'static>(
         &mut self,
         renderer: &mut Renderer,
@@ -469,12 +553,15 @@ impl AndroidSurface {
         clock: &mut FrameClock,
         compositor: &mut Option<Box<dyn Compositor<S>>>,
         rt: &mut Runtime<S>,
+        target: Option<Instant>,
     ) -> EmbedFrame {
+        self.last_wait_present_nanos = 0;
         let mut draw = PageDraw { surface: self, renderer, damage, clock, compositor, rt };
-        embed_frame::run_embed_frame_at(&mut draw, None).into()
+        embed_frame::run_embed_frame_at(&mut draw, target).into()
     }
 
     fn acquire(&mut self) -> Acquire<wgpu::SurfaceTexture> {
+        self.wait_present();
         if self.gpu.is_lost() {
             return Acquire::Missed(Missed::Unconfigured);
         }
@@ -502,6 +589,7 @@ impl AndroidSurface {
     }
 
     fn reblend(&mut self, renderer: &mut Renderer, rt: &mut RuntimeCore) -> bool {
+        self.wait_present();
         let Some(attached) = &mut self.surface else {
             return false;
         };
@@ -533,15 +621,46 @@ impl AndroidSurface {
         PreparedPageFrame { frame, target, encoder, size, format: target_format }
     }
 
-    fn submit_and_present(&self, renderer: &mut Renderer, prepared: PreparedPageFrame) -> Instant {
-        renderer.submit(&self.gpu.queue, prepared.encoder);
-        self.gpu.queue.present(prepared.frame);
+    fn submit_and_present(&mut self, renderer: &mut Renderer, prepared: PreparedPageFrame) -> Instant {
+        let offload = can_offload_present(
+            if self.is_vulkan { wgpu::Backend::Vulkan } else { wgpu::Backend::Noop },
+            renderer.submits_plainly(),
+            self.gpu.is_lost(),
+        );
+        if offload && self.present.is_none() {
+            self.present = crate::frame::present_worker::PresentWorker::spawn();
+        }
+        if offload && let Some(worker) = &mut self.present {
+            let mut encoder = prepared.encoder;
+            renderer.before_submit(&mut encoder);
+            renderer.note_plain_submit();
+            let queue = self.gpu.queue.clone();
+            let frame = prepared.frame;
+            let submit_nanos = Arc::clone(&self.last_submit_nanos);
+            worker.run(move || {
+                let t0 = crate::time::now();
+                queue.submit([encoder.finish()]);
+                submit_nanos.store(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Release);
+                queue.present(frame);
+            });
+        } else {
+            self.last_submit_nanos.store(0, Ordering::Release);
+            renderer.submit(&self.gpu.queue, prepared.encoder);
+            self.gpu.queue.present(prepared.frame);
+        }
         crate::render::gpu_events::presented();
         if !self.gpu.is_lost() {
             renderer.warm_effects(&self.gpu.device);
             crate::render::flush_pipeline_cache_async(&self.gpu.device);
         }
         crate::time::now()
+    }
+}
+
+#[cfg(target_os = "android")]
+impl Drop for AndroidSurface {
+    fn drop(&mut self) {
+        self.present.take();
     }
 }
 

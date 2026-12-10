@@ -187,6 +187,7 @@ impl RuntimeCore {
     }
 
     pub(in crate::runtime) fn scroll_to_bottom(&mut self, app: &mut dyn AppDriver, requests: Vec<(String, bool)>) {
+        self.resolve_stale_virtuals_for_viewports(app, requests.iter().map(|(k, _)| k.as_str()));
         // This frame's commit may have changed the content: measure the extent first.
         self.step_scroll(0.0);
         struct BottomTarget {
@@ -271,6 +272,7 @@ impl RuntimeCore {
 
     /// `Tx::scroll_page`: each viewport moves by its requested pages.
     pub(in crate::runtime) fn scroll_pages(&mut self, app: &mut dyn AppDriver, requests: Vec<(String, i32, crate::ScrollSource)>) {
+        self.resolve_stale_virtuals_for_viewports(app, requests.iter().map(|(k, ..)| k.as_str()));
         // This frame's commit may have changed the content: measure the extent first.
         self.step_scroll(0.0);
         for (key, pages, source) in requests {
@@ -309,7 +311,7 @@ impl RuntimeCore {
             .reduce(f64::max)?;
         let short = f64::from(n.target[3]) - content_bottom;
         // Stuck on a shrinking stack's end: the rows' last fraction collapses under it (see `step_scroll`).
-        let end = st.laid().filter(|&end| st.offset <= end + 1e-6).unwrap_or(f64::INFINITY);
+        let end = st.collapse_tail_end(st.laid()).unwrap_or(f64::INFINITY);
         if st.held && (short <= 0.5 || lag - short >= -0.5) {
             Some(self.scroll_overflow(i).min(end) + lag)
         } else if st.max > 0.0 {
@@ -486,12 +488,22 @@ impl RuntimeCore {
                 let threshold = match basis {
                     crate::el::FarFromBottomBasis::Viewport => min.max(n.local.h),
                     crate::el::FarFromBottomBasis::Frame(k) => {
-                        // Under a frame, its height counts: the nearest ancestor with that key.
-                        let tall = self.tree.nodes.iter()
-                            .filter(|m| m.key.as_deref() == Some(k.as_ref()) && n.path.starts_with(m.path.as_str()) && n.path[m.path.len()..].starts_with('/'))
-                            .max_by_key(|m| m.path.len())
-                            .map(|m| m.local.h)
-                            .unwrap_or(n.local.h);
+                        // Under a frame, its height counts: the nearest logical ancestor with
+                        // that key, crossing relocated portal roots back to their logical owner.
+                        let mut tall = n.local.h;
+                        let mut cur = i;
+                        let mut limit = self.tree.nodes.len();
+                        while limit > 0 {
+                            limit -= 1;
+                            let next = commit::portal::portal_owner_index(&self.tree, cur)
+                                .or_else(|| self.tree.nodes[cur].parent());
+                            let Some(p) = next else { break };
+                            if self.tree.nodes[p].key.as_deref() == Some(k.as_ref()) {
+                                tall = self.tree.nodes[p].local.h;
+                                break;
+                            }
+                            cur = p;
+                        }
                         min.max(tall)
                     }
                     crate::el::FarFromBottomBasis::Fixed => min.max(0.0),
@@ -501,7 +513,7 @@ impl RuntimeCore {
                 let far = end - st.offset > f64::from(threshold);
                 if st.far_from_bottom != Some(far) {
                     st.far_from_bottom = Some(far);
-                    self.frame.queue.push(Action::FarFromBottom(n.path.to_string().clone(), far));
+                    self.frame.queue.push(Action::FarFromBottom(n.path.to_string(), far));
                 }
             }
         }

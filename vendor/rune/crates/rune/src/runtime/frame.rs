@@ -124,6 +124,16 @@ impl RuntimeCore {
         self.commit.dirty = true;
     }
 
+    /// Invalidates the text atlas for a recreated renderer/surface, also invalidating cached
+    /// runtime instances when GPU-backed outlines had to reset.
+    pub(crate) fn invalidate_text_atlas(&mut self) {
+        let outlines_before = self.text.atlas.outlines.generation();
+        self.text.atlas.invalidate();
+        if self.text.atlas.outlines.generation() != outlines_before {
+            self.invalidate();
+        }
+    }
+
     /// Lands every track before the next frame: growth, reveals and follow-the-end (guarantee 8,
     /// for returning to a session).
     pub fn settle_all(&mut self) {
@@ -554,7 +564,11 @@ impl RuntimeCore {
         }
         if let Some(request) = tx.take_cold(|cold| &mut cold.select) {
             let from_change = tx.take_cold(|cold| &mut cold.select_from_change);
+            self.edit.selectable.unfroze_dirty = false;
             self.apply_select_request(app, request, from_change);
+            if self.take_unfroze_dirty() {
+                self.commit_for(app, &Tx { commit: Commit::Instant, ..Tx::default() }, CommitWhy::DIRTY);
+            }
         }
         // What the commit or a `Tx::select_text` changed is heard next frame.
         let changes = self.selection_changes(app);
@@ -573,6 +587,7 @@ impl RuntimeCore {
         if !self.tree.has_pixel_aspect && !self.text.async_fallbacks_ready() { live_woke |= self.take_live_wake(); }
         let live_pending = live_woke || self.live_pending();
         let live_animating = self.latch_live(live_pending);
+        let live_mutated = self.frame.last_latch_mutated;
         let live_size = self.apply_live_sizes(app);
         if live_size.needs_virtual_commit {
             self.commit_virtual_scroll(app, &Tx::default());
@@ -584,11 +599,16 @@ impl RuntimeCore {
         self.sync_app_drag_preview(app, self.commit.commits != commits0);
         let dt = if self.fit_frame_holds() { 0.0 } else { dt };
         let instant_scroll = tx.commit.snaps() || self.settled;
-        self.paint.fast.frame_quiet = !ran && !handler_ran && !pointer_hover && !drag_cancelled
-            && !ran_layout && !read_moved && !spell_marked && !live_woke && !live_pending
-            && !live_animating && !live_size.relaid_out && !self.settled && self.commit.commits == commits0;
+        let frame_no_commit = !ran && !handler_ran && !pointer_hover && !drag_cancelled
+            && !ran_layout && !read_moved && !spell_marked
+            && !live_animating && !live_size.relaid_out && !live_size.layout_reads_moved
+            && !self.settled && self.commit.commits == commits0;
+        self.paint.fast.frame_quiet = frame_no_commit && !live_woke && !live_pending;
+        self.paint.fast.frame_pixels_candidate = frame_no_commit && !live_mutated;
         let mut animating = self.step_motion(app, dt, instant_scroll) || live_animating || live_size.layout_reads_moved;
+        if self.paint.has_presenter() { animating |= self.step_retained_present_after_motion(); }
         self.paint.fast.frame_quiet = false;
+        self.paint.fast.frame_pixels_candidate = false;
         if self.deliver_popup_menu_fallback_after_paint(app, &mut tx, Some(&mut end_of_frame)) {
             animating |= self.step_motion(app, 0.0, true);
         }
@@ -603,12 +623,12 @@ impl RuntimeCore {
         self.stats.shaped = self.text.shaped - shaped0;
         let (memo_hits1, memo_misses1) = self.commit.memo_counts();
         let (paint_hits, paint_misses) = self.paint.keep_frame_counts();
-        self.frame.cache_counts = crate::FrameCacheCounts {
-            memo_hits: memo_hits1.saturating_sub(memo_hits0).min(u64::from(u32::MAX)) as u32,
-            memo_misses: memo_misses1.saturating_sub(memo_misses0).min(u64::from(u32::MAX)) as u32,
+        self.frame.cache_counts = crate::FrameCacheCounts::new(
+            memo_hits1.saturating_sub(memo_hits0).min(u64::from(u32::MAX)) as u32,
+            memo_misses1.saturating_sub(memo_misses0).min(u64::from(u32::MAX)) as u32,
             paint_hits,
             paint_misses,
-        };
+        );
         let filling = self.virtual_filling();
         if live_animating { self.motion.add_anim_sources(AnimSource::LIVE); }
         if self.time_scale <= 0.0 { self.motion.set_anim_sources(0); }
@@ -617,7 +637,7 @@ impl RuntimeCore {
         #[cfg(debug_assertions)]
         if !self.paint.is_snapshot() {
             let clear = self.clear_color();
-            let opaque = !self.surfaces.is_empty() || !self.paint.materials().is_empty() || self.paint.videos_active() || self.paint.animated_icons() || self.paint.shader_clocks_active();
+            let opaque = !self.surfaces.is_empty() || !self.paint.materials().is_empty() || self.paint.videos_active() || self.paint.animated_icons() || self.paint.shader_clocks_active() || self.paint.has_active_retained_layers();
             let title = self.host.window_title.current();
             self.frame.idle_frame_ends(self.clock, self.animating, clear, self.viewport, self.env.scale, self.paint.srgb_blend(), self.transparent, self.images.copies, &self.instances, opaque, title);
         }
@@ -722,8 +742,8 @@ impl RuntimeCore {
     /// The next commit lays those pictures out at once, whatever else it animates.
     pub(super) fn pixel_aspect_changed(&mut self) -> bool {
         for n in &mut self.tree.nodes {
-            if let Some(cold) = n.cold.get_mut_if_some()
-                && let (Some(ratio), Some(pixels)) = (&mut cold.pixel_aspect, &n.vis.pixels)
+            if let Some(rare) = n.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
+                && let (Some(ratio), Some(pixels)) = (&mut rare.pixel_aspect, &n.vis.pixels)
             {
                 let now = pixel_ratio(pixels);
                 if now != *ratio { self.tree.aspect_snap.push(n.id); }

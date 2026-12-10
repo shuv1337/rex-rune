@@ -7,7 +7,7 @@ description = "GPU-rendered Rust UI framework (wgpu, winit) with keyed element t
 autotests = false
 
 [features]
-default = ["accessibility", "audio-decode", "dbus", "embedded-fonts", "hunspell", "jspi", "metal-backend", "ogg-audio", "png", "svg", "wayland-csd-frame", "wayland-csd-title", "web-video", "x11", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media/default", "rune-text/default"]
+default = ["accessibility", "audio-decode", "dbus", "embedded-fonts", "hunspell", "jspi", "macos-media", "metal-backend", "ogg-audio", "png", "svg", "wayland-csd-frame", "wayland-csd-title", "web-video", "x11", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media/default", "rune-text/default", "rune-transfer/default"]
 # Bundle Inter (Regular, Medium, SemiBold; on web also IBM Plex Mono) as the fonts text falls back
 # to when the app registers none. Disable when AppSpec::fonts supplies the app's own fonts to omit
 # the bytes (about 1.25 MB native).
@@ -73,10 +73,15 @@ windows-system-material = [
 # Pure-Rust compressed audio decoding for `AudioClip` (MP3, AAC/M4A, Ogg Vorbis/Opus,
 # WebM/Matroska, FLAC, AIFF, and WAV). Uncompressed WAV and raw PCM stay available when off.
 audio-decode = ["rune-media/audio-decode"]
+# macOS: video playback (`Player`), media probing (`probe_media`), thumbnail extraction
+# (`Thumbnails`), and microphone recording (`Recorder`) via AVFoundation and CoreMedia. Off
+# (for example with `default-features = false`), AVFoundation and CoreMedia are not linked,
+# saving dirty `__DATA` footprint on apps that do not play or record media. No effect elsewhere.
+macos-media = ["rune-media/macos-media"]
 # macOS: play Ogg (Vorbis, Opus) and WebM/Matroska audio, which AVFoundation can't read, by
 # decoding it in Rust (symphonia, opuscule) and handing AVPlayer the PCM. Off, those clips
 # fail at once with a clear message.
-ogg-audio = ["rune-media/ogg-audio"]
+ogg-audio = ["macos-media", "rune-media/ogg-audio"]
 # Web (`wasm32`): play video and audio (`Player`) through hidden `<video>`/`<audio>` elements
 # and composite decoded video frames in Rune's GPU video pass (WebGPU and WebGL2). Off (for
 # example with `default-features = false`), `SurfaceRenderer`, `video.wgsl` and the web media
@@ -88,7 +93,7 @@ web-video = ["rune-media/web-video"]
 # encodes `ClipboardImage::from_rgba` / `DragImage::from_rgba` with a tiny stored-block PNG
 # writer, and omits `image`, `png`, `fdeflate`/`flate2`/`miniz_oxide` and `moxcms`. No effect
 # on native targets, which always link the Rust raster codecs.
-png = ["rune-image/png", "rune-text/png", "dep:image", "dep:png"]
+png = ["rune-image/png", "rune-text/png", "rune-transfer/png", "dep:image", "dep:png"]
 # SVG and SVGZ images (`ImageCache::svg`, `file`, `load_mime`, and `load` on sniffed SVG bytes), and
 # scalable Linux app icons, rasterized by resvg. Off, those images resolve to `Image::error`.
 svg = ["rune-image/svg", "rune-text/svg"]
@@ -140,7 +145,7 @@ dbus = ["dep:async-channel", "dep:async-executor", "dep:async-io", "dep:futures-
 # windows and overlays are Wayland only, and the clipboard and primary-selection fallback go
 # through Wayland's data-control protocol (wl-clipboard-rs: text, HTML, files and PNG images).
 # No effect on other platforms.
-x11 = ["winit/x11", "dep:x11rb", "dep:arboard"]
+x11 = ["winit/x11", "dep:x11rb", "rune-transfer/x11"]
 # macOS and iOS: Rune's native Metal backend (research/34). Mac apps draw with it by default; an
 # app opts out with `App::gpu_backend(GpuBackend::Wgpu)`, or a launch with `RUNE_GPU_BACKEND=wgpu`,
 # and an app built with `default-features = false` draws with wgpu unless it adds this feature.
@@ -170,21 +175,23 @@ text-compare = []
 [dependencies]
 # The accessibility tree's types; the platform adapters below come with `accessibility`.
 accesskit = "0.25.2"
-procwatch = { git = "https://github.com/anomalyco/rune.git", rev = "4d37ba9ddc9264b548f79e6526b1d5c26d79b8d0" }
+procwatch = { git = "https://github.com/anomalyco/rune.git", rev = "9917f7d5adfcb9b37f6b0f1d85a82c2a1dcb2749" }
 subsecond = { version = "=0.7.10", optional = true }
 dioxus-devtools = { version = "=0.7.10", optional = true }
-rune-core = { git = "https://github.com/anomalyco/rune.git", rev = "4d37ba9ddc9264b548f79e6526b1d5c26d79b8d0", default-features = false }
-rune-edit = { git = "https://github.com/anomalyco/rune.git", rev = "4d37ba9ddc9264b548f79e6526b1d5c26d79b8d0" }
-rune-gpu = { git = "https://github.com/anomalyco/rune.git", rev = "4d37ba9ddc9264b548f79e6526b1d5c26d79b8d0", default-features = false }
-rune-image = { git = "https://github.com/anomalyco/rune.git", rev = "4d37ba9ddc9264b548f79e6526b1d5c26d79b8d0", default-features = false }
-rune-media = { git = "https://github.com/anomalyco/rune.git", rev = "4d37ba9ddc9264b548f79e6526b1d5c26d79b8d0", default-features = false }
-rune-motion = { git = "https://github.com/anomalyco/rune.git", rev = "4d37ba9ddc9264b548f79e6526b1d5c26d79b8d0" }
-rune-paint = { git = "https://github.com/anomalyco/rune.git", rev = "4d37ba9ddc9264b548f79e6526b1d5c26d79b8d0" }
-rune-preview = { git = "https://github.com/anomalyco/rune.git", rev = "4d37ba9ddc9264b548f79e6526b1d5c26d79b8d0" }
-rune-spell = { git = "https://github.com/anomalyco/rune.git", rev = "4d37ba9ddc9264b548f79e6526b1d5c26d79b8d0", default-features = false }
-rune-staging = { git = "https://github.com/anomalyco/rune.git", rev = "4d37ba9ddc9264b548f79e6526b1d5c26d79b8d0" }
-rune-taffy = { git = "https://github.com/anomalyco/rune.git", rev = "4d37ba9ddc9264b548f79e6526b1d5c26d79b8d0" }
-rune-text = { git = "https://github.com/anomalyco/rune.git", rev = "4d37ba9ddc9264b548f79e6526b1d5c26d79b8d0", default-features = false }
+rune-core = { git = "https://github.com/anomalyco/rune.git", rev = "9917f7d5adfcb9b37f6b0f1d85a82c2a1dcb2749", default-features = false }
+rune-edit = { git = "https://github.com/anomalyco/rune.git", rev = "9917f7d5adfcb9b37f6b0f1d85a82c2a1dcb2749" }
+rune-gpu = { git = "https://github.com/anomalyco/rune.git", rev = "9917f7d5adfcb9b37f6b0f1d85a82c2a1dcb2749", default-features = false }
+rune-image = { git = "https://github.com/anomalyco/rune.git", rev = "9917f7d5adfcb9b37f6b0f1d85a82c2a1dcb2749", default-features = false }
+rune-media = { git = "https://github.com/anomalyco/rune.git", rev = "9917f7d5adfcb9b37f6b0f1d85a82c2a1dcb2749", default-features = false }
+rune-motion = { git = "https://github.com/anomalyco/rune.git", rev = "9917f7d5adfcb9b37f6b0f1d85a82c2a1dcb2749" }
+rune-paint = { git = "https://github.com/anomalyco/rune.git", rev = "9917f7d5adfcb9b37f6b0f1d85a82c2a1dcb2749" }
+rune-present = { git = "https://github.com/anomalyco/rune.git", rev = "9917f7d5adfcb9b37f6b0f1d85a82c2a1dcb2749" }
+rune-preview = { git = "https://github.com/anomalyco/rune.git", rev = "9917f7d5adfcb9b37f6b0f1d85a82c2a1dcb2749" }
+rune-spell = { git = "https://github.com/anomalyco/rune.git", rev = "9917f7d5adfcb9b37f6b0f1d85a82c2a1dcb2749", default-features = false }
+rune-staging = { git = "https://github.com/anomalyco/rune.git", rev = "9917f7d5adfcb9b37f6b0f1d85a82c2a1dcb2749" }
+rune-taffy = { git = "https://github.com/anomalyco/rune.git", rev = "9917f7d5adfcb9b37f6b0f1d85a82c2a1dcb2749" }
+rune-text = { git = "https://github.com/anomalyco/rune.git", rev = "9917f7d5adfcb9b37f6b0f1d85a82c2a1dcb2749", default-features = false }
+rune-transfer = { git = "https://github.com/anomalyco/rune.git", rev = "9917f7d5adfcb9b37f6b0f1d85a82c2a1dcb2749", default-features = false }
 # Allow backend patch fixes; headless pixel equivalence guards the precompiled Metal path.
 wgpu = { version = "~30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl"] }
 # Wayland client-side decorations are gated behind the default `wayland-csd-frame` and
@@ -208,22 +215,6 @@ libc = "0.2"
 image = { version = "0.25", default-features = false, features = ["png"] }
 png = "0.18"
 pollster = "1"
-
-[target.'cfg(target_os = "macos")'.dependencies.arboard]
-version = "3.6"
-default-features = false
-
-# Pasted images on Windows and Linux; macOS reads the pasteboard's PNG or TIFF itself.
-[target.'cfg(target_os = "windows")'.dependencies.arboard]
-version = "3.6"
-default-features = false
-features = ["image-data"]
-
-# Linux and the BSDs: arboard (X11 and Wayland) with the `x11` feature; without it the clipboard
-# goes through wl-clipboard-rs, which arboard uses for Wayland anyway.
-[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
-arboard = { version = "3.6", default-features = false, features = ["wayland-data-control", "image-data"], optional = true }
-wl-clipboard-rs = "0.9"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }

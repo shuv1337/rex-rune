@@ -61,6 +61,7 @@ impl Drop for CompanionScope {
 pub(in crate::runtime) struct CompanionStore {
     runtime_id: u64,
     inner: std::rc::Rc<RefCell<CompanionInner>>,
+    gpu_residency: std::cell::Cell<Option<crate::render::WindowResidency>>,
 }
 
 impl CompanionStore {
@@ -68,7 +69,24 @@ impl CompanionStore {
         Self {
             runtime_id,
             inner: std::rc::Rc::new(RefCell::new(CompanionInner::default())),
+            gpu_residency: std::cell::Cell::new(None),
         }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn runtime_id(&self) -> u64 {
+        self.runtime_id
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn gpu_residency(&self) -> Option<crate::render::WindowResidency> {
+        self.gpu_residency.get()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(in crate::runtime) fn set_gpu_residency(&self, snapshot: Option<crate::render::WindowResidency>) {
+        self.gpu_residency.set(snapshot);
     }
 
     pub(in crate::runtime) fn note_commit(&self, global_commit: u64) {
@@ -313,6 +331,7 @@ impl types::TreeState {
         }
         self.key_index.rest();
         self.lists.rest();
+        self.report_gates.rest();
         self.sync_nodes_gauge();
     }
 }
@@ -325,6 +344,17 @@ impl hit::HitState {
         shrink_vec(&mut self.overlay_hits, 32);
         shrink_vec(&mut self.help_hits, 32);
         shrink_vec(&mut self.drop_hits, 32);
+        self.clear_disabled_cursor_cache();
+        self.clear_grids();
+    }
+
+    pub(super) fn release_hidden(&mut self) {
+        self.hits = Vec::new();
+        self.wheel_hits = Vec::new();
+        self.overlay_hits = Vec::new();
+        self.help_hits = Vec::new();
+        self.help_held = None;
+        self.drop_hits = Vec::new();
         self.clear_disabled_cursor_cache();
         self.clear_grids();
     }
@@ -429,6 +459,37 @@ impl RuntimeCore {
         self.paint.gradient_glyphs.clear();
     }
 
+    /// Releases CPU glyph/icon/image atlas backing stores and rest-retained text, layout, paint,
+    /// and hit-test caches when a closed/hidden window drops its GPU (`Host::release`,
+    /// `release_gpu_when_closed`). Preserves node identities, focus, scroll offsets, editing
+    /// state, scene tracks, and background timers/wakes, and marks the view dirty so the next
+    /// `build_for_show()` or visible frame rebuilds and re-uploads cleanly on reopen.
+    pub(crate) fn release_hidden(&mut self) {
+        self.drop_images();
+        for node in &mut self.tree.nodes {
+            if node.has_text() {
+                node.set_text_layout(None);
+                node.set_text_epoch(0);
+            }
+        }
+        self.tree.spare_nodes = Vec::new();
+        self.tree.built_ids = Vec::new();
+        self.tree.built = false;
+        self.instances = Vec::new();
+        self.marks = Vec::new();
+        self.surfaces = Vec::new();
+        self.motion.clear_flights();
+        self.text.release_hidden();
+        self.paint.release_hidden();
+        self.hit.release_hidden();
+        self.commit.clear_memo();
+        self.commit.layout = LayoutEngine::with_capacity(0);
+        self.commit.rest();
+        self.commit.dirty = true;
+        self.commit.relayout = true;
+        self.tree.sync_nodes_gauge();
+    }
+
     fn shrink_frame_tables(&mut self, idle_rest: bool) {
         let live_nodes = self.tree.nodes.len();
         let live_inst = self.instances.len();
@@ -482,6 +543,17 @@ impl RuntimeCore {
         self.prune_path_ids();
         self.tree.rest(true);
         self.commit.rest();
+        if !self.text.glyph_cache.is_empty() {
+            let seen = self.paint.seen();
+            self.text.touch_glyph_cache_layouts(
+                self.tree
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| seen.get(i).copied().unwrap_or(false))
+                    .filter_map(|(_, n)| n.text_layout()),
+            );
+        }
         self.text.rest();
         self.images.rest();
         #[cfg(not(target_arch = "wasm32"))]
@@ -494,6 +566,34 @@ impl RuntimeCore {
         if self.host.companion.mark_at_rest() {
             run_thread_rest_hooks();
         }
+    }
+
+    /// Stable per-runtime window identifier used to key [`crate::render::WindowResidency`].
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn residency_window_id(&self) -> u64 {
+        self.host.companion.runtime_id()
+    }
+
+    /// Stores the latest GPU residency snapshot published by this window's renderer (or `None`
+    /// after GPU teardown/loss).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn set_gpu_residency(&self, snapshot: Option<crate::render::WindowResidency>) {
+        self.host.companion.set_gpu_residency(snapshot);
+    }
+
+    /// Zero-allocation CPU/GPU residency snapshot combining the latest published GPU residency
+    /// (if a GPU renderer is attached) with fresh CPU glyph-atlas and outline counters.
+    pub(crate) fn residency_snapshot(&self) -> crate::render::WindowResidency {
+        let mut snap = crate::render::residency::runtime_cpu_residency(
+            &self.text.atlas,
+            self.host.companion.gpu_residency(),
+        );
+        if snap.window_id == 0 {
+            snap.window_id = self.host.companion.runtime_id();
+        }
+        snap
     }
 }
 

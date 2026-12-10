@@ -98,6 +98,9 @@ pub(in crate::runtime) struct PaintFastState {
     /// Set by `frame_step` right before `step_motion` when no commit, input, handler, scroll
     /// request, live wake, or spellcheck mark ran on this frame.
     pub(in crate::runtime) frame_quiet: bool,
+    /// Like `frame_quiet`, allowing a live wake that did not mutate any `Live` / `LiveText`
+    /// binding (such as a `Pixels` content update) to take the in-place refresh fast path.
+    pub(in crate::runtime) frame_pixels_candidate: bool,
     /// Set when window-level animated image playback resumes (`true -> false`) so the host paints
     /// once without rebuilding the view, re-anchoring clocks and re-arming image frame deadlines.
     pub(in crate::runtime) image_resume_pending: bool,
@@ -108,6 +111,8 @@ pub(in crate::runtime) struct PaintFastState {
     pub(in crate::runtime) last_repaint_spliced: bool,
     #[cfg(test)]
     pub(in crate::runtime) idle_build_skips: u64,
+    #[cfg(test)]
+    pub(in crate::runtime) pixels_build_skips: u64,
 }
 
 impl PaintFastState {
@@ -141,6 +146,13 @@ impl PaintFastState {
         self.pending_shape_slot = None;
         self.shape_slots.retain(|slot| tree.node_index.contains_key(&slot.node_id));
         crate::runtime::rest::shrink_clear(&mut self.splice_scratch, 32);
+    }
+
+    pub(in crate::runtime) fn release_hidden(&mut self) {
+        self.idle_stamp = None;
+        self.pending_shape_slot = None;
+        self.shape_slots = Vec::new();
+        self.splice_scratch = Vec::new();
     }
 
     fn upsert_slot(&mut self, slot: VersionedShapeSlot) {
@@ -368,6 +380,7 @@ impl RuntimeCore {
             || self.tree.has_raise
             || self.paint.has_lifted_anchors()
             || self.paint.paint_rank.is_some()
+            || self.paint.has_active_retained_layers()
             || crate::app_drag::peek_global().is_some()
             || self.paint.keep.recs_len() != self.tree.nodes.len()
             || (self.track_marks && self.marks.len() != self.instances.len())

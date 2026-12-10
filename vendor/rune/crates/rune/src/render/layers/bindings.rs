@@ -151,6 +151,7 @@ impl Target {
         self.clear_bound_pages();
         self.needed_images.clear();
         self.needed_glyphs.clear();
+        self.cached_images.clear();
     }
 
     /// Drops only image page bind groups while preserving capacity.
@@ -195,6 +196,18 @@ impl Layers {
             let v = self.page_bindings.alloc_version();
             self.page_bindings.glyph_versions[index] = v;
         }
+    }
+
+    /// Invalidates every cached `El::cache` target (monolithic or tiled) whose raster baked
+    /// texels from image atlas `page`, so an in-place upload never leaves a cached layer stale.
+    pub(in crate::render) fn invalidate_caches_for_image_page(&mut self, page: usize) {
+        for t in self.targets.iter_mut().flatten().chain(&mut self.retained) {
+            if t.cache.is_some() && t.cached_images.contains(&page) {
+                t.cache = None;
+                t.cached_images.clear();
+            }
+        }
+        self.tiled.invalidate_for_image_page(page, &mut self.spare);
     }
 
     /// Releases stale image bind groups across live, retained, and spare targets without touching
@@ -272,6 +285,18 @@ impl Layers {
             }
             pb.image_bits.clear_listed(&t.needed_images);
             pb.glyph_bits.clear_listed(&t.needed_glyphs);
+            t.cached_images.clear();
+            if matches!(disp, Disposition::Render { cache: Some(_), .. }) {
+                let start = (l.begin as usize + 1).min(range_end);
+                for inst in &instances[start..range_end] {
+                    if inst.kind() == Some(Kind::Image) {
+                        let page = inst.params[0] as usize;
+                        if !t.cached_images.contains(&page) {
+                            t.cached_images.push(page);
+                        }
+                    }
+                }
+            }
         }
         for al in &mut self.tiled.active {
             for tile in &mut al.tiles {
@@ -307,10 +332,23 @@ impl Layers {
                 pb.glyph_bits.clear_listed(&t.needed_glyphs);
                 (t.needed_images.clone(), t.needed_glyphs.clone())
             };
+            let mut tiled_cached_images = Vec::new();
+            let scope_start = (l.begin as usize + 1).min(range_end);
+            for inst in &instances[scope_start..range_end] {
+                if inst.kind() == Some(Kind::Image) {
+                    let page = inst.params[0] as usize;
+                    if !tiled_cached_images.contains(&page) {
+                        tiled_cached_images.push(page);
+                    }
+                }
+            }
             for (ti, tile) in al.tiles.iter_mut().enumerate() {
-                if ti != first_render && tile.needs_render {
-                    tile.target.needed_images.extend_from_slice(&first_img);
-                    tile.target.needed_glyphs.extend_from_slice(&first_gly);
+                if tile.needs_render {
+                    if ti != first_render {
+                        tile.target.needed_images.extend_from_slice(&first_img);
+                        tile.target.needed_glyphs.extend_from_slice(&first_gly);
+                    }
+                    tile.target.cached_images.clone_from(&tiled_cached_images);
                 }
             }
         }
@@ -319,21 +357,24 @@ impl Layers {
 
 /// Binds `t` to the frame's atlas and outline texture, and to `generation`: its base bind group
 /// here, its composite and needed image/glyph pages at the next `refresh_layer_bindings`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn rebind_target(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     globals: &wgpu::Buffer,
     outlines: Option<&wgpu::Texture>,
     atlas: &wgpu::Texture,
+    image_sampler: &wgpu::Sampler,
     t: &mut Target,
     generation: u64,
 ) {
-    t.base = Renderer::bind_group(device, layout, globals, outlines, atlas, atlas, Some(&t.projection));
+    t.base = Renderer::bind_group(device, layout, globals, outlines, atlas, atlas, image_sampler, Some(&t.projection));
     // No target's identity is 0, so the composite is made again.
     t.composite_parent = Some(0);
     // Page bind groups carry `outlines` (and `atlas` for images), so drop them and rebuild only
     // the pages `t` actually draws.
     t.clear_bound_pages();
+    t.invalidate_render_reuse();
     t.binding = generation;
     #[cfg(test)]
     { t.outline_rows = outlines.map_or(0, wgpu::Texture::height); }
@@ -346,9 +387,9 @@ impl Renderer {
     pub(in crate::render) fn rebind_layers(&mut self, device: &wgpu::Device) {
         self.layers.bindings += 1;
         let generation = self.layers.bindings;
-        let (layout, globals, outlines, atlas) = (&self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas);
+        let (layout, globals, outlines, atlas, sampler) = (&self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &self.image_sampler);
         for t in self.layers.targets.iter_mut().flatten().chain(&mut self.layers.retained).chain(self.layers.tiled.all_targets_mut()) {
-            rebind_target(device, layout, globals, outlines, atlas, t, generation);
+            rebind_target(device, layout, globals, outlines, atlas, sampler, t, generation);
             #[cfg(test)]
             { self.layers.binds += 1; }
         }
@@ -359,7 +400,7 @@ impl Renderer {
     pub(super) fn rebind_if_stale(&mut self, device: &wgpu::Device, t: &mut Target) {
         let generation = self.layers.bindings;
         if t.binding == generation { return; }
-        rebind_target(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, t, generation);
+        rebind_target(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &self.image_sampler, t, generation);
         #[cfg(test)]
         { self.layers.binds += 1; }
     }
@@ -391,7 +432,7 @@ impl Renderer {
                     t.images.resize_with(page + 1, || None);
                 }
                 t.images[page] = Some(Self::bind_group(
-                    device, &self.bind_layout, &self.globals, outlines, &self.atlas, texture, Some(&t.projection),
+                    device, &self.bind_layout, &self.globals, outlines, &self.atlas, texture, &self.image_sampler, Some(&t.projection),
                 ));
                 t.bound_images.push((page, ver));
                 #[cfg(test)]
@@ -407,7 +448,7 @@ impl Renderer {
                     t.glyphs.resize_with(page + 1, || None);
                 }
                 t.glyphs[page] = Some(Self::bind_group(
-                    device, &self.bind_layout, &self.globals, outlines, texture, texture, Some(&t.projection),
+                    device, &self.bind_layout, &self.globals, outlines, texture, texture, &self.image_sampler, Some(&t.projection),
                 ));
                 t.bound_glyphs.push((page, ver));
                 #[cfg(test)]
