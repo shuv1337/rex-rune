@@ -1980,6 +1980,12 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook) -> El {
             };
             let mut h = DefaultHasher::new();
             frame.row_hashes[y].hash(&mut h);
+            if m.ligatures {
+                // Only the boundary affects shaping, not the destination of a whole link.
+                for pair in cells.windows(2) {
+                    pair[1].breaks_ligature_after(&pair[0]).hash(&mut h);
+                }
+            }
             (
                 &marks,
                 frame.bg,

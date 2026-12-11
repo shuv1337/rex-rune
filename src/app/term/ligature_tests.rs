@@ -179,11 +179,14 @@ fn two_row_terminal() -> ghostty_vt::Terminal {
 }
 
 #[test]
-fn a_new_osc8_boundary_rebuilds_the_grid_row_without_changing_its_text() {
+fn a_new_osc8_boundary_rebuilds_the_grid_row_only_when_ligatures_are_on() {
     let mut terminal = two_row_terminal();
     let mut renderer = Renderer::new().unwrap();
     terminal.vt_write(b"\x1b[?25l->\r\n->");
     let first = renderer.frame(&terminal).unwrap();
+    let mut plain = grid_runtime(first.clone(), false);
+    plain.frame(1. / 60.);
+    let plain_row = row_runs(&plain, 0);
     let mut rt = grid_runtime(first, true);
     rt.frame(1. / 60.);
     let first = row_runs(&rt, 0);
@@ -196,7 +199,12 @@ fn a_new_osc8_boundary_rebuilds_the_grid_row_without_changing_its_text() {
         next.cells[0][1].link.as_deref(),
         Some("https://example.test")
     );
-    rt.update(|s, _| s.term.frame = Some(Arc::new(next)));
+    let next = Arc::new(next);
+    plain.update(|s, _| s.term.frame = Some(Arc::clone(&next)));
+    plain.frame(1. / 60.);
+    assert_eq!(row_runs(&plain, 0), plain_row);
+
+    rt.update(|s, _| s.term.frame = Some(next));
     rt.frame(1. / 60.);
     let rebuilt = row_runs(&rt, 0);
     assert_ne!(rebuilt.0, first.0);

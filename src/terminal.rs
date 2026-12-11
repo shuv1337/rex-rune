@@ -575,8 +575,7 @@ impl Frame {
         lines.join("\n")
     }
 }
-/// One cell's contribution to a row's hash: everything the grid's drawing reads from
-/// it. This is the one definition, so [`Frame::row_hashes`] and the view agree.
+/// One cell's contribution to the plain row hash in [`Frame::row_hashes`].
 pub fn cell_hash(cell: &Cell, h: &mut impl std::hash::Hasher) {
     use std::hash::Hash;
     cell.text.hash(h);
@@ -594,14 +593,9 @@ pub fn cell_hash(cell: &Cell, h: &mut impl std::hash::Hasher) {
 }
 
 fn row_hash(cells: &[Cell]) -> u64 {
-    use std::hash::Hash;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for cell in cells {
         cell_hash(cell, &mut h);
-    }
-    // Only the boundary affects row shaping; the destination of a whole link does not.
-    for pair in cells.windows(2) {
-        pair[1].breaks_ligature_after(&pair[0]).hash(&mut h);
     }
     std::hash::Hasher::finish(&h)
 }
