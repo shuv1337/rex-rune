@@ -410,6 +410,17 @@ pub struct Cell {
     /// The cell's OSC 8 hyperlink target.
     pub link: Option<Arc<str>>,
 }
+
+impl Cell {
+    /// Whether a style or link boundary separates this cell from the one before it.
+    pub fn breaks_ligature_after(&self, previous: &Self) -> bool {
+        self.fg != previous.fg
+            || self.bg != previous.bg
+            || self.style != previous.style
+            || self.link != previous.link
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Frame {
     pub cols: u16,
@@ -583,9 +594,14 @@ pub fn cell_hash(cell: &Cell, h: &mut impl std::hash::Hasher) {
 }
 
 fn row_hash(cells: &[Cell]) -> u64 {
+    use std::hash::Hash;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for cell in cells {
         cell_hash(cell, &mut h);
+    }
+    // Only the boundary affects row shaping; the destination of a whole link does not.
+    for pair in cells.windows(2) {
+        pair[1].breaks_ligature_after(&pair[0]).hash(&mut h);
     }
     std::hash::Hasher::finish(&h)
 }

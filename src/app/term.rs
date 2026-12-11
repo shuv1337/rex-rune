@@ -1322,6 +1322,7 @@ impl Segment {
 /// those three features, keeping kern off. Leave the run plain if the font changes its width.
 fn ligature_span(text: &str, spans: &[Span], m: &Metrics) -> Option<rune::SpanStyle> {
     let features = rune::SpanStyle::new(0, text.len()).features(LIGATURE_FEATURES);
+    let (_, plain) = rune::text::content_widths(text, spans, m.style);
     let (_, advance) = rune::text::content_widths_styled(
         text,
         spans,
@@ -1329,7 +1330,9 @@ fn ligature_span(text: &str, spans: &[Span], m: &Metrics) -> Option<rune::SpanSt
         m.style,
         rune::text::RichLayoutOptions::default(),
     );
-    ((advance - text.len() as f32 * m.cell.0).abs() < 0.01).then_some(features)
+    // Both layouts sum actual glyph advances. Multiplying a single cell advance does
+    // not accumulate the rounding error of a long run of those advances.
+    ((advance - plain).abs() <= plain * (8. * f32::EPSILON)).then_some(features)
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq)]
@@ -1349,11 +1352,13 @@ struct Marks<'a> {
     corners: [bool; 4],
     search: &'a [(usize, usize, bool)],
     cursor: Option<usize>,
+    echo_from: Option<usize>,
 }
 
 impl Marks<'_> {
     fn unligated_at(&self, col: usize) -> bool {
         self.cursor == Some(col)
+            || self.echo_from.is_some_and(|start| col >= start)
             || self.selection.is_some_and(|(a, b)| (a..=b).contains(&col))
             || self.search.iter().any(|&(a, b, _)| (a..=b).contains(&col))
     }
@@ -1600,13 +1605,9 @@ fn row_pass(
                 && !marks.unligated_at(col);
             if m.ligatures
                 && segment.as_ref().is_some_and(|s| {
-                    let previous = &cells[col - 1];
                     s.ligate != ligate
                         || s.style != Some(style)
-                        || previous.fg != cell.fg
-                        || previous.bg != cell.bg
-                        || previous.style != cell.style
-                        || previous.link != cell.link
+                        || cell.breaks_ligature_after(&cells[col - 1])
                 })
                 && let Some(done) = segment.take().and_then(|s| s.finish(m))
             {
@@ -1949,13 +1950,8 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook) -> El {
     let rows = |mut grid: El, pass: RowPass| {
         for (y, cells) in frame.cells.iter().enumerate().skip(start).take(visible) {
             let selected = selected_on(y);
-            // Local echo covers part of this row with independently drawn cells.
             let m = &Metrics {
-                ligatures: m.ligatures
-                    && pass != RowPass::Background
-                    && !echo_overlay
-                        .as_ref()
-                        .is_some_and(|echo| usize::from(echo.row) == y),
+                ligatures: m.ligatures && pass != RowPass::Background,
                 ..*m
             };
             let marks = Marks {
@@ -1975,6 +1971,12 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook) -> El {
                 cursor: visible_cursor
                     .filter(|&(_, row)| m.ligatures && usize::from(row) == y)
                     .map(|(col, _)| usize::from(col)),
+                // Predicted input replaces cells from here on. A ligature to its
+                // left must not extend underneath the independent echo overlay.
+                echo_from: echo_overlay
+                    .as_ref()
+                    .filter(|echo| m.ligatures && usize::from(echo.row) == y)
+                    .map(|echo| usize::from(echo.start_col)),
             };
             let mut h = DefaultHasher::new();
             frame.row_hashes[y].hash(&mut h);

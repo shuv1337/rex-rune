@@ -65,7 +65,7 @@ pub fn summary(s: &Workspace) -> String {
 fn metrics_card(s: &Workspace, inks: &Inks) -> El {
     let font = &s.settings.terminal.font;
     let unit = font.spacing_unit;
-    let ligatures_available = font.spacing() == 0;
+    let ligatures_available = font.ligatures_available();
     let ligatures_help = if ligatures_available {
         "Join character sequences in fonts that support them."
     } else {
@@ -282,7 +282,10 @@ impl Workspace {
             &self.settings.terminal.font,
         );
         metrics.ligatures = metrics.ligatures
-            && super::fonts::primary_covers_ascii(self.terminal_family.or(self.stand_in_family));
+            && super::fonts::primary_covers_ascii(
+                self.terminal_family.or(self.stand_in_family),
+                metrics.style,
+            );
         metrics
     }
 

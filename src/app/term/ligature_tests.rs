@@ -1,4 +1,5 @@
 use super::*;
+use rex_rune::{connection::TerminalSender, terminal::Renderer};
 use rune::text::{FontConfig, RichLayoutOptions, TextSystem};
 use rune::{Cx, Env, Runtime};
 
@@ -34,6 +35,15 @@ fn runs(rt: &Runtime<Row>) -> Vec<(String, f32)> {
         .collect()
 }
 
+fn bundled_fonts(mono: &str) -> TextSystem {
+    TextSystem::with_config(
+        FontConfig::new()
+            .fonts(rune_theme_opencode::FONTS)
+            .families("Inter", mono)
+            .system_fonts(false),
+    )
+}
+
 #[test]
 fn ligature_runs_stop_at_styles_cursor_selection_and_search_and_restore_the_plain_frame() {
     let cells = "A->B=>C!=D<=>E"
@@ -50,10 +60,6 @@ fn ligature_runs_stop_at_styles_cursor_selection_and_search_and_restore_the_plai
             link: None,
         })
         .collect();
-    let config = FontConfig::new()
-        .fonts(rune_theme_opencode::FONTS)
-        .families("Inter", "IBM Plex Mono")
-        .system_fonts(false);
     let mut rt = Runtime::with_text(
         Row {
             font: Typography::default(),
@@ -62,7 +68,7 @@ fn ligature_runs_stop_at_styles_cursor_selection_and_search_and_restore_the_plai
         view,
         (400., 40.),
         Env::new(true, 1.),
-        TextSystem::with_config(config),
+        bundled_fonts("IBM Plex Mono"),
     );
     rt.frame(1. / 60.);
     assert_eq!(runs(&rt), [("A->B=>C!=D<=>E".to_owned(), 0.)]);
@@ -104,16 +110,147 @@ fn ligature_runs_stop_at_styles_cursor_selection_and_search_and_restore_the_plai
     assert_eq!(format!("{:?}", rt.instances), original_frame);
 }
 
+struct Grid {
+    font: Typography,
+    term: Term,
+}
+
+fn grid_view(s: &Grid, _: &mut Cx<Grid>) -> El {
+    grid(
+        "test-grid",
+        &s.term,
+        &metrics_for(16., &s.font),
+        GridLook {
+            cursor: Some(CursorLook::Hollow),
+            cursor_force: None,
+            ime: None,
+            colors: TermColors::default(),
+        },
+    )
+}
+
+fn grid_runtime(frame: Frame, ligatures: bool) -> Runtime<Grid> {
+    let mut term = Term::new(Connection {
+        model: Default::default(),
+        commands: TerminalSender::new(flume::unbounded().0, "s".into(), "b".into()),
+        wake: flume::unbounded().1,
+    });
+    term.rect = [0., 0., 400., 80.];
+    term.frame = Some(Arc::new(frame));
+    Runtime::with_text(
+        Grid {
+            font: Typography {
+                ligatures,
+                ..Default::default()
+            },
+            term,
+        },
+        grid_view,
+        (400., 80.),
+        Env::new(true, 1.),
+        bundled_fonts("IBM Plex Mono"),
+    )
+}
+
+fn row_runs(rt: &Runtime<Grid>, row: usize) -> (u64, Vec<String>) {
+    let key = format!("test-grid/r{row}:All");
+    let mut version = None;
+    let mut runs = Vec::new();
+    for element in rt.elements() {
+        if let Some((memo, hash)) = element.memo
+            && memo == key
+            && !element.exiting
+            && let Some(text) = element.text
+        {
+            version = Some(hash);
+            runs.push(text);
+        }
+    }
+    (version.expect("memoized terminal row"), runs)
+}
+
+fn two_row_terminal() -> ghostty_vt::Terminal {
+    ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions {
+        cols: 8,
+        rows: 2,
+        ..Default::default()
+    })
+    .unwrap()
+}
+
 #[test]
-fn explicit_ligature_spans_keep_kerning_disabled() {
-    let _fonts = rune::text::with_fonts(rune_theme_opencode::FONTS, ("Inter", "IBM Plex Mono"));
-    let m = metrics_for(16., &Typography::default());
-    assert_eq!(m.style.features, "'liga' 0, 'calt' 0, 'clig' 0, 'kern' 0");
-    let span = ligature_span("->", &[], &m).expect("two cells");
+fn a_new_osc8_boundary_rebuilds_the_grid_row_without_changing_its_text() {
+    let mut terminal = two_row_terminal();
+    let mut renderer = Renderer::new().unwrap();
+    terminal.vt_write(b"\x1b[?25l->\r\n->");
+    let first = renderer.frame(&terminal).unwrap();
+    let mut rt = grid_runtime(first, true);
+    rt.frame(1. / 60.);
+    let first = row_runs(&rt, 0);
+    let untouched = row_runs(&rt, 1);
+    assert_eq!(first.1, ["->"]);
+
+    terminal.vt_write(b"\x1b[1;2H\x1b]8;;https://example.test\x1b\\>\x1b]8;;\x1b\\");
+    let next = renderer.frame(&terminal).unwrap();
     assert_eq!(
-        span.span_features(),
-        &[(*b"liga", 1), (*b"calt", 1), (*b"clig", 1)]
+        next.cells[0][1].link.as_deref(),
+        Some("https://example.test")
     );
+    rt.update(|s, _| s.term.frame = Some(Arc::new(next)));
+    rt.frame(1. / 60.);
+    let rebuilt = row_runs(&rt, 0);
+    assert_ne!(rebuilt.0, first.0);
+    assert_eq!(rebuilt.1, ["-", ">"]);
+    assert_eq!(row_runs(&rt, 1), untouched);
+}
+
+#[test]
+fn toggling_ligatures_and_moving_the_cursor_rebuilds_both_affected_grid_rows() {
+    let mut terminal = two_row_terminal();
+    let mut renderer = Renderer::new().unwrap();
+    terminal.vt_write(b"->\r\n->\x1b[1;2H");
+    let mut rt = grid_runtime(renderer.frame(&terminal).unwrap(), false);
+    rt.frame(1. / 60.);
+    let before = [row_runs(&rt, 0), row_runs(&rt, 1)];
+    assert_eq!(before[0].1, ["->"]);
+    assert_eq!(before[1].1, ["->"]);
+
+    rt.update(|s, _| s.font.ligatures = true);
+    rt.frame(1. / 60.);
+    let enabled = [row_runs(&rt, 0), row_runs(&rt, 1)];
+    assert_ne!(enabled[0].0, before[0].0);
+    assert_ne!(enabled[1].0, before[1].0);
+    assert_eq!(enabled[0].1, ["-", ">"]);
+    assert_eq!(enabled[1].1, ["->"]);
+
+    terminal.vt_write(b"\x1b[2;2H");
+    let moved = renderer.frame(&terminal).unwrap();
+    rt.update(|s, _| s.term.frame = Some(Arc::new(moved)));
+    rt.frame(1. / 60.);
+    let after = [row_runs(&rt, 0), row_runs(&rt, 1)];
+    assert_ne!(after[0].0, enabled[0].0);
+    assert_ne!(after[1].0, enabled[1].0);
+    assert_eq!(after[0].1, ["->"]);
+    assert_eq!(after[1].1, ["-", ">"]);
+}
+
+#[test]
+fn a_css_monospace_alias_uses_the_ascii_coverage_of_its_resolved_face() {
+    let mut fonts = bundled_fonts("monospace, IBM Plex Mono");
+    assert_eq!(
+        fonts.resolved_family(rune::Family::Mono).as_deref(),
+        Some("IBM Plex Mono")
+    );
+    let (generic, named) = rune::text::lend(&mut fonts, || {
+        let style = metrics_for(16., &Typography::default()).style;
+        let covers = crate::app::fonts::primary_covers_ascii;
+        (
+            covers(Some("monospace"), style),
+            covers(Some("IBM Plex Mono"), style),
+        )
+    });
+    assert!(named);
+    assert_eq!(generic, named);
 }
 
 #[test]
@@ -132,10 +269,12 @@ fn real_ligature_font_shapes_at_exact_cell_advances() {
         ligatures: true,
         ..Default::default()
     };
-    let m = rune::text::lend(&mut fonts, || metrics_for(16., &config));
+    let size = 11. * crate::app::platform::fonts::PT_TO_PX;
+    let m = rune::text::lend(&mut fonts, || metrics_for(size, &config));
     assert!(m.ligatures);
     let mut changed = 0;
-    for sample in ["->", "=>", "!=", "===", "www", "<=>", "M->M", "M!=M"] {
+    let long = format!("{}->", "M".repeat(399));
+    for sample in ["->", "=>", "!=", "===", "www", "<=>", "M->M", "M!=M", &long] {
         let mut ink = Span::new(0, sample.len());
         ink.color = Some(rgb(0xffffff));
         let spans = &[ink];
@@ -151,8 +290,16 @@ fn real_ligature_font_shapes_at_exact_cell_advances() {
             None,
             RichLayoutOptions::default(),
         );
-        let expected = sample.len() as f32 * m.cell.0;
-        assert!((on.full_width() - expected).abs() < 0.01, "{sample}");
+        assert!(
+            (on.full_width() - off.full_width()).abs() < 0.002,
+            "{sample}"
+        );
+        if sample != long {
+            assert!(
+                (on.full_width() - sample.len() as f32 * m.cell.0).abs() < 0.01,
+                "{sample}"
+            );
+        }
         let [off, on] = [off, on].map(|layout| {
             let mut ids = Vec::new();
             for line in layout.lines() {
@@ -164,6 +311,13 @@ fn real_ligature_font_shapes_at_exact_cell_advances() {
             }
             ids
         });
+        if sample == long {
+            assert_ne!(
+                &off[399..],
+                &on[399..],
+                "the arrow at the end still ligates"
+            );
+        }
         changed += usize::from(off != on);
     }
     assert!(

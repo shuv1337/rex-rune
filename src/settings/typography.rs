@@ -133,8 +133,12 @@ pub struct Typography {
     pub bold_italic: BoldItalic,
 }
 impl Typography {
+    pub fn ligatures_available(&self) -> bool {
+        self.spacing() == 0
+    }
+
     pub fn ligatures_effective(&self) -> bool {
-        self.ligatures && self.spacing() == 0
+        self.ligatures && self.ligatures_available()
     }
 
     /// The row height adjustment, within its range whatever the file said.
