@@ -138,7 +138,6 @@ impl Intent {
                 super::slots::workspaces::GOTO,
                 super::slots::workspaces::goto_args(*index),
             ),
-            Self::Switcher => ("session.switch", Value::Null),
             Self::AddHost => ("client.host.add", Value::Null),
             Self::RemoveHost(_) => ("client.host.remove", Value::Null),
             Self::NewSession => ("session.new", Value::Null),
@@ -476,6 +475,7 @@ pub enum PanelKind {
     /// Add to workspace…: a new one or a saved one for this session or tab.
     AddToWorkspace(super::navigation::Visit),
     Activity,
+    Terminals,
     Ports(super::ports::Target),
     ProgramResume(super::program_resume::Target),
     Hosts(String),
@@ -631,6 +631,7 @@ impl Panel {
                 | PanelKind::WorkspaceRow(_)
                 | PanelKind::AddToWorkspace(_)
                 | PanelKind::Activity
+                | PanelKind::Terminals
                 | PanelKind::Ports(_)
                 | PanelKind::ProgramResume(_)
                 | PanelKind::Hosts(_)
@@ -1113,6 +1114,9 @@ impl Workspace {
         }
         if matches!(panel.kind, PanelKind::Activity) {
             return self.activity_entries(&lower);
+        }
+        if matches!(panel.kind, PanelKind::Terminals) {
+            return self.terminal_entries(&query);
         }
         if matches!(panel.kind, PanelKind::SwitchHost) {
             let rows = (0..self.hosts.len())

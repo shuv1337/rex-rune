@@ -75,7 +75,7 @@ impl Run {
 }
 
 pub struct Terminal<'a> {
-    pub tab: KnownTab<'a>,
+    pub(super) tab: KnownTab<'a>,
     pub host_id: HostId,
     pub name: String,
     pub section: Section,
@@ -88,6 +88,10 @@ pub struct Terminal<'a> {
     pub icon: &'static super::program_icons::ProgramIcon,
 }
 
+pub(super) fn terminal_key(host: HostId, session: &str, window: &str) -> String {
+    format!("terminal:{}:{}:{session}:{window}", host.0, session.len())
+}
+
 impl Terminal<'_> {
     pub fn target(&self) -> NoteTarget {
         NoteTarget {
@@ -98,13 +102,7 @@ impl Terminal<'_> {
     }
 
     pub fn key(&self) -> String {
-        let session = &self.tab.session.session_id;
-        format!(
-            "terminal:{}:{}:{session}:{}",
-            self.host_id.0,
-            session.len(),
-            self.tab.id
-        )
+        terminal_key(self.host_id, &self.tab.session.session_id, self.tab.id)
     }
 
     /// Never fold away the terminal with the keyboard.
@@ -157,7 +155,14 @@ impl Workspace {
         let age = shown
             .then(|| self.tab_clock(tab.host, session, id, state, now))
             .flatten();
-        let word = shown.then(|| tab_word(&activity, unseen, bell)).flatten();
+        let word = match (section, activity.progress) {
+            _ if !shown => None,
+            // The heading already says Paused.
+            (Section::Paused, Some(TerminalProgress::Paused(percent))) => {
+                percent.map(|n| (Cow::Owned(format!("{n}%")), super::theme::warning()))
+            }
+            _ => tab_word(&activity, unseen, bell),
+        };
         let name = tab_name_or(model, tab.window, self.generated_titles(), || {
             format!("{} tab {}", tab.session.label, tab.position)
         });

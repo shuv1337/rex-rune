@@ -71,6 +71,7 @@ mod stats;
 mod tab_icons;
 mod tabs;
 mod term;
+mod terminal_list;
 mod terminal_page;
 mod terminals;
 mod theme;
@@ -324,6 +325,10 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
     if let Some(delay) = next_activity {
         tx.wake_after(delay);
     }
+    let (terminals_changed, next_terminal) = s.poll_terminal_list(now);
+    if let Some(delay) = next_terminal {
+        tx.wake_after(delay);
+    }
     let (server_changed, next_server) = s.refresh_server_at(now);
     if let Some(delay) = next_server {
         tx.wake_after(delay);
@@ -345,6 +350,7 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
         || focus_history_changed
         || toolbar_changed
         || activity_changed
+        || terminals_changed
         || server_changed
         || appearance_changed;
     changed |= s.sync_rearrange() | s.end_switcher_drag_outside(tx);
