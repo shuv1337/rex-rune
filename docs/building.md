@@ -405,7 +405,8 @@ through `[patch]` in [`Cargo.toml`](../Cargo.toml):
 
 - [`vendor/rune/`](../vendor/rune/README.md): just the `rune` crate from
   `anomalyco/rune` at `9eb34a72b9e9b841d81deb2b2325ed2500dd73d5` (MIT).
-  Upstream chooses Mailbox for frame-callback-paced Wayland surfaces. Rex keeps
+  Upstream prefers Mailbox for frame-callback-paced Wayland surfaces at the
+  default latency and FIFO when frame latency is explicitly 1. Rex keeps
   its top-level presentation override, `Tx::system_dark`, GSettings bus handling,
   3 pt native titlebar drag threshold and a read-only `Runtime::ime_purpose` for
   its tests. The other Rune crates and four of the five upstream registry

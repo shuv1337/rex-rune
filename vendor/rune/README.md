@@ -101,7 +101,7 @@ desktop's session bus out of reach
 button layout, and an earlier test in the set starts the settings portal
 listener, which stores the desktop's own layout. Unsetting the variable is not
 enough, since zbus then finds the bus under `/run/user/<uid>/bus`. At
-`2b7af1de` all 143 selected tests passed that way, including
+`9eb34a72` all 141 selected tests passed that way, including
 `el::tx::cold_tests::default_tx_is_small_and_boxes_nothing` (400-byte ceiling;
 `Tx` is 344 bytes on x86_64 Linux both with and without the patch), and the
 patched crate checks for `wasm32-unknown-unknown` with and without default
@@ -110,7 +110,7 @@ features.
 (upstream [#4621](https://github.com/anomalyco/rune/pull/4621), picked up by
 the `text_scale` filter), which failed on unpatched `9917f7d5` by comparing
 Latin and CJK baselines in the machine's installed fonts, also passes at
-`2b7af1de`. Checking these tests needs an upstream checkout with the patches
+`9eb34a72`. Checking these tests needs an upstream checkout with the patches
 applied: alone, `vendor/rune/crates/rune/Cargo.toml` has no `[patch]` table and
 cannot resolve `parley_engine`. With the bus in reach on a desktop holding a
 Close-only layout, one of these tests passed alone but failed in the set, even
