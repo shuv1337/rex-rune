@@ -183,7 +183,11 @@ fn show_all(expanded: bool) -> El {
     row()
         .key("terminals-show-all")
         .role("button")
-        .label(label)
+        .label(if expanded {
+            "Show fewer running"
+        } else {
+            "Show all running"
+        })
         .h(HEADER)
         .px(10.)
         .center_y()

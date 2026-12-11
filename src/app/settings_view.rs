@@ -328,7 +328,7 @@ fn interface(s: &Workspace) -> El {
                 ),
                 setting_wide(
                     "Tab position",
-                    "Sidebar and By state use the top bar when the sidebar is closed.",
+                    "Sidebar and By state show tabs in the toolbar when the sidebar is closed.",
                     segmented_fixed(
                         "tab-position",
                         (3. * SEGMENT).min(row_room(s)),

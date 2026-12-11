@@ -357,7 +357,10 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
     if let Some(panel) = &mut s.panel
         && std::mem::take(&mut panel.reveal)
     {
-        tx.scroll_into_view(format!("entry:{}", panel.selected));
+        tx.scroll_into_view(panel.entry_key(
+            panel.selected,
+            panel.row.as_ref().map(|(_, id)| id.as_str()),
+        ));
         changed = true;
     }
     // Reveal the active tab after selection, resize, sidebar and window-button changes, and

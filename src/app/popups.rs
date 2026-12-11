@@ -258,6 +258,9 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
     let host_filter = matches!(panel.kind, PanelKind::HostFilter);
     let activity = matches!(panel.kind, PanelKind::Activity);
     let terminals = matches!(panel.kind, PanelKind::Terminals);
+    let coverage = (activity || terminals)
+        .then(|| s.activity_coverage())
+        .filter(|line| !line.is_empty());
     let ports = matches!(panel.kind, PanelKind::Ports(_)).then(|| s.ports_coverage());
     let resume = s
         .program_resume_target()
@@ -389,7 +392,11 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
             - directory_extra
             - ports_extra
             - resume_extra
-            - if activity { 28. } else { 0. }
+            - if activity || coverage.is_some() {
+                28.
+            } else {
+                0.
+            }
             - footer_count as f32 * 29.
             - if inspector { 0. } else { 56. })
         .max(60.),
@@ -592,7 +599,7 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
                 };
             let mut r = list_row(
                 Row {
-                    key: format!("entry:{i}"),
+                    key: panel.entry_key(i, entry.id.as_deref()),
                     surface: surface_id,
                     activity: entry.activity.as_ref(),
                     program: entry.program,
@@ -727,7 +734,7 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
             list_rows += 1;
         }
     }
-    if list_rows == 0 {
+    if list_rows == 0 && !(terminals && coverage.is_some()) {
         let empty = match panel.kind {
             PanelKind::Activity if s.query().is_empty() => "Nothing needs you.".into(),
             PanelKind::Activity => "No matching activity.".into(),
@@ -894,7 +901,9 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
                 .child(
                     TextInput::new(&panel.inputs[0])
                         .placeholder(placeholder)
-                        .active_descendant(active_descendant.map(|i| format!("entry:{i}")))
+                        .active_descendant(active_descendant.map(|i| {
+                            panel.entry_key(i, entries.get(i).and_then(|e| e.id.as_deref()))
+                        }))
                         // A magnifying glass marks search fields only.
                         .leading_icon(if matches!(panel.kind, PanelKind::Directory(_)) {
                             &FOLDER
@@ -921,10 +930,7 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
                 .children(activity.then(|| activity_view(s))),
         );
     }
-    if activity
-        && let coverage = s.activity_coverage()
-        && !coverage.is_empty()
-    {
+    if let Some(coverage) = coverage {
         surface = surface.child(
             row()
                 .h(28.)

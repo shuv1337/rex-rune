@@ -54,21 +54,26 @@ pub(super) fn host_header(s: &Workspace, index: usize, terminals: Option<usize>)
             })
             .child(glyph(&PLUS, 13., rgb(muted_on_rail())))
     } else if terminals.is_some() {
-        text("Retry")
+        row()
             .key(format!("retry-host:{index}"))
             .role("button")
             .label(format!("Retry connection to {}", config.label))
             .help(s.hosts[index].model.status.clone())
-            .font(medium(11.5))
-            .color(rgb(accent()))
+            .h(22.)
             .px(6.)
+            .center()
+            .radius(6.)
+            .hover(tint(0.06))
+            .press(tint(0.1))
             .cursor(Cursor::Pointer)
             .preserve_focus_on_press(true)
+            .tab_index(-1)
             .on_press(move |s: &mut Workspace, tx: &mut Tx| {
                 s.clear_focus_history_walk();
                 s.send(index, HostCommand::Reconnect);
                 tx.blur();
             })
+            .child(text("Retry").font(medium(11.5)).color(rgb(accent())))
     } else {
         el().key(format!("host-new-session-slot:{index}"))
             .size(22., 22.)
@@ -144,16 +149,20 @@ pub(super) fn host_header(s: &Workspace, index: usize, terminals: Option<usize>)
                     .shrink(),
                 ),
         )
-        .children(terminals.filter(|_| connected).map(|count| {
-            text(count.to_string())
-                .key(format!("machine-count:{index}"))
-                .label(format!(
-                    "{count} terminal{}",
-                    if count == 1 { "" } else { "s" }
-                ))
-                .font(medium(10.5))
-                .color(rgb(muted_on_rail()))
-        }))
+        .children(
+            terminals
+                .filter(|_| connected && !s.hosts[index].model.activity_reading)
+                .map(|count| {
+                    text(count.to_string())
+                        .key(format!("machine-count:{index}"))
+                        .label(format!(
+                            "{count} terminal{}",
+                            if count == 1 { "" } else { "s" }
+                        ))
+                        .font(medium(10.5))
+                        .color(rgb(muted_on_rail()))
+                }),
+        )
         .child(plus)
 }
 
@@ -991,8 +1000,21 @@ pub fn sidebar(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
                     |s, tx| s.perform(Intent::ChooseHost(String::new()), tx),
                 )),
         )
-        .child(find)
-        .child(area);
+        .child(find);
+    if by_state
+        && let coverage = s.activity_coverage()
+        && !coverage.is_empty()
+    {
+        panel = panel.child(
+            text(coverage)
+                .key("terminal-coverage")
+                .mx(18.)
+                .font(ui(11.))
+                .color(rgb(muted_on_rail()))
+                .wrap(),
+        );
+    }
+    panel = panel.child(area);
     if overflow {
         panel = panel.child(fx.hint_el());
     }

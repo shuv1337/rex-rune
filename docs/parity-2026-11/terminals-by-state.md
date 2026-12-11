@@ -8,10 +8,11 @@ adapted to the local tab, workspace and activity models on `f0147521`.
 One row is one known tab of a connected host. A session the status sweep has
 not reached yet can have no rows. The rail applies the sidebar host filter
 with its active-host exception, regardless of the old session tree's disclosure
-state. Machine counts include folded rows. The finder includes all connected
-hosts and all runs. Neither surface subscribes, attaches, acknowledges activity
-or asks for titles, processes or layouts. Only the ordinary Sidebar position
-requests session-tree prefetch.
+state. Both surfaces show Activity coverage while results are incomplete.
+Machine counts include folded rows and wait for that machine's sweep to finish.
+The finder includes all connected hosts and all runs. Neither surface
+subscribes, attaches, acknowledges activity or asks for titles, processes
+or layouts. Only the ordinary Sidebar position requests session-tree prefetch.
 
 The tab keeps its explicit label or the cached title the toolbar would use.
 In place of a default label without a title it shows `<session> tab <n>`.
@@ -47,12 +48,15 @@ Closing a tab never selects another machine on account of state order.
 The tab menu, double-click rename and middle-click close use the captured
 target and normal confirmation policy. Sorted rows do not accept reordering
 drags. Tab numbers and relative moves still refer to the session's own order.
+Known limit: if opening a tab reorders the rail between clicks, a double-click
+may not start rename.
 
 ## Checks
 
 - `terminals_tests` exercises classification, folded counts, cached names,
   duplicate IDs across machines, clocks, filter visibility, offline Retry,
-  captured actions and selection on a host wake or timer. Its local listing
+  incomplete coverage, a host wake between press and release, and selection
+  as the first result arrives or a hold expires. Its local listing
   test observes the host command queues while opening, expanding, searching
   and dismissing the finder.
 - `settings` and `settings_tests` cover legacy files, the two-key merge,
@@ -70,7 +74,7 @@ drags. Tab numbers and relative moves still refer to the session's own order.
   surfaces do not add requests.
 
 For each capture use a fresh directory and a separate invocation. `REX_276`
-is `rail`, `machines`, `finder`, `filtered` or `settings`, followed by `-dark`
+is `rail`, `reading`, `machines`, `finder`, `filtered` or `settings`, followed by `-dark`
 or `-light`, optionally `-min` for 640×480 with toolbar buttons hidden
 instead of 1024×700. The fixture has eight machines, two offline.
 

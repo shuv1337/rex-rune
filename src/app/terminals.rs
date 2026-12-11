@@ -61,7 +61,15 @@ pub enum Run {
 }
 
 impl Run {
-    pub fn update(previous: Option<Self>, activity: &TabActivity, now: Instant) -> Self {
+    pub fn update(
+        previous: Option<Self>,
+        activity: &TabActivity,
+        bell: bool,
+        now: Instant,
+    ) -> Self {
+        if bell {
+            return Self::Inactive;
+        }
         match Section::reported(activity) {
             Section::Running => Self::Active,
             Section::NeedsYou | Section::Paused => Self::Inactive,

@@ -47,6 +47,7 @@ fn key(ws: &Workspace, host: usize, id: &str) -> String {
 fn the_rail_folds_runs_counts_all_and_never_prefetches_or_acknowledges() {
     let (mut ws, rx) = fixture();
     ws.settings.hosts[1].collapsed = true;
+    ws.hosts[1].model.activity_reading = false;
     ws.hosts[1].model.background_views.insert("other".into());
     ws.unseen_bells.clear();
     ws.hosts[0]
@@ -123,7 +124,7 @@ fn the_filter_keeps_the_active_machine_but_the_finder_includes_hidden_hosts() {
     let entries = rt.state.entries();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].id.as_deref(), Some(hidden.as_str()));
-    click(&mut rt, "entry:0");
+    click(&mut rt, &format!("entry:{hidden}"));
     settle(&mut rt);
     assert_eq!(rt.state.active, 1);
     assert!(has(&rt, &hidden) && has(&rt, "host:1") && has(&rt, "host:0"));
@@ -150,6 +151,90 @@ fn offline_machines_retry_without_listing_stale_tabs() {
     assert!(rt.state.terminal_entries("test-1").is_empty());
     click(&mut rt, "retry-host:1");
     assert!(matches!(rx[1].try_recv(), Ok(HostCommand::Reconnect)));
+}
+
+#[test]
+fn incomplete_inventory_explains_empty_results_and_withholds_machine_counts() {
+    let (mut ws, _rx) = fixture();
+    ws.hosts[0].model.views.clear();
+    ws.hosts[1].model.connected = false;
+    ws.set_tab_position(TabPosition::ByState);
+    let mut rt = runtime_at(ws, (640., 480.));
+    settle(&mut rt);
+    let line = "1 host is not connected. Reading activity…";
+    assert_eq!(element_text(&rt, "terminal-coverage"), [line]);
+    assert!(!has(&rt, "machine-count:0"));
+    click(&mut rt, "session-search");
+    settle(&mut rt);
+    assert!(element_text(&rt, "menu-surface").iter().any(|t| t == line));
+    assert!(!shown(&rt, "No terminals on connected machines."));
+    rt.update(|s, _| s.hosts[0].model.activity_reading = false);
+    settle(&mut rt);
+    assert_eq!(element_text(&rt, "machine-count:0"), ["0"]);
+    assert_eq!(
+        element_text(&rt, "terminal-coverage"),
+        ["1 host is not connected."]
+    );
+}
+
+/// Both machines have a tab named build. Machine 1's view arrives first;
+/// machine 0's will take its place at the top of Running.
+fn finder_during_sweep() -> (Runtime<Workspace>, Vec<flume::Receiver<HostCommand>>) {
+    let (mut ws, rx) = fixture();
+    for host in &mut ws.hosts {
+        let mut next = host.model.clone();
+        next.views.remove("s");
+        *host.connection.model.lock().unwrap() = next;
+        host.model.views.clear();
+    }
+    ws.set_tab_position(TabPosition::ByState);
+    ws.switch_or_find();
+    let mut rt = runtime(ws);
+    settle(&mut rt);
+    assert!(rt.state.entries().is_empty());
+    rt.update(|s, tx| s.sync(1, tx));
+    settle(&mut rt);
+    assert_eq!(rt.state.entries().len(), 1);
+    (rt, rx)
+}
+
+#[test]
+fn enter_keeps_the_first_result_that_arrived_after_opening_an_empty_finder() {
+    let (mut rt, rx) = finder_during_sweep();
+    rt.update(|s, tx| s.sync(0, tx));
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.entries()[0].id.as_deref(),
+        Some(key(&rt.state, 0, "build").as_str())
+    );
+    press(&mut rt, Key::Enter);
+    assert!(rx[1].try_iter().any(
+        |c| matches!(c, HostCommand::Navigate { session, window, .. }
+        if session == "other" && window.as_deref() == Some("build"))
+    ));
+}
+
+#[test]
+fn a_finder_press_never_opens_the_terminal_that_moved_under_it() {
+    let (mut rt, rx) = finder_during_sweep();
+    let first = format!("entry:{}", key(&rt.state, 1, "build"));
+    let [x, y, w, h] = rect(&rt, &first);
+    let (x, y) = (x + w / 2., y + h / 2.);
+    rt.pointer_down(x, y);
+    settle(&mut rt);
+    rt.update(|s, tx| s.sync(0, tx));
+    settle(&mut rt);
+    let replacement = format!("entry:{}", key(&rt.state, 0, "build"));
+    let [left, top, w, h] = rect(&rt, &replacement);
+    assert!((left..left + w).contains(&x) && (top..top + h).contains(&y));
+    rt.pointer_up(x, y);
+    settle(&mut rt);
+    assert!(
+        !rx[0]
+            .try_iter()
+            .any(|c| matches!(c, HostCommand::Navigate { .. }))
+    );
+    assert!(rt.state.panel.is_some() || rt.state.active == 1);
 }
 
 #[test]
@@ -260,7 +345,7 @@ fn a_sorted_row_opens_its_own_menu_and_closes_only_its_captured_tab() {
 }
 
 /// REX_276 selects one scene, for example `rail-dark`, `finder-light-min`,
-/// `filtered-dark-min`, `settings-light` or `machines-light-min`.
+/// `reading-dark`, `filtered-dark-min`, `settings-light` or `machines-light-min`.
 #[test]
 #[ignore = "run individually with REX_TEST_SNAP_DIR"]
 fn by_state_draw() {
@@ -284,6 +369,7 @@ fn by_state_draw() {
     {
         ws.settings.hosts[i].label = (*label).into();
         ws.hosts[i].model.connected = !matches!(i, 4 | 6);
+        ws.hosts[i].model.activity_reading = i == 7 || scene.starts_with("reading");
     }
     let now = Instant::now();
     use ProgramState::*;
@@ -336,7 +422,7 @@ fn by_state_draw() {
         ),
     ] {
         // Fit a representative of every section above the fold at 1024 pt.
-        if scene.starts_with("rail") && id == "tests" {
+        if scene.starts_with("reading") || (scene.starts_with("rail") && id == "tests") {
             continue;
         }
         let m = &mut ws.hosts[host].model;
@@ -574,6 +660,23 @@ fn epoch_free_ages_then_server_order_survive_percentage_changes_and_folding() {
         assert!(running[3].folded(3));
         assert!(!running[4].folded(4), "the focused terminal stays visible");
     }
+}
+
+#[test]
+fn acknowledging_a_bell_does_not_restore_the_running_hold() {
+    let (mut ws, _rx) = fixture();
+    let now = Instant::now();
+    ws.track_activity_times_at(0, now);
+    record(&mut ws, 0, "build", ProgramState::Idle, None);
+    ws.track_activity_times_at(0, now);
+    assert_eq!(section(&ws, now), Section::Running);
+    ws.ring_bells(0, vec![("other".into(), "build".into())]);
+    ws.track_activity(0);
+    assert_eq!(section(&ws, now), Section::NeedsYou);
+    ws.hosts[0].model.selected = Some("other".into());
+    ws.track_activity(0);
+    assert!(!ws.bell_on(0, "build"));
+    assert_eq!(section(&ws, now + Duration::from_secs(1)), Section::Idle);
 }
 
 #[test]

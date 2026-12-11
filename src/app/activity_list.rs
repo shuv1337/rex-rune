@@ -157,13 +157,19 @@ impl Workspace {
                         Some(_) => candidate.map(|a| if a.reported { a } else { Age::live(now) }),
                         None => candidate,
                     };
+                    let run = Run::update(
+                        previous.map(|p| p.run),
+                        &activity,
+                        self.unseen_bells.contains(&key),
+                        now,
+                    );
                     next.push((
                         key,
                         TabTime {
                             epoch: model.activity_epoch,
                             state,
                             age,
-                            run: Run::update(previous.map(|p| p.run), &activity, now),
+                            run,
                         },
                     ));
                 }
