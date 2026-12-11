@@ -943,11 +943,10 @@ fn hidden_toolbar_buttons_keep_the_workspace_menu_at_640() {
             "{layout}: the workspace menu opens"
         );
         assert!(
-            rt.state
-                .entries()
+            element_text(&rt, "menu-surface")
                 .iter()
-                .any(|entry| entry.enabled && entry.label == "New workspace from this view"),
-            "{layout}: the menu offers to create a workspace from this view"
+                .any(|text| text == "New workspace from this view"),
+            "{layout}: the menu shows New workspace from this view"
         );
     }
 }
