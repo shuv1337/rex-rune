@@ -742,10 +742,10 @@ fn write_capture(
     adapter: impl FnOnce() -> String,
 ) {
     if matches!(content, CaptureContent::Drawn) {
-        let mut rgba = pixels.chunks_exact(4);
+        let (rgba, _) = pixels.as_chunks::<4>();
         assert!(
-            rgba.next()
-                .is_some_and(|first| rgba.any(|pixel| pixel != first)),
+            rgba.split_first()
+                .is_some_and(|(first, rest)| rest.iter().any(|pixel| pixel != first)),
             "Capture {} is a single colour on {} (RUNE_GPU_BACKEND={:?}). \
              On Linux try unsetting RUNE_GPU_BACKEND and selecting a working Vulkan ICD with VK_DRIVER_FILES.",
             path.display(),
