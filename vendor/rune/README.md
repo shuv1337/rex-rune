@@ -99,21 +99,20 @@ desktop's session bus out of reach
 button layout, and an earlier test in the set starts the settings portal
 listener, which stores the desktop's own layout. Unsetting the variable is not
 enough, since zbus then finds the bus under `/run/user/<uid>/bus`. At
-`9917f7d5` 126 of the 127 selected tests passed that way, including
+`2b7af1de` all 143 selected tests passed that way, including
 `el::tx::cold_tests::default_tx_is_small_and_boxes_nothing` (400-byte ceiling;
-`Tx` is still 344 bytes with the patch, 336 without), and the patched crate
-checks for `wasm32-unknown-unknown` with and without default features. The one
-failure,
+`Tx` is 344 bytes on x86_64 Linux both with and without the patch), and the
+patched crate checks for `wasm32-unknown-unknown` with and without default
+features.
 `runtime::tests::row_baseline::system_text_scale_and_mixed_scripts_stay_baseline_aligned_and_secure_omits_tree_baseline`
-(new with upstream [#4621](https://github.com/anomalyco/rune/pull/4621), picked
-up by the `text_scale` filter), fails the same way on unpatched `9917f7d5`:
-it compares Latin and CJK baselines in the fonts installed on the machine
-(`latin=33 vs cjk=30.140625` at a 1.3 text scale with Noto Sans CJK). Checking
-it there needs that upstream checkout: alone,
-`vendor/rune/crates/rune/Cargo.toml` has no
-`[patch]` table and cannot resolve `parley_engine`. With the bus in reach on a desktop holding a
-Close-only layout, that one test passed alone but failed in
-the set, even with one test thread, so keep the bus out.
+(upstream [#4621](https://github.com/anomalyco/rune/pull/4621), picked up by
+the `text_scale` filter), which failed on unpatched `9917f7d5` by comparing
+Latin and CJK baselines in the machine's installed fonts, also passes at
+`2b7af1de`. Checking these tests needs an upstream checkout with the patches
+applied: alone, `vendor/rune/crates/rune/Cargo.toml` has no `[patch]` table and
+cannot resolve `parley_engine`. With the bus in reach on a desktop holding a
+Close-only layout, one of these tests passed alone but failed in the set, even
+with one test thread, so keep the bus out.
 
 Rex's [#271](https://github.com/shuv1337/rex-rune/issues/271) (rows a scroll
 brings into view stay missing from the accessibility tree) was not in this
@@ -240,9 +239,9 @@ against the upstream adapter at the new pin, so Rex carries the same fix.
   never touch the present mode. `rune-present`
   ([#5039](https://github.com/anomalyco/rune/pull/5039)) took frame timing and
   pacing out of this crate but not surface configuration, so the override
-   stays in `src/window/`. At `2b7af1de`, popups share the renderer setup in
-   `src/popup/gpu_surface.rs`, where they still pass `top_level: false`.
-   In-place transparency changes keep the window's existing present mode.
+  stays in `src/window/`. At `2b7af1de`, popups share the renderer setup in
+  `src/popup/gpu_surface.rs`, where they still pass `top_level: false`.
+  In-place transparency changes keep the window's existing present mode.
 - **IME purpose read-back:** `Runtime::ime_purpose` reports the content purpose
   sent with the frame's `ime_area` (`El::ime_purpose`), beside the public
   `ime_area` field, so Rex's headless tests can check that the terminal caret
