@@ -663,6 +663,16 @@ mod tests {
         use super::*;
         use std::{os::unix::net::UnixListener, thread};
 
+        /// Child entry point for the stale socket fixture. The parent owns the directory.
+        #[test]
+        #[ignore = "started by the stale socket test"]
+        fn bind_stale_socket_child() {
+            let Some(path) = std::env::var_os("REX_TEST_STALE_AGENT_SOCKET") else {
+                return;
+            };
+            let _listener = UnixListener::bind(path).unwrap();
+        }
+
         fn identities_frame(nkeys: u32) -> Vec<u8> {
             let mut body = vec![SSH_AGENT_IDENTITIES_ANSWER];
             body.extend_from_slice(&nkeys.to_be_bytes());
@@ -758,9 +768,21 @@ mod tests {
 
             // Stale / closed socket file -> connection refused
             let closed_sock = dir.path().join("closed.sock");
-            {
-                let _listener = UnixListener::bind(&closed_sock).unwrap();
-            }
+            // Bind after exec, so a sibling test's fork can't keep this listener alive.
+            // CLOEXEC closes inherited descriptors at exec, not at fork.
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "--ignored",
+                    "ssh::agent::tests::unix::bind_stale_socket_child",
+                ])
+                .env("REX_TEST_STALE_AGENT_SOCKET", &closed_sock)
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success(),
+                "could not create stale socket: {child:?}"
+            );
             let closed = probe_socket(&closed_sock);
             assert!(
                 matches!(closed, AgentHealth::NotAnswering(ref msg) if msg.contains("not listening")),
