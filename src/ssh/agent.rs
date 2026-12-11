@@ -661,7 +661,12 @@ mod tests {
     #[cfg(unix)]
     mod unix {
         use super::*;
-        use std::{os::unix::net::UnixListener, thread};
+        use std::{
+            os::unix::{fs::FileTypeExt, net::UnixListener},
+            process::{Command, Stdio},
+            thread,
+            time::Instant,
+        };
 
         /// Child entry point for the stale socket fixture. The parent owns the directory.
         #[test]
@@ -770,18 +775,44 @@ mod tests {
             let closed_sock = dir.path().join("closed.sock");
             // Bind after exec, so a sibling test's fork can't keep this listener alive.
             // CLOEXEC closes inherited descriptors at exec, not at fork.
-            let child = std::process::Command::new(std::env::current_exe().unwrap())
+            let mut child = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "--ignored",
                     "ssh::agent::tests::unix::bind_stale_socket_child",
                 ])
                 .env("REX_TEST_STALE_AGENT_SOCKET", &closed_sock)
-                .output()
-                .unwrap();
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("could not start stale socket fixture child");
+            let timeout = Duration::from_secs(10);
+            let deadline = Instant::now() + timeout;
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break Ok(status),
+                    Ok(None) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    Ok(None) => break Err(format!("did not exit within {timeout:?}")),
+                    Err(error) => break Err(format!("could not read exit status: {error}")),
+                }
+            }
+            .unwrap_or_else(|error| {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("stale socket fixture child {error}");
+            });
             assert!(
-                child.status.success(),
-                "could not create stale socket: {child:?}"
+                status.success(),
+                "stale socket fixture child exited with {status}"
+            );
+            assert!(
+                closed_sock
+                    .symlink_metadata()
+                    .is_ok_and(|metadata| metadata.file_type().is_socket()),
+                "stale socket fixture child did not bind {}",
+                closed_sock.display()
             );
             let closed = probe_socket(&closed_sock);
             assert!(
