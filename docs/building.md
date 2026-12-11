@@ -383,7 +383,8 @@ names, so point it at a disposable one.
   headless Wayland display.
 - `wayland-input-purpose-private.py`: the `zwp_text_input_v3` content type a
   terminal advertises (#219) on private headless sway with fcitx5 and `tools/vptr`:
-  terminal at the prompt, normal in the find field, terminal again after Escape.
+  terminal at the prompt, normal in the find field, terminal again after Escape,
+  with no disable or re-enable between those idle focus changes.
 - `readme-gallery.py`: regenerates the README hero and Settings gallery on private
   X11 with real fonts and a fictional workspace. See
   [capture provenance and rerun steps](readme-captures.md).

@@ -83,7 +83,8 @@ unchanged. One new upstream test needs `collect::<Vec<_>>()` to compile
 against `Node::set_character_positions`'s `impl Into<Vec<f32>>` parameter.
 Keep that test-only fix until the upstream test names its collection type.
 With that fix and just the five #271 test hunks, all five fail on Rune's
-adapter and the 20 upstream tests pass. Once all five pass against Rune's
+adapter and the 20 upstream tests pass. All 25 pass with Rex's clipping fix.
+Once all five pass against Rune's
 unmodified adapter, remove this directory and the
 `rune-accesskit-atspi-common` git-source override
 from the root `Cargo.toml`. Until then, refresh this copy from Rune's

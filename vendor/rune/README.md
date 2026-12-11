@@ -21,6 +21,8 @@ and its AVFoundation and CoreMedia playback/recording links. Rex uses no
 Rune media or native video surfaces, and activity sounds still use external
 players (`afplay` on macOS). `media`, `macos-media` and `audio-decode` stay
 off, while `metal-backend` still enables Rune's native Metal renderer.
+`cargo tree` omits `rune-media` on Linux, macOS and Windows; Cargo keeps the
+optional package in the lockfile, so Nix still vendors its source.
 The app supplies the OpenCode theme's fonts; this also keeps `rune-text`
 from expecting sibling Rune assets in Nix's flat vendor tree. `tooling` keeps `--snap`,
 `--script`, and `--tree` available in release builds. Hunspell is opt-in on
