@@ -123,17 +123,24 @@ desktop's session bus out of reach
 `the_desktops_layout_is_kept_and_a_new_one_is_reported` expects the default
 button layout, and an earlier test in the set starts the settings portal
 listener, which stores the desktop's own layout. Unsetting the variable is not
-enough, since zbus then finds the bus under `/run/user/<uid>/bus`. At
-`541435f0` all 145 selected tests passed that way, including
-`el::tx::cold_tests::default_tx_is_small_and_boxes_nothing` (400-byte ceiling;
-`Tx` is 384 bytes on x86_64 Linux both with and without the patch), and the
-patched crate checks for `wasm32-unknown-unknown` with and without default
-features.
+enough, since zbus then finds the bus under `/run/user/<uid>/bus`.
+
+At `b3adba15` all 145 selected tests passed with `--profile test-quick` and
+`RUST_MIN_STACK=16777216`. With that profile's default test-thread stack,
+`tooling::window_tests::headless_chrome_overlay_follows_dynamic_titlebar_changes`
+overflowed on both unpatched and patched Rune on x86_64 Linux. All seven
+unpatched `cold_tests` passed. In
+`el::tx::cold_tests::default_tx_is_small_and_boxes_nothing`, `Tx` measured
+384 bytes both ways, below the 400-byte ceiling. Another 89 tests passed
+covering glyphs, blur, partial redraw, retained textures, scroll copies,
+macOS launch policy and quit order. The patched crate also checks for
+`wasm32-unknown-unknown` with and without default features.
+
 `runtime::tests::row_baseline::system_text_scale_and_mixed_scripts_stay_baseline_aligned_and_secure_omits_tree_baseline`
 (upstream [#4621](https://github.com/anomalyco/rune/pull/4621), picked up by
 the `text_scale` filter), which failed on unpatched `9917f7d5` by comparing
 Latin and CJK baselines in the machine's installed fonts, also passes at
-`541435f0`. Checking these tests needs an upstream checkout with the patches
+`b3adba15`. Checking these tests needs an upstream checkout with the patches
 applied: alone, `vendor/rune/crates/rune/Cargo.toml` has no `[patch]` table and
 cannot resolve `parley_engine`. With the bus in reach on a desktop holding a
 Close-only layout, one of these tests passed alone but failed in the set, even
