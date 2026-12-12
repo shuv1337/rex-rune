@@ -1,12 +1,13 @@
 //! The rail and finder are two views of the same connected, cached terminals.
 //! One terminal is one Rex tab, even when its panes report different things.
 use super::{
-    activity::{TabActivity, tab_activity, tab_name_or, tab_word},
+    activity::{TabActivity, focused_pane_label, tab_activity, tab_name_or, tab_word},
     activity_list::KnownTab,
     notify::NoteTarget,
     workspace::{HostId, Workspace},
 };
 use rex_rune::connection::activity::{ProgramState, TerminalProgress, time::Age};
+use rex_rune::connection::perform::sanitize_text;
 use std::{
     borrow::Cow,
     cmp::Ordering,
@@ -172,7 +173,20 @@ impl Workspace {
             _ => tab_word(&activity, unseen, bell),
         };
         let name = tab_name_or(model, tab.window, self.generated_titles(), || {
-            format!("{} tab {}", tab.session.label, tab.position)
+            // Keep the location searchable even when several panes report the same app.
+            // The reporter explains the displayed state, even in an unfocused split.
+            let location = format!("{} tab {}", tab.session.label, tab.position);
+            let reporter = activity.source.as_deref().filter(|app| {
+                shown && !app.contains(['/', '\\']) && !app.eq_ignore_ascii_case("shell")
+            });
+            match focused_pane_label(tab.window)
+                .or(reporter)
+                .map(|hint| sanitize_text(hint, 48))
+                .filter(|hint| !hint.is_empty())
+            {
+                Some(hint) => format!("{hint} · {location}"),
+                None => location,
+            }
         });
         let focused = if self.slots.in_workspace() {
             self.slot_ctx(Some(self.slots.focused)).is_some_and(|cx| {
