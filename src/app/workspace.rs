@@ -3271,7 +3271,7 @@ impl Workspace {
             || self
                 .panel
                 .as_ref()
-                .is_some_and(|p| matches!(p.kind, PanelKind::Terminals)))
+                .is_some_and(|p| matches!(p.kind, PanelKind::Terminals | PanelKind::SlotTarget(_))))
             && let Some((_, id)) = self.panel.as_ref().and_then(|p| p.row.as_ref())
             && !entries.iter().any(|e| e.id.as_deref() == Some(id))
         {
@@ -3318,7 +3318,7 @@ impl Workspace {
         let Some((index, row)) = panel.row.clone() else {
             // The finder can open or receive a query before the first matching
             // tab arrives. Remember it before a later wake can replace it.
-            if matches!(panel.kind, PanelKind::Terminals) {
+            if matches!(panel.kind, PanelKind::Terminals | PanelKind::SlotTarget(_)) {
                 self.select_row(0);
             }
             return;
@@ -3376,7 +3376,7 @@ impl Workspace {
             Some((index, row)) if *index == panel.selected => entries
                 .iter()
                 .position(|entry| entry.id.as_deref() == Some(row.as_str())),
-            _ if matches!(panel.kind, PanelKind::Terminals) => None,
+            _ if matches!(panel.kind, PanelKind::Terminals | PanelKind::SlotTarget(_)) => None,
             _ => Some(panel.selected),
         }
     }

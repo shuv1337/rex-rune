@@ -186,7 +186,10 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
         // The title strip draws them.
         toolbar_reveal::Placement::None if toolbar_reveal::shows_title_strip(s) => root,
         toolbar_reveal::Placement::None => {
-            root.children(toolbar::floating_status(s).map(toolbar_reveal::sequence_float))
+            root.children(toolbar::floating_status(s).map(|status| {
+                s.rearrange
+                    .measure_status(toolbar_reveal::sequence_float(status))
+            }))
         }
     };
     if let Some(toasts) = dialogs::toasts(s) {

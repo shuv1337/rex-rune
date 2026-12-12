@@ -218,6 +218,13 @@ fn app_buttons(s: &Workspace, bar: El) -> El {
     ))
 }
 
+/// A congested title row leaves Retry over the terminal. Find must then
+/// clear that same strip just as it does when a pane header is hidden.
+pub(super) fn retry_floats(s: &Workspace) -> bool {
+    super::toolbar_reveal::placement(s) != super::toolbar_reveal::Placement::None
+        && toolbar::shortfall(s).compact_actions
+}
+
 /// The lone pane's own buttons at the row's far end, when its header is this row, set off
 /// from the window's controls by a `divider`.
 fn pane_end(s: &Workspace, bar: El, divider: bool, compact: bool) -> El {

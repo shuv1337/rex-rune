@@ -607,7 +607,7 @@ impl Panel {
     /// A finder row can move between pointer down and release. Give it a
     /// stable key distinct from the same terminal in the rail.
     pub fn entry_key(&self, index: usize, id: Option<&str>) -> String {
-        if matches!(self.kind, PanelKind::Terminals)
+        if matches!(self.kind, PanelKind::Terminals | PanelKind::SlotTarget(_))
             && let Some(id) = id
         {
             return format!("entry:{id}");

@@ -76,6 +76,7 @@ enum Measure {
     /// A workspace slot's card.
     Slot(SlotId),
     Header(SlotId),
+    FloatingStatus,
 }
 
 /// Where a drop on the canvas puts the carried session or tab.
@@ -167,6 +168,10 @@ impl State {
 
     pub(super) fn measure_slot(&self, e: El, id: SlotId) -> El {
         self.measure(e, Measure::Slot(id))
+    }
+
+    pub(super) fn measure_status(&self, e: El) -> El {
+        self.measure(e, Measure::FloatingStatus)
     }
 
     pub(super) fn measure_header(&self, e: El, id: SlotId) -> El {
@@ -446,10 +451,14 @@ impl Workspace {
 
     /// Reordering and transfers within the lists first; past them, the canvas.
     fn destination(&self, g: &Gesture, host: usize, point: [f32; 2]) -> Option<Cue> {
-        // A revealed toolbar can cover an entire slot rail. Its own tabs
-        // still accept reorder gestures, but the rail underneath cannot.
+        // Neither a revealed toolbar nor floating chips may pass a drop
+        // through to the slot rail or canvas beneath them.
         if self.slots.in_workspace()
-            && point[1] < super::toolbar_reveal::shown_height(self) * self.ui_scale()
+            && (point[1] < super::toolbar_reveal::shown_height(self) * self.ui_scale()
+                || self
+                    .rearrange
+                    .rect(Measure::FloatingStatus)
+                    .is_some_and(|r| contains(r, point)))
         {
             return None;
         }
@@ -538,8 +547,9 @@ impl Workspace {
                 // immediately below it, even on a minimum-height card. Paint
                 // the cue over the whole half that the new slot will occupy.
                 let [x, y, width, height] = rect;
-                let [_, top, _, h] = state.rect(Measure::Header(slot.id))?;
-                let body = [x, top + h, width, (y + height - top - h).max(0.)];
+                let [_, header_y, _, h] = state.rect(Measure::Header(slot.id))?;
+                let start = (header_y + h).max(top + dead);
+                let body = [x, start, width, (y + height - start).max(0.)];
                 match drop_zone(body, point, scale, self.slots.can_split())? {
                     DropZone::Edge(way) => {
                         (DropTarget::Split(slot.id, way), half_toward(rect, way))

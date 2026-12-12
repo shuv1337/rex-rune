@@ -233,6 +233,20 @@ fn collision_and_edge_focus_only_move_the_local_slot() {
             && payload["session_id"] == "s1")));
 }
 
+fn picker_selection(rt: &Runtime<Workspace>) -> (bool, bool) {
+    let highlight = crate::app::theme::selection(false).0;
+    let lit = rt
+        .elements()
+        .iter()
+        .any(|e| !e.exiting && e.path.contains("menu-surface") && e.fill == highlight);
+    let tree = rt.accessibility_tree();
+    let spoken = tree
+        .nodes
+        .iter()
+        .any(|(_, node)| node.active_descendant().is_some());
+    (lit, spoken)
+}
+
 #[test]
 fn picker_enter_tracks_its_current_visit_across_reorder_and_removal() {
     for remove in [false, true] {
@@ -260,6 +274,11 @@ fn picker_enter_tracks_its_current_visit_across_reorder_and_removal() {
         frames(&mut rt);
         let entries = rt.state.entries();
         assert_eq!(rt.state.highlighted_row(&entries), (!remove).then_some(2));
+        // On removal the sibling now occupies the previous ordinal.
+        for _ in 0..12 {
+            frames(&mut rt);
+        }
+        assert_eq!(picker_selection(&rt), (!remove, !remove));
         press(&mut rt, Key::Enter);
         assert_eq!(rt.state.panel.is_some(), remove);
         assert_eq!(rt.state.slots.focused, SlotId(1));
@@ -267,6 +286,44 @@ fn picker_enter_tracks_its_current_visit_across_reorder_and_removal() {
             rt.state.slots.get(SlotId(1)).unwrap().window.as_deref(),
             Some("w")
         );
+    }
+}
+
+#[test]
+fn a_lost_picker_row_clears_highlight_and_announcement_until_either_arrow() {
+    use super::workspaces_tests::add_session;
+    for arrow in [Key::Up, Key::Down] {
+        let (mut rt, _rx) = fixture_at(true, (1024., 700.));
+        rt.update(|s, tx| {
+            s.new_workspace_from_view(tx);
+            add_session(s, 1, "third");
+            add_session(s, 1, "fourth");
+        });
+        frames(&mut rt);
+        click(&mut rt, "slot-picker:0");
+        rt.update(|s, _| s.select_row(3));
+        for _ in 0..12 {
+            frames(&mut rt);
+        }
+        assert_eq!(picker_selection(&rt), (true, true));
+        rt.update(|s, _| {
+            s.hosts[1].model.sessions.truncate(1);
+            s.restore_row_selection();
+        });
+        for _ in 0..12 {
+            frames(&mut rt);
+        }
+        assert_eq!(rt.state.entries().len(), 2);
+        assert_eq!(picker_selection(&rt), (false, false));
+        press(&mut rt, Key::Enter);
+        assert!(rt.state.panel.is_some());
+        assert_eq!(rt.state.active, 0);
+        press(&mut rt, arrow);
+        for _ in 0..12 {
+            frames(&mut rt);
+        }
+        assert_eq!(rt.state.highlighted_row(&rt.state.entries()), Some(0));
+        assert_eq!(picker_selection(&rt), (true, true));
     }
 }
 

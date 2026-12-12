@@ -176,10 +176,11 @@ pub fn lowered_in(
     t: &Term,
 ) -> bool {
     !t.status().live
-        && !matches!(
-            pane_header::placement_in(s, cx, window, block),
-            Placement::Row | Placement::Title
-        )
+        && match pane_header::placement_in(s, cx, window, block) {
+            Placement::Row => false,
+            Placement::Title => super::title_row::retry_floats(s),
+            Placement::Floating | Placement::None => true,
+        }
 }
 
 impl Term {

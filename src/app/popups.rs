@@ -354,7 +354,12 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
         top,
     ));
     let entries = s.entries();
-    let selected_terminal = terminals.then(|| s.highlighted_row(&entries)).flatten();
+    let follows_row = terminals || matches!(panel.kind, PanelKind::SlotTarget(_));
+    let selected = if follows_row {
+        s.highlighted_row(&entries)
+    } else {
+        Some(panel.selected)
+    };
     // A machine already added carries a chip, in a column every row of the list keeps.
     let added_column = discover && entries.iter().any(|e| e.current);
     let name_limit = super::discover::name_limit(width, added_column);
@@ -600,12 +605,7 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
                         },
                     ))
             });
-            let selected_row = enabled
-                && if terminals {
-                    selected_terminal == Some(i)
-                } else {
-                    i == panel.selected
-                };
+            let selected_row = enabled && selected == Some(i);
             let mut r = list_row(
                 Row {
                     key: panel.entry_key(i, entry.id.as_deref()),
@@ -700,7 +700,7 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
                         })
                         .flatten()
                         .map(|columns| (columns, name_limit)),
-                    hover_select: terminals.then_some(Workspace::select_row),
+                    hover_select: follows_row.then_some(Workspace::select_row),
                 },
                 i,
                 move |s: &mut Workspace, tx: &mut Tx| s.perform(action.clone(), tx),
@@ -886,15 +886,13 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
             ),
         );
     } else if titled {
-        let active_descendant = if terminals {
-            selected_terminal
-        } else if inspector {
+        let active_descendant = if inspector {
             panel
                 .row
                 .as_ref()
                 .and_then(|(_, id)| entries.iter().position(|e| e.id.as_deref() == Some(id)))
         } else {
-            Some(panel.selected)
+            selected
         };
         let placeholder = panel
             .fields

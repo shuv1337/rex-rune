@@ -931,9 +931,7 @@ fn pane_card(
     // With no header to hold it, the strip floats over the pane's top-right corner.
     let c = match strip_in(s, cx, block, rect[2], m).filter(|_| {
         placement == Placement::None
-            || (placement == Placement::Title
-                && super::toolbar_reveal::placement(s) != super::toolbar_reveal::Placement::None
-                && super::toolbar::shortfall(s).compact_actions)
+            || (placement == Placement::Title && super::title_row::retry_floats(s))
     }) {
         Some(strip) => c.child(strip.pin(None, Some(8.), Some(12.), None)),
         None => c,

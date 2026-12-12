@@ -2239,6 +2239,19 @@ fn crowded_toolbar_keeps_all_controls_and_a_drag_area_in_640() {
                         );
                         end = x + w;
                     }
+                    if retry && kind == "tabs" && !hidden && !sequence {
+                        rt.update(|s, _| s.open_search());
+                        for _ in 0..32 {
+                            rt.frame(1. / 60.);
+                        }
+                        let strip = rect(&rt, "strip");
+                        let bar = rect(&rt, "search:block:a");
+                        assert!(
+                            strip[1] >= 38. && bar[1] >= strip[1] + strip[3],
+                            "{note} Retry {strip:?}, Find {bar:?}"
+                        );
+                        rt.update(|s, tx| s.close_search(&s.term_key("block:a"), tx));
+                    }
                 }
                 std::fs::remove_file(&rt.state.settings_path).ok();
             }

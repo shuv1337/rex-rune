@@ -1755,6 +1755,80 @@ mod canvas {
     }
 
     #[test]
+    fn pinned_toolbar_leaves_split_and_replace_in_the_short_top_slot() {
+        use rex_rune::settings::{PaneDensity, interface::ToolbarBehavior};
+        for density in [PaneDensity::Comfortable, PaneDensity::Compact] {
+            let (mut ws, rx) = two_hosts((640., 480.));
+            ws.settings.pane_density = density;
+            ws.settings.interface.toolbar = ToolbarBehavior::OnHover;
+            ws.toolbar_reveal.pinned = true;
+            ws.split_workspace(rex_rune::slots::SplitAxis::Vertical, &mut Tx::default());
+            ws.slots.tree.set_ratio(1, 0.15);
+            add_session(&mut ws, 0, "third");
+            let mut rt = runtime_at(ws, (640., 480.));
+            settle(&mut rt);
+            let [x, y, w, h] = element(&rt, "slot:0").rect;
+            assert_eq!(h, 96.);
+            let centre = x + w / 2.;
+            let start = element(&rt, "toolbar").rect[3] + 24.;
+            lift(&mut rt, "session:0:third");
+            motion(&mut rt, (centre, start - 1.));
+            assert_eq!(target(&rt), None);
+            motion(&mut rt, (centre, (start + y + h) / 2.));
+            assert_eq!(target(&rt), Some(DropTarget::Replace(SlotId(0))));
+            let dest = (centre, start + 2.);
+            motion(&mut rt, dest);
+            assert_eq!(
+                target(&rt),
+                Some(DropTarget::Split(SlotId(0), Direction::Up))
+            );
+            up(&mut rt, dest);
+            assert!(element(&rt, "slot:2").rect[1] < element(&rt, "slot:0").rect[1]);
+            assert!(quiet(&rx));
+        }
+    }
+
+    #[test]
+    fn a_floating_download_chip_blocks_reorder_only_inside_its_measured_bounds() {
+        use crate::app::tests::{key_mode_tests::with_download, workspaces_tests::view_of};
+        use rex_rune::settings::interface::ToolbarBehavior;
+        let (mut ws, rx) = two_hosts((1440., 800.));
+        ws.settings.interface.toolbar = ToolbarBehavior::Hidden;
+        ws.sidebar.set_open(false);
+        ws.settings.hosts[0].label = "h".into();
+        ws.hosts[0].model.sessions[0].label = "s".into();
+        ws.hosts[0]
+            .model
+            .views
+            .insert("s0".into(), view_of(&["w", "second", "last"], 0));
+        ws.new_workspace_from_view(&mut Tx::default());
+        with_download(&mut ws);
+        ws.hosts[0].model.downloads[0].name = Some("a-long-downloading-file-name.iso".into());
+        let mut rt = runtime_at(ws, (1440., 800.));
+        settle(&mut rt);
+        let [x, y, w, h] = element(&rt, "download-chip").rect;
+        let dest = inside(&rt, "slot-tab:0:w", 0.1, 0.5);
+        assert!(
+            dest.0 >= x && dest.0 < x + w && dest.1 >= y && dest.1 < y + h,
+            "{dest:?} under chip {:?}",
+            [x, y, w, h]
+        );
+        lift(&mut rt, "slot-tab:0:last");
+        motion(&mut rt, dest);
+        assert!(rt.state.rearrange.cue.is_none());
+        up(&mut rt, dest);
+        assert!(quiet(&rx));
+        rt.update(|s, _| s.hosts[0].model.downloads.clear());
+        settle(&mut rt);
+        lift(&mut rt, "slot-tab:0:last");
+        motion(&mut rt, dest);
+        assert!(matches!(rt.state.rearrange.cue, Some(Cue::Insert { .. })));
+        press(&mut rt, Key::Escape);
+        up(&mut rt, dest);
+        assert!(quiet(&rx));
+    }
+
+    #[test]
     fn floating_toolbar_covers_the_underlying_slot_insertion_target() {
         use crate::app::tests::workspaces_tests::view_of;
         use rex_rune::settings::interface::ToolbarBehavior;
