@@ -99,6 +99,16 @@ fn title(s: &Workspace, merged: bool, shortfall: f32) -> Option<El> {
         .on_secondary_press(move |s: &mut Workspace, p, _| {
             s.pane_menu(menu_id.clone(), Some((p.x, p.y)))
         });
+    if merged
+        && s.settings.notifications.show_in_tabs
+        && let Some(progress) = tab_progress(&pane_activity(model, &block))
+    {
+        t = t.child(super::activity::progress_bar(
+            format!("pane-progress:{block}"),
+            progress,
+            if shortfall > 0. { 4. } else { 14. },
+        ));
+    }
     if shortfall > 0.
         && merged
         && let Some(word) = panes::pane_word(s, &block, 11.5)
@@ -139,15 +149,6 @@ fn title(s: &Workspace, merged: bool, shortfall: f32) -> Option<El> {
     t = t.child(words);
     if merged {
         t = t.children(panes::pane_word(s, &block, 11.5));
-        if let Some(progress) = tab_progress(&pane_activity(model, &block))
-            .filter(|_| s.settings.notifications.show_in_tabs)
-        {
-            t = t.child(super::activity::progress_bar(
-                format!("pane-progress:{block}"),
-                progress,
-                14.,
-            ));
-        }
     }
     Some(t)
 }

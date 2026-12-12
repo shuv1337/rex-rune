@@ -367,7 +367,7 @@ fn a_live_mode_leaves_exactly_one_gap_beside_the_tabs_and_drag_space() {
 #[test]
 fn a_sidebar_title_keeps_its_activity_clear_of_live_chips() {
     use super::key_mode_tests::{ctrl, with_download, with_modes};
-    use rex_rune::connection::activity::{ProgramState, StatusRecord};
+    use rex_rune::connection::activity::{ProgramState, StatusRecord, TerminalProgress};
     use rune::PhysicalKeyCode as Code;
 
     let (mut rt, _rx) = unified_at(&["single"], (640., 480.));
@@ -407,6 +407,60 @@ fn a_sidebar_title_keeps_its_activity_clear_of_live_chips() {
             "{word:?}"
         );
         assert!(rect(&rt, "title-drag")[2] >= 48.);
+        let close = rect(&rt, "pane-close:block:a");
+        assert!(close[0] + close[2] <= 632.5, "{close:?}");
+    }
+    rt.update(|s, _| {
+        let model = &mut s.hosts[0].model;
+        model.activity.clear();
+        model
+            .progress
+            .insert("block:a".into(), TerminalProgress::Paused(Some(20)));
+    });
+    settle(&mut rt);
+    assert!(rect(&rt, "pane-progress:block:a")[2] > 0.);
+    assert_eq!(
+        text_of(&rt, "pane-word:block:a").as_deref(),
+        Some("Paused 20%")
+    );
+}
+
+#[test]
+fn a_sidebar_title_and_long_download_leave_close_reachable_without_a_mode() {
+    use super::key_mode_tests::{ctrl, with_download, with_modes};
+    use rex_rune::connection::activity::{BlockedKind, ProgramState, StatusRecord};
+    let (mut rt, _rx) = unified_at(&["single", "split"], (640., 480.));
+    rt.update(|s, _| {
+        s.set_vertical_tabs(true);
+        with_modes(s, false);
+        with_download(s);
+        s.hosts[0].model.downloads[0].name = Some("a-very-long-download-name.iso".into());
+        s.hosts[0].model.activity.insert(
+            "block:a".into(),
+            [(
+                String::new(),
+                StatusRecord {
+                    state: ProgramState::Blocked,
+                    kind: Some(BlockedKind::Permission),
+                    live: true,
+                    ..Default::default()
+                },
+            )]
+            .into(),
+        );
+    });
+    for prefix in [false, true] {
+        if prefix {
+            ctrl(&mut rt, rune::PhysicalKeyCode::KeyB, 'b');
+        }
+        settle(&mut rt);
+        assert_eq!(has(&rt, "pending-sequence"), prefix);
+        assert!(!has(&rt, "mode-chip"));
+        assert_eq!(
+            text_of(&rt, "pane-word:block:a").as_deref(),
+            Some("Needs approval")
+        );
+        assert!(rect(&rt, "download-chip")[2] <= 64.);
         let close = rect(&rt, "pane-close:block:a");
         assert!(close[0] + close[2] <= 632.5, "{close:?}");
     }

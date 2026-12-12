@@ -444,7 +444,11 @@ pub(super) fn slot_tabs(s: &Workspace, cx: SlotCtx<'_>, id: SlotId) -> (El, f32)
         if cx.area[2] >= 136. && reserved > 0. {
             // Leave the picker 38 pt on tight rows and 46 pt otherwise,
             // plus the two 24 pt slot actions and their surrounding gaps.
-            let others = if cx.area[2] < 220. { 98. } else { 114. };
+            let others = if tight_picker(cx.area[2], reserved) {
+                98.
+            } else {
+                114.
+            };
             minimum = reserved.min(cx.area[2] - others);
         }
         if s.settings.interface.tabs_fill_available_space {
@@ -469,4 +473,10 @@ pub(super) fn slot_tabs(s: &Workspace, cx: SlotCtx<'_>, id: SlotId) -> (El, f32)
         .child(s.rearrange.measure_rail(strip, Rail::Slot(id)))
         .children(arrows.then(|| arrow(true)));
     (track, minimum)
+}
+
+/// Two actions, gaps and insets take 68 pt. The full picker needs
+/// another 90 for its glyph, session, chevron and padding.
+pub(super) fn tight_picker(width: f32, reserved: f32) -> bool {
+    width < 220. || width - reserved < 158.
 }

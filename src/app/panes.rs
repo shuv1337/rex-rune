@@ -1505,15 +1505,13 @@ fn slot_header(s: &Workspace, cx: SlotCtx<'_>, height: f32, clear: f32) -> El {
     let surface = p.surface_header[usize::from(cx.focused)];
     let width = cx.area[2];
     let (tabs, tab_minimum) = super::tab_rail::slot_tabs(s, cx, id);
-    // The two actions, gaps and insets take 68 pt on the full row. The
-    // picker needs another 90 for its glyph, session, chevron and padding.
     let reconnecting = !cx.model.connected && width >= 202.;
     let extra = if reconnecting {
         rune::text::measure("Reconnecting", &[], medium(11.5), None).0 + 3.
     } else {
         0.
     };
-    let tight = width < 220. || width - tab_minimum - extra < 158.;
+    let tight = super::tab_rail::tight_picker(width, tab_minimum + extra);
     let narrow = width < 136.;
     // A wide sidebar beside four columns can push slots below their 96 pt
     // requested floor. Keep a quarter each for picker, tab, menu and close.

@@ -470,9 +470,15 @@ pub fn chip_label(s: &Workspace) -> Option<ChipText> {
     }
     // Window buttons beside Close can leave less of the bar than the smallest window has.
     let squeezed = s.bar_room() < super::toolbar::SMALLEST_BAR;
-    let compact =
-        (track || !s.sidebar_tabs() || s.has_mode_chip() || s.has_waiting_prompt() || squeezed)
-            && (narrow || pending);
+    // Sidebar tabs leave the unified row to the pane's name, status and controls.
+    let pane_title = s.unified_title && super::title_row::merged(s);
+    let compact = (track
+        || pane_title
+        || !s.sidebar_tabs()
+        || s.has_mode_chip()
+        || s.has_waiting_prompt()
+        || squeezed)
+        && (narrow || pending);
     let rows = s.download_rows();
     let running: Vec<&Row> = rows
         .iter()

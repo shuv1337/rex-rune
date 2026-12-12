@@ -2972,10 +2972,13 @@ fn slot_focus_paints_above_the_frame_but_below_floating_cards() {
 
 #[test]
 fn lone_tab_reserves_the_full_status_before_optional_glyphs_and_duplicate_names() {
-    use rex_rune::connection::activity::{ProgramState, StatusRecord, TerminalProgress};
+    use rex_rune::connection::activity::{
+        BlockedKind, ProgramState, StatusRecord, TerminalProgress,
+    };
     use rex_rune::settings::PaneDensity;
     for (size, compact) in [
         ((640., 480.), false),
+        ((710., 480.), false),
         ((720., 480.), false),
         ((1024., 700.), true),
         ((2000., 1100.), false),
@@ -2989,20 +2992,27 @@ fn lone_tab_reserves_the_full_status_before_optional_glyphs_and_duplicate_names(
         ws.sidebar.set_open(false);
         for host in 0..2 {
             let model = &mut ws.hosts[host].model;
-            model.sessions[0].label = "Example".into();
+            model.sessions[0].label = "Example session with a long label".into();
             model.views.get_mut(&format!("s{host}")).unwrap().windows[0].label =
-                Some("Example".into());
+                Some(model.sessions[0].label.clone());
         }
         ws.hosts[0]
             .model
             .progress
             .insert("block:shared".into(), TerminalProgress::Set(Some(40)));
+        let permission = (710. ..=720.).contains(&size.0);
+        let status = if permission {
+            "Needs approval"
+        } else {
+            "Needs input"
+        };
         ws.hosts[1].model.activity.insert(
             "block:shared".into(),
             [(
                 String::new(),
                 StatusRecord {
                     state: ProgramState::Blocked,
+                    kind: permission.then_some(BlockedKind::Permission),
                     live: true,
                     ..Default::default()
                 },
@@ -3050,9 +3060,8 @@ fn lone_tab_reserves_the_full_status_before_optional_glyphs_and_duplicate_names(
                     picker.rect
                 );
             }
-            assert_eq!(word.text.as_deref(), Some("Needs input"));
-            let advance =
-                rune::text::measure("Needs input", &[], crate::app::theme::medium(11.5), None).0;
+            assert_eq!(word.text.as_deref(), Some(status));
+            let advance = rune::text::measure(status, &[], crate::app::theme::medium(11.5), None).0;
             assert!(
                 word.rect[2] >= advance - 0.5,
                 "word {:?}, advance {advance}",
@@ -3064,7 +3073,12 @@ fn lone_tab_reserves_the_full_status_before_optional_glyphs_and_duplicate_names(
                 word.rect
             );
             let tab = get("slot-tab:1:w");
-            assert!(tab.label.as_ref().unwrap().ends_with(" · Needs input"));
+            assert!(
+                tab.label
+                    .as_ref()
+                    .unwrap()
+                    .ends_with(&format!(" · {status}"))
+            );
             if duplicate {
                 assert!(has(&rt, "slot-tab-icon:1:w"));
             }

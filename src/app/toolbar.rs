@@ -183,7 +183,7 @@ pub(super) fn shortfall(s: &Workspace) -> Budget {
     );
     let mode = squeeze(s.has_mode_chip(), MODE_CHIP_FLOOR, MODE_CHIP_SQUEEZED);
     let download = squeeze(
-        super::downloads_view::chip_label(s).is_some(),
+        super::downloads_view::chip_label(s).is_some_and(|chip| chip.compact),
         DOWNLOAD_CHIP_SHORT,
         48.,
     );
