@@ -83,6 +83,19 @@ impl HostModel {
         self.views.get(session)?.active_window_id.as_deref()
     }
 
+    /// A named visit can reuse focus only for an existing, pinned tab. The fallback to
+    /// the server's choice in `active_window_id` is not a choice by this client.
+    pub(super) fn tab_in_sync(&self, session: &str, window: &str) -> bool {
+        let Some(view) = self.views.get(session) else {
+            return false;
+        };
+        self.local_tabs
+            .get(session)
+            .is_some_and(|tab| tab.window_id == window)
+            && view.active_window_id.as_deref() == Some(window)
+            && position(view, window).is_some()
+    }
+
     /// This client's tab in `session` when the server names another one active: the tab to
     /// focus on the server before a request that acts on "the active tab".
     pub(crate) fn drifted_tab(&self, session: &str) -> Option<String> {
