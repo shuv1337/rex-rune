@@ -1182,16 +1182,20 @@ fn glyph_run(content: String, style: RunStyle, x: f32, y: f32, wide: bool, m: &M
         if !style.strike {
             return glyph.absolute(x + inset, y);
         }
-        // The untracked glyph's advance and strike height vary by face.
-        // Strike the full cell at a shared height, including the spacing.
-        let width = columns * m.cell.0;
-        let thick = line_thickness(m.px);
-        let top = ((m.cell.1 - thick) * 0.5 * m.px).round() / m.px;
+        // Let Rune strike one tracked ASCII space per column in the primary
+        // face, starting at the same inset as an adjacent ASCII segment.
+        let spaces = if wide { "  " } else { " " };
+        let strike = text(spaces)
+            .a11y_hidden()
+            .nowrap()
+            .font(font)
+            .color(color)
+            .strike(0, spaces.len(), Some(color));
         return el()
             .absolute(x, y)
-            .size(width, m.cell.1)
+            .size(columns * m.cell.0, m.cell.1)
             .child(glyph.absolute(inset, 0.))
-            .child(el().absolute(0., top).size(width, thick).fill(color));
+            .child(strike.absolute(m.inset, 0.));
     }
     let len = content.len();
     let mut e = text(content);

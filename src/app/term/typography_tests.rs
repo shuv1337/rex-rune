@@ -503,27 +503,49 @@ fn fallback_glyphs_stay_centred_in_their_columns_with_spacing() {
 
 #[test]
 fn spaced_strikes_meet_at_the_edges_of_wide_and_narrow_cells() {
-    let mut cells = vec![blank_cell(); 7];
-    for (col, ch) in [(1, '✓'), (2, '☰'), (4, '★'), (5, 'é')] {
+    let mut cells = vec![blank_cell(); 10];
+    for (col, ch) in [
+        (1, 'a'),
+        (2, '☰'),
+        (4, 'b'),
+        (5, '★'),
+        (6, '✓'),
+        (7, 'é'),
+        (8, 'c'),
+    ] {
         cells[col].text = ch.to_string();
         cells[col].style.strikethrough = true;
     }
     cells[3].spacer_tail = true;
-    for (spacing, scale) in [(2, 3.), (-1, 3.), (2, 1.), (-1, 1.)] {
-        let rt = fallback_row(&cells, spacing, SpacingUnit::Px, scale);
-        let metrics = rt.state.metrics;
-        let strikes: Vec<_> = rt
-            .instances
-            .iter()
-            .filter(|q| q.params[1] == rune::render::KIND_RECT)
-            .map(|q| q.rect)
-            .collect();
-        let edges = [1., 2., 4., 5., 6.].map(|col| (col * metrics.cell.0 * metrics.px).round());
-        assert_eq!(strikes.len(), 4, "{strikes:?}");
-        for (stroke, pair) in strikes.iter().zip(edges.windows(2)) {
-            let [x, y, w, h] = *stroke;
-            assert_eq!([x, x + w], pair, "{spacing} pt: {strikes:?}");
-            assert_eq!([y, h], [strikes[0][1], strikes[0][3]]);
+    for (spacing, unit) in [
+        (2, SpacingUnit::Px),
+        (-1, SpacingUnit::Px),
+        (20, SpacingUnit::Percent),
+        (-15, SpacingUnit::Percent),
+    ] {
+        for scale in [3., 1.] {
+            let rt = fallback_row(&cells, spacing, unit, scale);
+            let strikes: Vec<_> = rt
+                .instances
+                .iter()
+                .filter(|q| q.params[1] == rune::render::KIND_RECT)
+                .map(|q| q.rect)
+                .collect();
+            assert_eq!(strikes.len(), 7, "{strikes:?}");
+            for pair in strikes.windows(2) {
+                let [x, y, w, h] = pair[0];
+                let [next, top, _, height] = pair[1];
+                assert_eq!(
+                    [y, h],
+                    [top, height],
+                    "{spacing} {unit:?} at {scale}×: {strikes:?}"
+                );
+                // Rune snaps origins to 1/64 device pixel but keeps fractional advances.
+                assert!(
+                    (x + w - next).abs() < 1. / 64.,
+                    "{spacing} {unit:?} at {scale}×: {strikes:?}"
+                );
+            }
         }
     }
 }
