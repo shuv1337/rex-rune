@@ -56,7 +56,7 @@ fn settings_is_816_wide_and_shrinks_with_a_small_window() {
         let (width, height) = (size.0 / scale, size.1 / scale);
         assert!(
             close(dialog[2], (width * 0.92).min(816.) * scale)
-                && close(dialog[3], (height - 52. - 24.) * scale),
+                && close(dialog[3], (height - 24.) * scale - toolbar[3]),
             "{dialog:?} at {scale}"
         );
         assert!(

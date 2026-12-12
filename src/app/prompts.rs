@@ -1030,7 +1030,7 @@ pub(super) const CHIP_FLOOR: f32 = 48.;
 
 /// Waiting prompt toolbar chip, styled in `WARNING` at 28 pt height.
 /// Returns `None` when no prompt is waiting.
-pub fn chip(s: &Workspace, narrow: bool) -> Option<El> {
+pub fn chip(s: &Workspace, narrow: bool, floor: f32) -> Option<El> {
     let waiting = s.waiting_prompts();
     if waiting.is_empty() {
         return None;
@@ -1069,16 +1069,16 @@ pub fn chip(s: &Workspace, narrow: bool) -> Option<El> {
             .help(help)
             .h(28.)
             .shrink()
-            .min_w(CHIP_FLOOR)
+            .min_w(floor)
             .max_w(if narrow { 116. } else { 185. })
             .px(8.)
             .gap(5.)
             .center_y()
-            .radius(10.)
+            .radius(8.)
             .continuous_corners()
             .fill(rgb(warning()).alpha(0.12))
             .border(1., rgb(warning()).alpha(0.42))
-            .hover(rgb(warning()).alpha(0.20))
+            .hover(rgb(warning()).alpha(0.08))
             .on_press(|s: &mut Workspace, tx: &mut Tx| {
                 s.open_oldest_waiting_prompt();
                 tx.instant();
@@ -1087,7 +1087,7 @@ pub fn chip(s: &Workspace, narrow: bool) -> Option<El> {
                 text(text_label)
                     .key("prompt-chip-label")
                     .font(medium(11.5))
-                    .color(rgb(warning()))
+                    .color(rgb(palette().warning_on_chip))
                     .truncate()
                     .shrink(),
             ),
