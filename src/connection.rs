@@ -4794,41 +4794,33 @@ async fn handle_command(
             if needs_attach {
                 attach(control, shared, state, sweep, &session).await?;
             }
-            let can_reuse =
-                attached && !needs_attach && !state.pending_tab_changes.contains(&session);
-            let cached = |window: &str| {
-                if !can_reuse {
-                    return None;
-                }
-                let m = shared.model.lock().expect("host model");
-                let view = m.synced_tab_view(&session, window)?;
-                // Another client can switch tabs before its event reaches us. On API 19+
-                // a background session.view of another session can change focus history.
-                let confirm = view.windows.len() > 1 || (api19 && m.sessions.len() != 1);
-                Some((view.revision, confirm))
-            };
-            let reselecting = switching && window.as_deref().is_none_or(|w| cached(w).is_some());
-            if reselecting {
-                // This records the switch and gives us a fresh view to check below.
-                reselect(control, shared, state, sweep, &session, api19).await?;
-            }
             if let Some(window) = &window {
-                let current = cached(window);
-                if current.is_none_or(|(_, confirm)| confirm && !reselecting) {
-                    let reply = request(
-                        control,
-                        "session.focus_window",
-                        json!({"session_id":session,"window_id":window}),
-                    )
-                    .await?;
-                    // Focusing an already active tab records the visit without advancing
-                    // the revision. Only a matching revision confirms the cached layout.
-                    if current
-                        .is_none_or(|(revision, _)| reply["revision"].as_u64() != Some(revision))
-                    {
-                        refresh(control, shared, state, sweep, &session).await?;
-                    }
+                // Another client may have created and focused a tab or session before
+                // its event reaches us. Always confirm the named tab and record the visit.
+                let cached_revision =
+                    if attached && !needs_attach && !state.pending_tab_changes.contains(&session) {
+                        shared
+                            .model
+                            .lock()
+                            .expect("host model")
+                            .synced_tab_view(&session, window)
+                            .map(|view| view.revision)
+                    } else {
+                        None
+                    };
+                let reply = request(
+                    control,
+                    "session.focus_window",
+                    json!({"session_id":session,"window_id":window}),
+                )
+                .await?;
+                if cached_revision
+                    .is_none_or(|revision| reply["revision"].as_u64() != Some(revision))
+                {
+                    refresh(control, shared, state, sweep, &session).await?;
                 }
+            } else if switching {
+                reselect(control, shared, state, sweep, &session, api19).await?;
             }
             shared.update(|m| {
                 m.background_views.remove(&session);

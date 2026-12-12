@@ -553,7 +553,7 @@ fn navigation_rpcs(server: &Server, from: usize, session: &str) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn returning_to_an_attached_host_needs_no_focus_or_view() {
+async fn returning_to_an_attached_host_confirms_focus_without_rereading_an_unchanged_view() {
     // One tab per host, as for repeated Ctrl+Tab across two hosts (#345).
     let a = Server::start(Fake::with(vec![(S, vec![tab("t", &[])], "t")])).await;
     let b = Server::start(Fake::with(vec![(S, vec![tab("t", &[])], "t")])).await;
@@ -568,28 +568,48 @@ async fn returning_to_an_attached_host_needs_no_focus_or_view() {
                 .send(HostCommand::Visibility(index == target))
                 .unwrap();
         }
+        let server = [&a, &b][target];
+        let from = log_len(server);
         navigated(&hosts[target], id, S, Some("t")).await;
+        assert_eq!(navigation_rpcs(server, from, S), ["session.focus_window"]);
         let m = hosts[target].model.lock().unwrap();
         assert!(m.visible);
         assert_eq!(m.active_tab_choice_seq(S), Some(id.div_ceil(2)));
-    }
-    for server in [&a, &b] {
-        assert!(navigation_rpcs(server, 0, S).is_empty());
     }
 }
 
 #[tokio::test]
 async fn previous_focus_after_returning_to_a_host_with_a_background_visit() {
+    check_previous_focus(false).await;
+}
+
+#[tokio::test]
+async fn previous_focus_before_the_other_sessions_creation_event() {
+    check_previous_focus(true).await;
+}
+
+async fn check_previous_focus(delayed_creation: bool) {
     for api in [19, 21, 37] {
         let mut fake = Fake::with(vec![
             (S, vec![tab("t", &[])], "t"),
             (R, vec![tab("r", &[])], "r"),
         ]);
+        let unseen = delayed_creation.then(|| fake.sessions.pop().unwrap());
         fake.record_visit(S);
         let server = Server::start_at(fake, api).await;
         let host = server.spawn(false);
-        // The background sweep reads R with session.view. S remains selected locally.
-        until(&host, |m| m.connected && m.background_views.contains(R)).await;
+        if let Some(other) = unseen {
+            connected(&host).await;
+            // Another client creates and views R before we hear about it.
+            server.with(|f| {
+                f.sessions.push(other);
+                f.record_visit(R);
+            });
+            assert_eq!(host.model.lock().unwrap().sessions.len(), 1);
+        } else {
+            // The background sweep reads R with session.view. S remains selected locally.
+            until(&host, |m| m.connected && m.background_views.contains(R)).await;
+        }
         let epoch = host.model.lock().unwrap().connection_epoch;
         assert_eq!(
             server.with(|f| f.visits.clone()),
@@ -619,6 +639,35 @@ async fn previous_focus_after_returning_to_a_host_with_a_background_visit() {
         }
         assert_eq!(navigation_rpcs(&server, from, S), ["session.focus_window"]);
         until(&host, |m| m.selected.as_deref() == Some(R)).await;
+    }
+}
+
+#[tokio::test]
+async fn returning_before_the_second_tabs_creation_event() {
+    for api in [19, 21, 37] {
+        let server = Server::start_at(Fake::with(vec![(S, vec![tab("t1", &[])], "t1")]), api).await;
+        let host = server.spawn(false);
+        connected(&host).await;
+        let delayed = server.with(|f| {
+            f.session(S).unwrap().tabs.push(tab("t2", &[]));
+            f.focus(S, "t2").unwrap()
+        });
+        assert_eq!(host.model.lock().unwrap().views[S].windows.len(), 1);
+        let from = log_len(&server);
+        host.commands.send(HostCommand::Visibility(true)).unwrap();
+        navigated(&host, 1, S, Some("t1")).await;
+        assert_eq!(
+            server
+                .with(|f| f.session(S).unwrap().active.clone())
+                .as_deref(),
+            Some("t1")
+        );
+        assert_eq!(
+            navigation_rpcs(&server, from, S),
+            ["session.focus_window", "session.view"]
+        );
+        assert_eq!(host.model.lock().unwrap().views[S].windows.len(), 2);
+        server.other(move |_| delayed).await;
     }
 }
 
@@ -674,7 +723,10 @@ async fn named_session_switch_records_history_and_reconnect_requires_a_new_attac
     for (id, session, window) in [(2, S, "t"), (3, R, "r")] {
         let from = log_len(&server);
         navigated(&host, id, session, Some(window)).await;
-        assert_eq!(navigation_rpcs(&server, from, session), ["session.view"]);
+        assert_eq!(
+            navigation_rpcs(&server, from, session),
+            ["session.focus_window"]
+        );
     }
     host.commands.send(HostCommand::Reconnect).unwrap();
     until(&host, |m| {
@@ -692,8 +744,8 @@ async fn named_session_switch_records_history_and_reconnect_requires_a_new_attac
 }
 
 #[tokio::test]
-async fn reattaching_or_recording_the_visit_can_reveal_a_different_active_tab() {
-    for (api, first) in [(18, "session.attach"), (19, "session.view")] {
+async fn a_named_session_switch_confirms_focus_once_even_if_the_server_moved() {
+    for api in [18, 19] {
         let server = Server::start_at(
             Fake::with(vec![
                 (S, vec![tab("t1", &[]), tab("t2", &[])], "t1"),
@@ -705,15 +757,15 @@ async fn reattaching_or_recording_the_visit_can_reveal_a_different_active_tab() 
         let host = server.spawn(false);
         connected(&host).await;
         navigated(&host, 1, R, Some("r")).await;
-        // The server moved without its event reaching us. On return the first reply
-        // contradicts the cached view, so the named tab still needs a focus request.
+        // The other client's tab change has not reached us yet.
         server.with(|f| f.focus(S, "t2").unwrap());
         let from = log_len(&server);
         navigated(&host, 2, S, Some("t1")).await;
-        assert_eq!(
-            navigation_rpcs(&server, from, S),
-            [first, "session.focus_window", "session.view"]
-        );
+        let mut expected = vec!["session.focus_window", "session.view"];
+        if api == 18 {
+            expected.insert(0, "session.attach");
+        }
+        assert_eq!(navigation_rpcs(&server, from, S), expected);
         assert_eq!(
             host.model.lock().unwrap().server_active_window_id(S),
             Some("t1")
