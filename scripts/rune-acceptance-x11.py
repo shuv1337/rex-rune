@@ -311,7 +311,8 @@ def run():
         log_path = Path(tmp.name) / "perf.log"
         pattern = r"p50=([\d.]+)ms p95=([\d.]+)ms max=([\d.]+)ms"
         with open(log_path, "w") as log:
-            app2, window2 = desk.launch(sid2, Path(tmp.name) / "perf.json", "1917x1147", {"REX_FRAME_STATS": "1"}, log)
+            app2, window2 = desk.launch(sid2, Path(tmp.name) / "perf.json", "1917x1147",
+                                        {"REX_FRAME_STATS": "1", "RUNE_GPU_LOG": "1"}, log)
             desk.x("windowsize", window2, 1917, 1147)
             time.sleep(1)
             desk.type("btop")
@@ -323,6 +324,7 @@ def run():
             btop = [tuple(map(float, m)) for m in re.findall(pattern, log_path.read_text()[mark:])]
             desk.key("q")
             time.sleep(1)
+            grid = api("com.superlogical.terminal.size", session_id=sid2, block_id=block2)
             tui = Path(tmp.name) / "dashboard.py"
             tui.write_text(TUI)
             desk.type(f"python3 {shlex.quote(str(tui))}")
@@ -333,16 +335,20 @@ def run():
             desk.capture(window2, "perf-tui")
             time.sleep(4)
             stress = [tuple(map(float, m)) for m in re.findall(pattern, log_path.read_text()[mark:])]
+        stats = log_path.read_text()
         if os.environ.get("REX_ACCEPT_LOG"):
-            print(log_path.read_text()[-3000:])
-        build = f"{Path(BIN).parent.name} build, Xvfb/lavapipe"
+            print(stats[-3000:])
+        # Xvfb can present a real GPU or a software renderer. Only name a reported adapter.
+        adapters = re.findall(r"^rune: a surface draws with (.+)$", stats, re.MULTILINE)
+        display = f"Xvfb, {adapters[-1]}" if adapters else "Xvfb"
+        build = f"{Path(BIN).parent.name} build, {display}"
         if btop:
             check(f"btop scrolling at 1917x1147: p95 frame CPU < 8 ms ({build})", max(x[1] for x in btop) < 8,
                   f"p95s {[x[1] for x in btop]}")
         else:
             check("btop frame stats collected", False, "no REX_FRAME_STATS output (is btop installed?)")
         if stress:
-            check(f"stress dashboard (all {1917 // 9}x{1147 // 21} cells recoloured per frame): p95 < 16.7 ms ({build})",
+            check(f"stress dashboard (all {grid['columns']}x{grid['rows']} cells recoloured per frame): p95 < 16.7 ms ({build})",
                   max(x[1] for x in stress) < 16.7, f"p95s {[x[1] for x in stress]}")
         else:
             check("stress frame stats collected", False, "no REX_FRAME_STATS output")
