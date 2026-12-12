@@ -1792,13 +1792,17 @@ mod canvas {
     fn a_switcher_drop_above_a_slot_header_reorders_the_switcher() {
         use super::{open_switcher, switcher_row};
         let (mut ws, rx) = two_hosts(SIZE);
-        add_session(&mut ws, 0, "third");
+        ws.sidebar.set_open(false);
+        // Put the target far enough down for the top slot's minimum height.
+        for id in ["second", "third", "fourth", "fifth"] {
+            add_session(&mut ws, 0, id);
+        }
         ws.split_workspace(rex_rune::slots::SplitAxis::Vertical, &mut Tx::default());
         let mut rt = runtime_at(ws, SIZE);
         open_switcher(&mut rt);
-        let first = switcher_row(&rt, 0, "s0");
         let third = switcher_row(&rt, 0, "third");
-        let dest = inside(&rt, &first, 0.5, 0.22);
+        let fifth = switcher_row(&rt, 0, "fifth");
+        let dest = inside(&rt, &third, 0.5, 0.22);
         let top = element(&rt, "slot:0").rect;
         let bottom = element(&rt, "slot:1").rect;
         let ratio = (dest.1 - top[1] - 14.) / (bottom[1] + bottom[3] - top[1]);
@@ -1812,7 +1816,7 @@ mod canvas {
             (x..x + w).contains(&dest.0) && (y..y + h).contains(&dest.1),
             "{dest:?} vs {y}"
         );
-        lift(&mut rt, &third);
+        lift(&mut rt, &fifth);
         motion(&mut rt, dest);
         assert!(has(&rt, "drag-insertion"));
         up(&mut rt, dest);
@@ -1835,6 +1839,8 @@ mod canvas {
             ws.split_workspace(rex_rune::slots::SplitAxis::Horizontal, &mut Tx::default());
             ws.slots.tree.set_ratio(1, 0.1);
             with_modes(&mut ws, false);
+            // The new slot has the keyboard, but the chip covers the first.
+            ws.hosts[1].model.keymap = ws.hosts[0].model.keymap.clone();
             let mut rt = runtime_at(ws, (640., 480.));
             if mode {
                 ctrl(&mut rt, Code::KeyL, 'l');
