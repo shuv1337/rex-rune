@@ -2,7 +2,7 @@ use bytemuck::Zeroable as _;
 
 use super::draw::{
     LARGE_IMAGE_MIN_AREA, MAX_IMAGE_SPAN_RUNS, MAX_RUNS, MIN_RUN, RunKind, RunPipeline,
-    can_use_pinned, emit_span_draws, is_fast_image, pipeline_runs,
+    SpanRunPolicy, can_use_pinned, emit_span_draws, is_fast_image, pipeline_runs,
 };
 use super::{
     Instance, KIND_BACKDROP_BLUR, KIND_DASHED, KIND_EFFECT, KIND_GLYPH, KIND_GRADIENT, KIND_IMAGE,
@@ -40,15 +40,16 @@ const MASK_NONE: [bool; super::variant::PINNED_SLOTS] = [false; super::variant::
 const MASK_DX12: [bool; super::variant::PINNED_SLOTS] = [true, true, true, false, false, false, false, false, false, false];
 const MASK_VULKAN: [bool; super::variant::PINNED_SLOTS] = [true, true, true, true, true, true, true, false, false, false];
 
-fn collect_draws(
+fn collect_draws_with(
     kinds: &[RunKind],
     span: std::ops::Range<u32>,
     pinned: Option<[bool; super::variant::PINNED_SLOTS]>,
     lcd_pass: bool,
     force_split: bool,
+    policy: SpanRunPolicy,
 ) -> (bool, Vec<(std::ops::Range<u32>, RunPipeline)>) {
     let mut draws = Vec::new();
-    let split = emit_span_draws(kinds, span.clone(), pinned, lcd_pass, force_split, |run, slot| {
+    let split = emit_span_draws(kinds, span.clone(), pinned, lcd_pass, force_split, policy, |run, slot| {
         draws.push((run, slot));
     });
     if span.is_empty() {
@@ -62,6 +63,21 @@ fn collect_draws(
         }
     }
     (split, draws)
+}
+
+fn collect_draws(
+    kinds: &[RunKind],
+    span: std::ops::Range<u32>,
+    pinned: Option<[bool; super::variant::PINNED_SLOTS]>,
+    lcd_pass: bool,
+    force_split: bool,
+) -> (bool, Vec<(std::ops::Range<u32>, RunPipeline)>) {
+    let policy = if pinned == Some(MASK_VULKAN) {
+        SpanRunPolicy::VulkanWide
+    } else {
+        SpanRunPolicy::Standard
+    };
+    collect_draws_with(kinds, span, pinned, lcd_pass, force_split, policy)
 }
 
 #[test]
@@ -243,6 +259,7 @@ fn single_run_other_unknown_and_empty_spans_route_correctly() {
         (RunKind::AtlasGlyph, RunPipeline::PinnedGlyph, RunPipeline::PinnedGlyph),
         (RunKind::OutlineGlyph, RunPipeline::PinnedGlyph, RunPipeline::PinnedGlyph),
         (RunKind::LcdGlyph, RunPipeline::Lcd, RunPipeline::PinnedGlyph),
+        (RunKind::LcdOutlineGlyph, RunPipeline::Lcd, RunPipeline::PinnedGlyph),
         (RunKind::Triangle, RunPipeline::General, RunPipeline::General),
         (RunKind::Other, RunPipeline::General, RunPipeline::General),
         (RunKind::Unknown, RunPipeline::Lcd, RunPipeline::General),
@@ -316,7 +333,7 @@ fn prepare_rebatches_when_glyph_lcd_classification_changes() {
     // Toggle outline coverage mode (`border[3]`) to `OUTLINE_MODE_RGB` (`write_span` path).
     instances[4].border[3] = shader_consts::OUTLINE_MODE_RGB as f32;
     renderer.prepare(device, queue, &mut text.atlas, &instances, size);
-    assert_eq!(renderer.kinds[4], RunKind::LcdGlyph);
+    assert_eq!(renderer.kinds[4], RunKind::LcdOutlineGlyph);
 
     // Transition outline glyph back to atlas glyph (`radii[3] = 0.0`) and resize rect across
     // `LARGE_IMAGE_MIN_AREA` (`write_span` path).

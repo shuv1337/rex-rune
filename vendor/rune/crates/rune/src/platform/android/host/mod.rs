@@ -149,7 +149,7 @@ impl ViewBridge {
             if !request_spell_check.is_null() {
                 super::spell_jni::set_spell_target(env, view, request_spell_check);
             }
-            super::pipeline_cache::capture_cache_dir_from_view(env, view);
+            super::dirs::capture_from_view(env, view);
             let global = new_global(env, view);
             if global.is_null() {
                 jni_clear_exception(env);
@@ -257,6 +257,11 @@ impl Host {
             Surface::Attached { scale, .. } if scale.is_finite() && scale > 0.0 => scale,
             _ => 1.0,
         }
+    }
+
+    /// Whether the host currently holds an attached `ANativeWindow` / GPU surface.
+    pub(super) fn has_attached_surface(&self) -> bool {
+        matches!(self.state.surface, Surface::Attached { .. }) && self.surface.is_some()
     }
 
     /// Returns `true` when `view_obj` is null (synthetic internal wake) or refers to the exact

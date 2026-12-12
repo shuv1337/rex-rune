@@ -1,7 +1,7 @@
 # Vendored rune-accesskit-atspi-common
 
 This is anomalyco/rune's `vendor/accesskit_atspi_common` at
-`541435f0e3b1aa79294d05b2bdcc4cd2ba542bbf`: AccessKit 0.21.1 (MIT OR
+`b3adba15d0eb32dd64ba5c50f0e19fefbb53b4d7`: AccessKit 0.21.1 (MIT OR
 Apache-2.0, with code derived from Chromium under `LICENSE.chromium`) plus
 Rune's `vendor/accesskit_atspi_common.patch`. Upstream
 [#4613](https://github.com/anomalyco/rune/pull/4613) renamed the package to
@@ -57,8 +57,8 @@ Tests in `src/adapter.rs`:
   away, focus leaves, back, checking after each step that what is registered
   is exactly what the filter includes.
 
-Without the patch the first three fail with nothing added or removed and the
-last two with a row announced before it is registered. Without the
+Without the patch the first two add or remove nothing. The third adds only
+the changed row. The last two announce a row before it is registered. Without the
 `add_subtree` / `remove_subtree` change the last fails with the focused button
 unregistered. Run them from the Rex Rune root:
 
@@ -77,7 +77,7 @@ client to publish its tree again.
 
 ## Removing the patch
 
-At `541435f0`, Rune's adapter sources are identical to `9eb34a72`.
+At `b3adba15`, Rune's adapter sources are identical to `541435f0`.
 One spelling test from [Rune #6039](https://github.com/anomalyco/rune/pull/6039)
 still needs `collect::<Vec<_>>()` to compile
 against `Node::set_character_positions`'s `impl Into<Vec<f32>>` parameter.

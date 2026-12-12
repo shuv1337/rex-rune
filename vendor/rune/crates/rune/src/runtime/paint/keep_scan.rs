@@ -324,7 +324,10 @@ fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize, is_ranged: bool) -
     {
         return false;
     }
-    if ctx.has_keeps && rt.scroll.hold_of(&rt.tree.nodes[i].path).is_some() {
+    if (ctx.has_keeps && rt.scroll.hold_of(&rt.tree.nodes[i].path).is_some())
+        || (!rt.motion.fold_headers.is_empty()
+            && rt.motion.fold_headers.values().any(|p| p == &rt.tree.nodes[i].path))
+    {
         return false;
     }
     if ctx.has_exits && rt.subtree_exiting(i) {
@@ -410,6 +413,8 @@ pub(super) fn dynamic_ok(rt: &RuntimeCore, i: usize, flags: u8) -> bool {
         && !rt.motion.has_retreating_shadows(id)
         && (rt.tree.nodes[i].growth.is_none() || !rt.growth_rigid_active(id))
         && (!rt.scroll.requests.has_keeps() || rt.scroll.hold_of(&rt.tree.nodes[i].path).is_none())
+        && (rt.motion.fold_headers.is_empty()
+            || !rt.motion.fold_headers.values().any(|p| p == &rt.tree.nodes[i].path))
         && (rt.scene.exiting().is_empty() || !rt.subtree_exiting(i))
 }
 
@@ -417,8 +422,12 @@ pub(super) fn dynamic_ok(rt: &RuntimeCore, i: usize, flags: u8) -> bool {
 impl state::PaintState {
     #[inline]
     pub(in crate::runtime) fn idle_paint_state_ready(&self) -> bool {
+        self.keep.moved.is_empty() && self.idle_paint_state_ready_ignoring_moved()
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn idle_paint_state_ready_ignoring_moved(&self) -> bool {
         !self.keep.off_once
-            && self.keep.moved.is_empty()
             && self.paint_rank.is_none()
             && self.element_shaders.is_empty() && self.layer_masks.is_empty() && self.layer_motion_blurs.is_empty() && self.layer_drop_shadows.is_empty() && self.backdrop_filters.is_empty()
             && self.scale_frame.is_none()

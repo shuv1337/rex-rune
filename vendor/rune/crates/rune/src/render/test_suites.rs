@@ -70,6 +70,8 @@ mod damaged_suite {
         use rune_render::damaged::*;
         #[path = "blur_cache_tests.rs"]
         mod blur_cache_tests;
+        #[path = "layer_hazards_tests.rs"]
+        mod layer_hazards_tests;
         #[path = "pixels_tests.rs"]
         mod pixels_tests;
         #[path = "hazards_tests.rs"]
@@ -109,6 +111,7 @@ mod damaged_suite {
 mod draw_suite {
     use crate::render::*;
     use rune_render::draw::*;
+    mod compact_glyph_lcd_tests;
     mod compact_glyph_tests;
     mod glyph_pack_tests;
     mod outline_rgb_tests;
