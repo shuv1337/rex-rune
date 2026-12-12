@@ -419,6 +419,66 @@ fn blank_cell() -> Cell {
 }
 
 #[test]
+fn fallback_glyphs_stay_centred_in_their_columns_with_spacing() {
+    // Plex has the check mark. Symbols Nerd Font supplies the two-cell trigram
+    // and Inter the one-cell star, so this needs no system CJK font.
+    let fonts = crate::app::fonts::load("IBM Plex Mono", &["Inter".into()]);
+    let _fonts = rune::text::with_fonts(fonts.files, fonts.families);
+    let glyphs = [('M', 1), ('☰', 2), ('M', 1), ('✓', 1), ('★', 1), ('M', 1)];
+    let mut cells = vec![blank_cell()];
+    let centres = glyphs.map(|(ch, width)| {
+        let col = cells.len();
+        cells.push(Cell {
+            text: ch.to_string(),
+            ..blank_cell()
+        });
+        if width == 2 {
+            cells.push(Cell {
+                spacer_tail: true,
+                ..blank_cell()
+            });
+        }
+        col as f32 + width as f32 / 2.
+    });
+
+    // At 3x the spacing and its half are whole device pixels. Measure from
+    // the centre of each glyph's columns to cancel its own side bearing.
+    let scale = 3.;
+    let offsets = |spacing| {
+        let metrics = metrics_for(15., &font(|f| f.spacing = spacing));
+        let mut rt = rune::Runtime::with_text(
+            Rows {
+                rows: vec![cells.clone()],
+                metrics,
+            },
+            rows_view,
+            (200., 50.),
+            Env::new(true, scale),
+            rune::text::TextSystem::new(fonts.files, fonts.families),
+        );
+        rt.frame(1. / 60.);
+        let mut drawn = rt
+            .instances
+            .iter()
+            .filter(|q| q.params[1] == rune::render::KIND_GLYPH);
+        let xs =
+            centres.map(|centre| drawn.next().unwrap().rect[0] - centre * metrics.cell.0 * scale);
+        assert!(drawn.next().is_none());
+        xs
+    };
+    let plain = offsets(0);
+    for spacing in [2, -1] {
+        for (((ch, _), x), expected) in glyphs.into_iter().zip(offsets(spacing)).zip(plain) {
+            assert!(
+                (x - expected).abs() <= 1.,
+                "{ch} at {spacing} pt shifted by {} device pixels",
+                x - expected
+            );
+        }
+    }
+}
+
+#[test]
 fn powerline_capsules_match_adjacent_background_edges() {
     let _fonts = rune::text::with_fonts(rune_theme_opencode::FONTS, ("Inter", "ui-monospace"));
     let cap = |ch: char| Cell {

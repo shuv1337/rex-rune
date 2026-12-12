@@ -1169,15 +1169,25 @@ impl RunStyle {
     }
 }
 
-fn glyph_run(content: String, style: RunStyle, x: f32, y: f32, m: &Metrics) -> El {
-    let font = face(m, style.bold, style.italic);
+fn glyph_run(content: String, style: RunStyle, x: f32, y: f32, wide: bool, m: &Metrics) -> El {
+    let mut font = face(m, style.bold, style.italic);
+    let mut inset = m.inset;
+    if inset != 0. && !content.is_ascii() {
+        // Rune centres fallback glyphs within the tracked advance, but leaves
+        // matching advances alone. Shape at zero spacing and centre that result
+        // in the terminal's one or two columns, including under a block cursor.
+        font = font.tracking(0.);
+        if wide {
+            inset *= 2.;
+        }
+    }
     let color = rgb(style.fg);
     let len = content.len();
     let mut e = text(content);
     if style.strike {
         e = e.strike(0, len, Some(color));
     }
-    e.nowrap().font(font).color(color).absolute(x + m.inset, y)
+    e.nowrap().font(font).color(color).absolute(x + inset, y)
 }
 
 /// (ASCII character, bold, italic, grid style, cell width, fonts) → advances one cell.
@@ -1209,7 +1219,9 @@ fn fits_cell(ch: char, bold: bool, italic: bool, m: &Metrics) -> bool {
     };
     // Fallback arrival clears Rune's row memos but doesn't advance font_epoch().
     if !ch.is_ascii() {
-        return fits();
+        // A spaced segment shares one inset and tracking. Give non-ASCII
+        // cells their own origin in glyph_run instead.
+        return m.inset == 0. && fits();
     }
     let mut style = DefaultHasher::new();
     m.style.hash(&mut style);
@@ -1623,7 +1635,14 @@ fn row_pass(
             if let Some(done) = segment.take().and_then(|s| s.finish(m)) {
                 row = row.child(done);
             }
-            row = row.child(glyph_run(text.to_owned(), style, col as f32 * cw, 0., m));
+            row = row.child(glyph_run(
+                text.to_owned(),
+                style,
+                col as f32 * cw,
+                0.,
+                wide,
+                m,
+            ));
         }
     }
     if let Some(done) = segment.and_then(|s| s.finish(m)) {
@@ -2161,7 +2180,7 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook) -> El {
                     };
                     style.bold &= m.bold;
                     style.italic &= m.italic;
-                    grid = grid.child(glyph_run(cell.text.clone(), style, px, py, m));
+                    grid = grid.child(glyph_run(cell.text.clone(), style, px, py, view.wide, m));
                 }
             }
         }
@@ -2200,7 +2219,12 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook) -> El {
                     .unwrap_or(body),
                 ..RunStyle::of(cell, frame.bg, body)
             };
-            grid = grid.child(glyph_run(cell.text.clone(), style, px, py, m));
+            let wide = frame
+                .cells
+                .get(y as usize)
+                .and_then(|row| row.get(x as usize + 1))
+                .is_some_and(|next| next.spacer_tail);
+            grid = grid.child(glyph_run(cell.text.clone(), style, px, py, wide, m));
         }
     }
     if let Some(option_as_alt) = look.ime {
