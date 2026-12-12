@@ -1017,8 +1017,14 @@ mod tests {
             for (color, tone) in [(p.warning_on_chip, p.warning), (p.danger_on_chip, p.danger)] {
                 let [_, a, b] = rex_rune::color::oklab(tone);
                 let [_, x, y] = rex_rune::color::oklab(color);
-                let drift = (a * y - b * x).atan2(a * x + b * y).to_degrees().abs();
-                assert!(drift <= 15., "{name}: chip hue changed by {drift} degrees");
+                // Neutral greys have no hue. Check the packed channels rather
+                // than the angle of OKLab conversion noise around zero.
+                if tone >> 8 == tone & 0xffff {
+                    assert_eq!(color >> 8, color & 0xffff, "{name}: neutral chip");
+                } else {
+                    let drift = (a * y - b * x).atan2(a * x + b * y).to_degrees().abs();
+                    assert!(drift <= 15., "{name}: chip hue changed by {drift} degrees");
+                }
                 if !p.dark {
                     assert!(
                         x.hypot(y) >= a.hypot(b).min(0.08) - 0.002,
