@@ -16,7 +16,7 @@ use rune::{Cursor, El, Tx, el, row, text};
 
 /// The identity chip's width limits.
 const IDENTITY_MIN: f32 = 112.;
-const IDENTITY_MAX: f32 = 210.;
+const IDENTITY_MAX: f32 = 264.;
 /// The identity chip with no room left for its words: the host's icon and the chevron.
 const IDENTITY_SQUEEZED: f32 = 64.;
 /// The least of its words worth drawing: less is a letter cut in half.
@@ -206,15 +206,6 @@ pub(super) fn identity(s: &Workspace, budget: &Budget) -> El {
         .map(|ws| ws.name.clone())
         .or_else(|| model.view().and_then(|v| v.label.clone()))
         .unwrap_or_else(|| "Choose session".into());
-    let detail = if workspace.is_some() {
-        None
-    } else if !model.connected {
-        Some(("Reconnecting", p.warning_on_chip))
-    } else if s.hosts.iter().filter(|h| h.model.connected).count() > 1 {
-        Some((host.as_str(), p.muted_on_track))
-    } else {
-        None
-    };
     let label = if workspace.is_some() {
         name.clone()
     } else {
@@ -231,6 +222,17 @@ pub(super) fn identity(s: &Workspace, budget: &Budget) -> El {
             || !s.shown_pins().is_empty()
             || s.bar_room() < SMALLEST_BAR
             || floor < IDENTITY_MIN);
+    // On a crowded bar keep the session's name. The full identity is still
+    // in the tooltip and accessible name, and connection trouble takes priority.
+    let detail = if workspace.is_some() {
+        None
+    } else if !model.connected {
+        Some(("Reconnecting", p.warning_on_chip))
+    } else if !tight && s.hosts.iter().filter(|h| h.model.connected).count() > 1 {
+        Some((host.as_str(), p.muted_on_track))
+    } else {
+        None
+    };
     let icon = if workspace.is_some() {
         &WORKSPACE_GRID
     } else {
@@ -464,7 +466,13 @@ pub(super) fn tab_track(s: &Workspace, track: f32, pill: f32) -> El {
     )
 }
 
-/// A toolbar button at the right end: no fill at rest and a round hover inside, but the hit
+pub(super) enum ButtonTone {
+    Plain,
+    Active,
+    Close,
+}
+
+/// A toolbar button at the right end: the fill stays inside the 28 pt button, but the hit
 /// area takes the bar's whole height (and the last one its right margin), so the corner above
 /// Close closes.
 pub(super) fn bar_button(
@@ -473,10 +481,10 @@ pub(super) fn bar_button(
     label: &str,
     help: &str,
     width: f32,
-    destructive: bool,
+    tone: ButtonTone,
     f: impl Fn(&mut Workspace, &mut Tx) + 'static,
 ) -> El {
-    let hover = if destructive {
+    let hover = if matches!(tone, ButtonTone::Close) {
         rgb(danger()).alpha(0.22)
     } else {
         tint(0.09)
@@ -503,6 +511,11 @@ pub(super) fn bar_button(
             el().size(28., 28.)
                 .ml(3.)
                 .radius(8.)
+                .fill(tint(if matches!(tone, ButtonTone::Active) {
+                    0.06
+                } else {
+                    0.
+                }))
                 .center()
                 .child(
                     el().pin(Some(0.), Some(0.), Some(0.), Some(0.))
@@ -540,7 +553,15 @@ pub(super) fn new_tab_button(s: &Workspace) -> El {
     if s.unified_title {
         chrome_button("new-tab", &PLUS, &help, 28., open)
     } else {
-        bar_button("new-tab", &PLUS, "New tab", &help, 34., false, open)
+        bar_button(
+            "new-tab",
+            &PLUS,
+            "New tab",
+            &help,
+            34.,
+            ButtonTone::Plain,
+            open,
+        )
     }
 }
 
@@ -572,11 +593,13 @@ fn workspace_split(s: &Workspace) -> Option<El> {
             "Split workspace",
             &workspace_split_help(s),
             34.,
-            false,
+            if s.slots.in_workspace() {
+                ButtonTone::Active
+            } else {
+                ButtonTone::Plain
+            },
             workspace_split_press,
         )
-        .fill(tint(if s.slots.in_workspace() { 0.06 } else { 0. }))
-        .radius(8.)
         .on_secondary_press(|s: &mut Workspace, _, _| s.open_workspace_split_menu()),
     )
 }
@@ -627,20 +650,22 @@ fn download_chip(s: &Workspace, short_width: f32) -> Option<El> {
     };
     let spoken = format!("Downloads: {}", spoken.trim_start_matches("↓ "));
     let shown = if compact { short } else { label };
+    let squeezed = compact && short_width < 56.;
     Some(chip_press(chip(
         row()
             .key("download-chip")
             .role("button")
             .label(spoken.clone())
             .h(28.)
-            .min_w(if compact { short_width } else { 64. })
+            .min_w(if compact { 28. } else { 64. })
             .max_w(if compact {
                 short_width
             } else {
                 DOWNLOAD_CHIP_FULL
             })
-            .px(if compact { 3. } else { 8. })
-            .gap(if compact { 2. } else { 5. })
+            .px(if squeezed { 5. } else { 8. })
+            .gap(if squeezed { 3. } else { 5. })
+            .justify_center()
             .center_y()
             .hover(tint(0.08))
             .help(format!("{spoken} · click for the list"))
@@ -861,7 +886,7 @@ pub fn toolbar(s: &Workspace) -> El {
                         "Commands",
                         &s.shortcut_help("Commands, sessions and tabs", "client.palette.toggle"),
                         34.,
-                        false,
+                        ButtonTone::Plain,
                         |s, _| s.picker(false),
                     ))
                     .child(new_tab_button(s))
@@ -871,7 +896,7 @@ pub fn toolbar(s: &Workspace) -> El {
                         "Settings",
                         &s.shortcut_help("Settings", "client.settings"),
                         34.,
-                        false,
+                        ButtonTone::Plain,
                         |s, tx| s.perform(Intent::Settings, tx),
                     ));
             }

@@ -66,7 +66,7 @@ pub fn is_light(color: u32) -> bool {
     luminance(color) > srgb_decode(0.5)
 }
 /// Packed sRGB to OKLab.
-pub(crate) fn oklab(color: u32) -> [f32; 3] {
+pub fn oklab(color: u32) -> [f32; 3] {
     let [r, g, b] = channels(color).map(srgb_decode);
     linear_to_oklab(r, g, b)
 }
@@ -93,6 +93,28 @@ pub fn readable(ink: u32, bg: u32, toward: u32, floor: f32) -> u32 {
         .map(|i| blend(ink, toward, i as f32 / 32.))
         .find(|&c| contrast(c, bg) >= floor)
         .unwrap_or(toward)
+}
+/// Keep a status colour's hue. Mixing amber toward blue-grey text can turn
+/// it nearly grey. Change OKLab lightness and reduce chroma only to fit sRGB.
+pub fn readable_tone(tone: u32, surfaces: &[u32], dark: bool, floor: f32) -> u32 {
+    let [l, a, b] = oklab(tone);
+    let end = if dark { 1. } else { 0. };
+    let mut chroma = 32;
+    for step in 0..=32 {
+        let lightness = l + (end - l) * (step as f32 / 32.);
+        let color = loop {
+            let scale = chroma as f32 / 32.;
+            let rgb = oklab_to_linear([lightness, a * scale, b * scale]);
+            if chroma == 0 || rgb.iter().all(|c| (-0.00001..=1.00001).contains(c)) {
+                break pack(rgb.map(srgb_encode));
+            }
+            chroma -= 1;
+        };
+        if surfaces.iter().all(|&bg| contrast(color, bg) >= floor) {
+            return color;
+        }
+    }
+    if dark { 0xffffff } else { 0 }
 }
 pub fn soften(ink: u32, surfaces: &[u32], t: f32, floor: f32) -> u32 {
     let Some(&bg) = surfaces.first() else {

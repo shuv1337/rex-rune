@@ -1337,7 +1337,24 @@ fn the_chip_shortens_in_a_narrow_window_and_the_active_tab_stays_in_view() {
     });
     settle(&mut rt);
     let chip = rect_of(&rt, "download-chip").unwrap();
-    assert!(chip[2] < 80., "short in 700 pt: {chip:?}");
+    assert!(
+        chip[2] < 64.,
+        "a short percent leaves room for tabs: {chip:?}"
+    );
+    let elements = rt.elements();
+    let arrow = elements
+        .iter()
+        .find(|e| e.text.as_deref() == Some("↓"))
+        .unwrap()
+        .rect;
+    let percent = elements
+        .iter()
+        .find(|e| e.text.as_deref() == Some("5%"))
+        .unwrap()
+        .rect;
+    let left = arrow[0] - chip[0];
+    let right = chip[0] + chip[2] - percent[0] - percent[2];
+    assert!(left >= 5. && (left - right).abs() <= 2., "{left} / {right}");
     assert!(
         shows(&rt, "5%") && !shows(&rt, "img-a.iso"),
         "{:?}",

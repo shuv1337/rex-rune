@@ -174,7 +174,7 @@ impl Palette {
                 let rest = over(tone, bg, 0.12);
                 surfaces.extend([rest, over(tone, bg, 0.18), over(tone, rest, 0.08)]);
             }
-            readable_on_all(tone, &surfaces, spec.ink, overlay, 4.55)
+            rex_rune::color::readable_tone(tone, &surfaces, spec.dark, 4.55)
         };
         let muted_on_popover = readable(spec.muted, spec.popover, spec.ink, 4.5);
         let muted_on_selected = readable(spec.muted, selected, spec.ink, 4.5);
@@ -604,8 +604,8 @@ icon!(
     r#"path d="m4 6 4 4-4 4""#,
     r#"path d="M10.5 14.5h5.5""#
 );
-icon!(CHEVRON, "rex-chevron", r#"path d="m7 8.5 3 3 3-3""#);
-// The find bar's steps: wider than the disclosure chevron, to sit beside the close cross.
+icon!(CHEVRON, "rex-chevron", r#"path d="m6 8.25 4 4 4-4""#);
+// The find bar's steps sit beside the close cross.
 icon!(STEP_UP, "rex-step-up", r#"path d="m6 12 4-4 4 4""#);
 icon!(STEP_DOWN, "rex-step-down", r#"path d="m6 8 4 4 4-4""#);
 icon!(RIGHT, "rex-right", r#"path d="m8.5 6.5 3.5 3.5-3.5 3.5""#);
@@ -620,19 +620,19 @@ icon!(
 icon!(
     CLOSE,
     "rex-close",
-    r#"path d="m6.5 6.5 7 7""#,
-    r#"path d="m13.5 6.5-7 7""#
+    r#"path d="m5.75 5.75 8.5 8.5""#,
+    r#"path d="m14.25 5.75-8.5 8.5""#
 );
 // The window's own buttons, beside Close where the desktop's layout names them.
 icon!(
     WINDOW_MINIMIZE,
     "rex-window-minimize",
-    r#"path d="M6.5 13.5h7""#
+    r#"path d="M5.75 14.25h8.5""#
 );
 icon!(
     WINDOW_MAXIMIZE,
     "rex-window-maximize",
-    r#"rect x="6.5" y="6.5" width="7" height="7" rx="1.25""#
+    r#"rect x="5.75" y="5.75" width="8.5" height="8.5" rx="1.25""#
 );
 // A maximized window's: the window in front and the edge of the one behind it.
 icon!(
@@ -1015,8 +1015,23 @@ mod tests {
                 }
             }
             for (color, tone) in [(p.warning_on_chip, p.warning), (p.danger_on_chip, p.danger)] {
+                let [_, a, b] = rex_rune::color::oklab(tone);
+                let [_, x, y] = rex_rune::color::oklab(color);
+                let drift = (a * y - b * x).atan2(a * x + b * y).to_degrees().abs();
+                assert!(drift <= 15., "{name}: chip hue changed by {drift} degrees");
+                if !p.dark {
+                    assert!(
+                        x.hypot(y) >= a.hypot(b).min(0.08) - 0.002,
+                        "{name}: chip chroma"
+                    );
+                }
                 for bg in [
                     track,
+                    over(overlay, track, 0.09),
+                    header[0],
+                    header[1],
+                    over(overlay, header[0], 0.08),
+                    over(overlay, header[1], 0.08),
                     p.surface_active_tab,
                     p.ground,
                     p.popover,
@@ -1025,11 +1040,14 @@ mod tests {
                     over(overlay, docked_track, 0.08),
                     over(overlay, float_track, 0.08),
                     over(tone, p.card, 0.12),
+                    over(tone, p.card, 0.18),
+                    over(tone, over(tone, p.card, 0.12), 0.08),
                     over(tone, p.popover, 0.12),
                     over(tone, p.popover, 0.18),
+                    over(tone, over(tone, p.popover, 0.12), 0.08),
                 ] {
                     assert!(
-                        contrast(color, bg) >= 4.5,
+                        contrast(color, bg) >= 4.55,
                         "{name}: chip {color:06x} on {bg:06x}"
                     );
                 }
