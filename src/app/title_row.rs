@@ -184,6 +184,7 @@ pub fn title_row(s: &Workspace) -> El {
     let split = workspace_split(s);
     let divider = !hide_buttons || split.is_some();
     let bar = start(s)
+        .gap(budget.title_gap)
         .children((s.slots.in_workspace() && !hide_buttons).then(|| toolbar::identity(s, &budget)))
         .children(if tabs {
             Some(tab_track(s, 26., 24.))

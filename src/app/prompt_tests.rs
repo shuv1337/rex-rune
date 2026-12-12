@@ -2193,6 +2193,9 @@ fn crowded_toolbar_keeps_all_controls_and_a_drag_area_in_640() {
                     let track = matches!(kind, "tabs" | "pins");
                     assert_eq!(has(&rt, "tab-track"), track, "{note}");
                     assert_eq!(has(&rt, "pending-sequence"), sequence, "{note}");
+                    if sequence && unified && track {
+                        assert!(rect(&rt, "pending-sequence")[2] >= 64., "{note}");
+                    }
                     assert_eq!(has(&rt, "download-chip"), !sequence || !track, "{note}");
                     assert!(has(&rt, "prompt-chip") && has(&rt, "mode-chip"), "{note}");
                     assert_eq!(has(&rt, "settings"), !hidden, "{note}");

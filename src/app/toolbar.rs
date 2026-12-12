@@ -166,6 +166,7 @@ pub(super) struct Budget {
     prompt: f32,
     download: f32,
     pub compact_actions: bool,
+    pub title_gap: f32,
     pub title_shortfall: f32,
 }
 
@@ -188,7 +189,11 @@ pub(super) fn shortfall(s: &Workspace) -> Budget {
         48.,
     );
     let prompt = squeeze(s.has_waiting_prompt(), super::prompts::CHIP_FLOOR, 40.);
-    let sequence = squeeze(has_sequence(s), SEQUENCE_CHIP_FLOOR, 48.);
+    // A merged title can give up its split buttons and narrow the gaps
+    // before cutting the prefix. The 76 pt traffic lights leave no slack
+    // with a prompt, mode, tab arrows and Retry all present.
+    let merged = s.unified_title && super::title_row::merged(s);
+    let sequence = squeeze(!merged && has_sequence(s), SEQUENCE_CHIP_FLOOR, 48.);
     Budget {
         identity,
         mode,
@@ -196,6 +201,11 @@ pub(super) fn shortfall(s: &Workspace) -> Budget {
         download,
         prompt,
         compact_actions: left > 0.,
+        title_gap: if merged && left > 0. && has_sequence(s) {
+            4.
+        } else {
+            GAP
+        },
         // Compact actions remove two pane buttons and the divider. Retry,
         // when present, also moves out of the title row.
         title_shortfall: (left
