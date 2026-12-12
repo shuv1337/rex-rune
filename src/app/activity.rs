@@ -634,6 +634,7 @@ impl Workspace {
     }
 
     /// Whether `window` on the active host shows "Done" until seen.
+    #[cfg(test)]
     pub fn unseen(&self, window: &str) -> bool {
         self.unseen_on(self.active, window)
     }

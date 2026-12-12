@@ -163,14 +163,12 @@ impl Workspace {
                 // A tab that closed is resolved once every slot exists.
                 let window = saved.window.clone();
                 ViewportSlot {
-                    id,
-                    host: self.hosts[host].id,
                     session: known.then(|| saved.session.clone()),
                     window: if known { window } else { None },
                     seen_choice_seq: known
                         .then(|| model.active_tab_choice_seq(&saved.session).unwrap_or(0)),
-                    area: [0.; 4],
                     saved: Some(saved),
+                    ..ViewportSlot::vacant(id, self.hosts[host].id)
                 }
             })
             .collect();

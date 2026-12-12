@@ -165,12 +165,17 @@ pub fn target_outline(s: &Workspace) -> Option<El> {
     let ([x, y, w, h], radius) = if bleed {
         ([0., 0., aw, ah], 0.)
     } else {
-        let radius = if s.settings.pane_density == rex_rune::settings::PaneDensity::Compact {
+        let radius = if super::panes::flush(s, current, placement.layer_index)
+            || s.settings.pane_density == rex_rune::settings::PaneDensity::Compact
+        {
             0.
         } else {
             CARD_RADIUS
         };
-        (super::panes::card_rect(s, placement.rect), radius)
+        (
+            super::panes::placement_rect(s, s.area, current, &placement),
+            radius,
+        )
     };
     Some(
         el().key("target-outline")
@@ -250,6 +255,7 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
             | PanelKind::Host(_)
             | PanelKind::Window
             | PanelKind::Pinned(_)
+            | PanelKind::SlotMenu(_)
             | PanelKind::WorkspaceSplitMenu
             | PanelKind::WorkspaceRow(_)
             | PanelKind::AddToWorkspace(_)
@@ -303,6 +309,8 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
             .fold(0., f32::max);
         let max_width = if choice.notes.is_empty() { 340. } else { 380. };
         (widest.ceil() + LIST_ROW_CHROME + LIST_LABEL_ROOM).clamp(220., max_width)
+    } else if matches!(panel.kind, PanelKind::SlotTarget(_)) {
+        360.
     } else if host_filter {
         260.
     } else if pane || matches!(panel.kind, PanelKind::ShortcutMenu) {
@@ -336,8 +344,8 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
                 s.title_session[0] + s.title_session[2] - width
             }
         } else if sessions {
-            // Under the identity chip, past the sidebar toggle.
-            super::window_controls::left_width(s) + 38.
+            // Follow the measured identity chip through desktop layout changes.
+            s.title_session[0]
         } else if pane {
             vw - 450.
         } else {
@@ -429,6 +437,7 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
         PanelKind::Window => "tab-menu",
         PanelKind::Pinned(_) => "pinned-tab-menu",
         PanelKind::SlotTarget(_) => "slot-target",
+        PanelKind::SlotMenu(_) => "slot-menu",
         PanelKind::WorkspaceSplitMenu => "workspace-split-menu",
         PanelKind::WorkspaceRow(_) => "workspace-row-menu",
         PanelKind::AddToWorkspace(_) => "add-to-workspace",
@@ -634,11 +643,15 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
                                 _ => None,
                             }
                             .map(|host| {
-                                host_dot_on(
-                                    format!("switcher-dot:{i}"),
+                                host_glyph(
+                                    s,
+                                    format!("switcher-host:{i}"),
                                     &s.settings.hosts[host].endpoint,
-                                    &list_row_surfaces(),
-                                    7.,
+                                    if selected_row {
+                                        mix(accent(), popover(), selection(false).0.a)
+                                    } else {
+                                        popover()
+                                    },
                                 )
                             })
                         }

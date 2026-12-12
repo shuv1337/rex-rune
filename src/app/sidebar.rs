@@ -175,11 +175,11 @@ fn workspaces_header() -> El {
         .pr(1.)
         .gap(4.)
         .center_y()
-        .child(
-            el().size(18., 22.)
-                .center()
-                .child(glyph(&SPLIT_RIGHT, 13., rgb(muted_on_rail()))),
-        )
+        .child(el().size(18., 22.).center().child(glyph(
+            &WORKSPACE_GRID,
+            13.,
+            rgb(muted_on_rail()),
+        )))
         .child(
             text("Workspaces")
                 .font(label_caps())
@@ -301,7 +301,7 @@ fn workspace_row(s: &Workspace, ws: &rex_rune::settings::workspaces::SavedWorksp
     }
     e = e
         .child(glyph(
-            &SPLIT_RIGHT,
+            &WORKSPACE_GRID,
             14.,
             rgb(if open { ink() } else { muted_on_rail() }),
         ))

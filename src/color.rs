@@ -128,6 +128,33 @@ fn host_hue(endpoint: &str) -> usize {
     (hash % HOST_DOTS.len() as u64) as usize
 }
 
+/// Keep the endpoint's own hue when free. Earlier saved hosts have first choice.
+pub fn host_glyph_index<'a>(endpoint: &str, hosts: impl Iterator<Item = &'a str>) -> usize {
+    let mut used = [false; HOST_DOTS.len()];
+    for host in hosts.take(used.len()) {
+        let first = host_hue(host);
+        let index = (first..first + used.len())
+            .map(|i| i % used.len())
+            .find(|&i| !used[i])
+            .expect("one free hue per host");
+        if host == endpoint {
+            return index;
+        }
+        used[index] = true;
+    }
+    host_hue(endpoint)
+}
+
+/// Eight tones against a particular chrome surface. Bring the strongest colours back
+/// toward the surface in OKLab as well as lifting the ones that would disappear.
+pub fn host_glyph_colors(surface: u32, dark: bool) -> [u32; 8] {
+    HOST_DOTS.map(|(light, deep)| {
+        let base = if dark { light } else { deep };
+        let legible = readable(base, surface, on(surface), 5.5);
+        soften(legible, &[surface], 1., 5.5)
+    })
+}
+
 /// A saved host's identifying dot, at least 3:1 against `surface`.
 pub fn host_dot(endpoint: &str, surface: u32, dark: bool) -> u32 {
     host_dot_on(endpoint, &[surface], dark)

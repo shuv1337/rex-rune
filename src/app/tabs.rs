@@ -183,7 +183,10 @@ impl Workspace {
             .iter()
             .position(|w| w.window_id.as_ref() == Some(&id))
             .unwrap_or(0);
-        Some((format!("tab:{id}"), place))
+        if self.sidebar_tabs() {
+            return Some((format!("sidebar-tab:{}:{session}:{id}", self.active), place));
+        }
+        (!self.slots.in_workspace()).then(|| (format!("tab:{id}"), place))
     }
 
     /// Next tab (`direction` 1) or previous tab (-1) in the session on screen, stopping at the

@@ -1704,6 +1704,92 @@ mod canvas {
     }
 
     #[test]
+    fn slot_tabs_distinguish_reorder_transfer_headers_and_canvas() {
+        use super::commands;
+        use crate::app::tests::workspaces_tests::view_of;
+        use rex_rune::slots::SplitAxis;
+        use serde_json::json;
+
+        let (mut ws, rx) = two_hosts((1440., 800.));
+        ws.hosts[0]
+            .model
+            .views
+            .insert("s0".into(), view_of(&["w", "second"], 0));
+        for host in 0..2 {
+            add_session(&mut ws, host, "other");
+        }
+        let mut rt = runtime_at(ws, (1440., 800.));
+        rt.update(|s, tx| s.split_workspace(SplitAxis::Horizontal, tx));
+        settle(&mut rt);
+        for r in &rx {
+            r.try_iter().count();
+        }
+        // Both hosts have a "w". A release over either header is never a canvas drop.
+        for key in ["slot-tab:0:w", "slot-tab:1:w", "session:1:other"] {
+            let dest = visible_center(&rt, key);
+            lift(&mut rt, "slot-tab:0:w");
+            motion(&mut rt, dest);
+            assert!(rt.state.rearrange.cue.is_none(), "{key}");
+            up(&mut rt, dest);
+            assert!(quiet(&rx));
+            assert_eq!(rt.state.slots.focused, SlotId(1));
+        }
+        let dest = inside(&rt, "slot-tab:0:second", 0.85, 0.5);
+        lift(&mut rt, "slot-tab:0:w");
+        motion(&mut rt, dest);
+        assert!(matches!(rt.state.rearrange.cue, Some(Cue::Insert { .. })));
+        assert_eq!(element(&rt, "drag-insertion").rect[2], 2.);
+        up(&mut rt, dest);
+        assert_eq!(
+            commands(&rx[0]),
+            [(
+                7,
+                "session.move_window",
+                json!({"session_id":"s0","window_id":"w"})
+            )]
+        );
+
+        let dest = visible_center(&rt, "session:0:other");
+        lift(&mut rt, "slot-tab:0:w");
+        motion(&mut rt, dest);
+        assert!(has(&rt, "session-target:0:other"));
+        up(&mut rt, dest);
+        assert_eq!(
+            commands(&rx[0]),
+            [(
+                7,
+                "session.transfer_window",
+                json!({"session_id":"s0","window_id":"w","to_session_id":"other"})
+            )]
+        );
+        assert_eq!(rt.state.slots.focused, SlotId(1));
+
+        let dest = inside(&rt, "slot:1", 0.5, 0.5);
+        lift(&mut rt, "slot-tab:0:second");
+        motion(&mut rt, dest);
+        assert!(target(&rt).is_some());
+        press(&mut rt, Key::Escape);
+        up(&mut rt, dest);
+        assert_eq!(rt.state.active, 1);
+        assert!(quiet(&rx));
+        lift(&mut rt, "slot-tab:0:second");
+        motion(&mut rt, dest);
+        up(&mut rt, dest);
+        assert_eq!(rt.state.active, 0);
+        assert_eq!(
+            rt.state.slots.get(SlotId(1)).unwrap().window.as_deref(),
+            Some("second")
+        );
+        for slot in 0..2 {
+            for window in ["w", "second"] {
+                assert!(has(&rt, &format!("slot-tab:{slot}:{window}")));
+            }
+        }
+        assert!(quiet(&rx));
+        std::fs::remove_file(&rt.state.settings_path).ok();
+    }
+
+    #[test]
     fn toolbar_and_sidebar_tabs_carry_onto_the_canvas_too() {
         let (mut ws, rx) = two_hosts(SIZE);
         ws.hosts[0].model.views.insert(

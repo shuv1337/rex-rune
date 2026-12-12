@@ -131,8 +131,8 @@ fn the_identity_chip_fits_its_words_and_names_the_host_only_when_it_matters() {
     assert!(!has(&rt, "identity-host"));
     assert_eq!(element_text(&rt, "identity"), ["dev"]);
     let short = rect(&rt, "identity");
-    assert_eq!(short[2], 120., "a short name keeps the floor");
-    assert_eq!(short[3], 34.);
+    assert_eq!(short[2], 112., "a short name keeps the floor");
+    assert_eq!(short[3], 28.);
 
     // A longer name widens the chip; a very long one stops at the cap and truncates.
     rt.update(|s, _| {
@@ -140,7 +140,7 @@ fn the_identity_chip_fits_its_words_and_names_the_host_only_when_it_matters() {
     });
     settle(&mut rt);
     let wider = rect(&rt, "identity")[2];
-    assert!(wider > 120. && wider < 210., "{wider}");
+    assert!(wider > 112. && wider < 210., "{wider}");
     rt.update(|s, _| {
         s.hosts[0].model.views.get_mut("s").unwrap().label =
             Some("a-session-with-a-name-far-too-long-for-any-toolbar".into())
@@ -149,14 +149,14 @@ fn the_identity_chip_fits_its_words_and_names_the_host_only_when_it_matters() {
     assert_eq!(rect(&rt, "identity")[2], 210.);
     let tabs = rect(&rt, "tab-track");
     assert!(
-        (tabs[0] - (rect(&rt, "identity")[0] + 210. + 8.)).abs() < 0.5,
+        (tabs[0] - (rect(&rt, "identity")[0] + 210. + 6.)).abs() < 0.5,
         "the tab track follows the chip: {tabs:?}"
     );
 
     // A second connected host: the name could be either's, so the host is named.
     rt.update(|s, _| s.hosts[1].model.connected = true);
     settle(&mut rt);
-    assert_eq!(element_text(&rt, "identity-host"), ["test-0"]);
+    assert_eq!(element_text(&rt, "identity-host"), ["· test-0"]);
 
     // Trouble is always worth words.
     rt.update(|s, _| {
@@ -164,10 +164,7 @@ fn the_identity_chip_fits_its_words_and_names_the_host_only_when_it_matters() {
         s.hosts[0].model.connected = false;
     });
     settle(&mut rt);
-    assert_eq!(
-        element_text(&rt, "identity-host"),
-        ["test-0 · Reconnecting"]
-    );
+    assert_eq!(element_text(&rt, "identity-host"), ["· Reconnecting"]);
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
 

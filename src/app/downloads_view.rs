@@ -464,13 +464,15 @@ pub(super) const CHIP_FULL_WIDTH: f32 = 1000.;
 pub fn chip_label(s: &Workspace) -> Option<ChipText> {
     let pending = s.bindings.sequence.depth > 0;
     let narrow = s.bar_room() < CHIP_FULL_WIDTH;
-    if !s.sidebar_tabs() && narrow && pending {
+    let track = super::toolbar::has_tab_track(s);
+    if track && narrow && pending {
         return None;
     }
     // Window buttons beside Close can leave less of the bar than the smallest window has.
     let squeezed = s.bar_room() < super::toolbar::SMALLEST_BAR;
-    let compact = (!s.sidebar_tabs() || s.has_mode_chip() || s.has_waiting_prompt() || squeezed)
-        && (narrow || pending);
+    let compact =
+        (track || !s.sidebar_tabs() || s.has_mode_chip() || s.has_waiting_prompt() || squeezed)
+            && (narrow || pending);
     let rows = s.download_rows();
     let running: Vec<&Row> = rows
         .iter()

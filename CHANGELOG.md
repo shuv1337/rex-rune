@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Changed
+
+- A slimmer toolbar puts the session and host on one line and leaves more room for terminals. A lone tab in the macOS title row now has the same menus and gestures as other tabs.
+- Experimental multi-server workspaces show tabs in each slot and keep pinned tabs in the toolbar. Use **⋯** to split panes, swap slots or switch sessions. Tiled panes sit flush inside slots, with one outline showing keyboard focus.
+
 ## 0.19.0 - 2026-12-12
 
 Group tabs by state and find terminals across connected machines, including unnamed tabs (#276, #342, #343, #347). Switch back to a session already open on another host without the 150 ms pause (#345, #349). You can also turn on terminal ligatures at zero character spacing (#328, #335) and hide toolbar buttons to make room for tabs (#323, #332). With toolbar buttons hidden, the experimental Split workspace button keeps its divider beside right-side window buttons (#333, #334). This release keeps CJK and fallback glyphs centred at non-zero Character spacing (#337, #344), marks the host filter in Commands with a chevron (#348), and advances Rune from `9917f7d5` to `541435f0` (#331, #336, #346).

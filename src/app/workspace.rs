@@ -216,8 +216,6 @@ pub struct Workspace {
     pub last_tab: (Option<(String, usize)>, i32, bool, u8, [i32; 2]),
     pub reveal_tab_again: bool,
     pub tab_strip: TabStrip,
-    pub tab_pos: rune::Live<[f32; 2]>,
-    pub tab_fade: [rune::Live<f32>; 2],
     pub sidebar_fx: ScrollFx,
     pub switcher_fx: ScrollFx,
     /// The Settings page's scroll thumb.
@@ -274,14 +272,26 @@ pub struct Workspace {
     pub prompts: super::prompts::PromptStore,
 }
 
-#[derive(Default)]
+/// Each horizontal strip owns its measurements and scroll position. Compare
+/// content with the space *without* arrows so they also disappear on resize.
+#[derive(Clone, Debug)]
 pub struct TabStrip {
+    pub room: f32,
     pub viewport: f32,
     pub content: f32,
+    pub pos: rune::Live<[f32; 2]>,
+    pub fade: [rune::Live<f32>; 2],
 }
-impl TabStrip {
-    pub fn overflows(&self) -> bool {
-        self.content > self.viewport + 1.
+
+impl Default for TabStrip {
+    fn default() -> Self {
+        Self {
+            room: 0.,
+            viewport: 0.,
+            content: 0.,
+            pos: rune::Live::new([0.; 2]),
+            fade: [rune::Live::new(0.35), rune::Live::new(1.)],
+        }
     }
 }
 
@@ -468,8 +478,6 @@ impl Workspace {
             last_tab: (None, 0, false, 0, [0; 2]),
             reveal_tab_again: false,
             tab_strip: TabStrip::default(),
-            tab_pos: rune::Live::new([0.; 2]),
-            tab_fade: [rune::Live::new(0.4), rune::Live::new(1.)],
             sidebar_fx: ScrollFx::default(),
             switcher_fx: ScrollFx::default(),
             settings_fx: ScrollFx::default(),

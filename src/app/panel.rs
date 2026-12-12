@@ -469,6 +469,7 @@ pub enum PanelKind {
     /// The toolbar's workspace menu, under its button: the workspaces in one server's view,
     /// the layout in a workspace.
     WorkspaceSplitMenu,
+    SlotMenu(super::slots::SlotMenu),
     /// A sidebar workspace row's menu, by ID.
     WorkspaceRow(String),
     /// Confirm deleting a workspace with slots; its sessions and tabs keep running.
@@ -639,6 +640,7 @@ impl Panel {
                 | PanelKind::Picker(_)
                 | PanelKind::SlotTarget(_)
                 | PanelKind::Pinned(_)
+                | PanelKind::SlotMenu(_)
                 | PanelKind::WorkspaceSplitMenu
                 | PanelKind::WorkspaceRow(_)
                 | PanelKind::AddToWorkspace(_)
@@ -1063,6 +1065,9 @@ impl Workspace {
         }
         if let PanelKind::Pinned(pin) = &panel.kind {
             return self.pin_menu_entries(pin);
+        }
+        if let PanelKind::SlotMenu(menu) = &panel.kind {
+            return self.slot_menu_entries(menu);
         }
         if matches!(panel.kind, PanelKind::WorkspaceSplitMenu) {
             return self.workspace_split_menu_entries();

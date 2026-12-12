@@ -86,8 +86,8 @@ fn a_lone_panes_header_is_the_title_row() {
         "the terminal starts right under the row, edge to edge: {pane:?}"
     );
     assert_eq!(text_of(&rt, "title-directory").as_deref(), Some("~/rex"));
-    assert!(within_row(rect(&rt, "title-name")));
-    assert!(!has(&rt, "tab-track"), "one tab needs no pills");
+    assert!(within_row(rect(&rt, "tab-name:single")));
+    assert!(has(&rt, "tab:single") && !has(&rt, "previous-tabs"));
     // The pane's own buttons end the row, after the window's.
     let settings = rect(&rt, "settings");
     let split = rect(&rt, "pane-split-right:block:a");
@@ -120,13 +120,8 @@ fn several_tabs_show_their_pills_and_split_panes_keep_their_headers() {
         "each split pane names itself and shows whether it is focused"
     );
     assert!(!has(&rt, "title-divider"), "no pane's buttons in the row");
-    let title = text_of(&rt, "title-name");
-    assert!(title.is_some());
-    assert_eq!(
-        title,
-        text_of(&rt, "pane-name:block:b"),
-        "the title is the focused pane's"
-    );
+    assert!(within_row(rect(&rt, "tab:split")));
+    assert!(text_of(&rt, "tab-name:split").is_some());
     std::fs::remove_file(&rt.state.settings_path).ok();
 
     // In the smallest window the session keeps a few letters and the row still ends inside
@@ -162,9 +157,9 @@ fn empty_title_space_moves_and_zooms_the_window_and_controls_do_not() {
     );
     rt.frame(1.);
     assert_eq!(
-        press(&mut rt, "title-name", 9.),
-        Some(TitlebarAction::Drag),
-        "the title moves the window too"
+        press(&mut rt, "tab:single", 9.),
+        None,
+        "a lone tab claims its own drag"
     );
     rt.frame(1.);
     assert_eq!(press(&mut rt, "settings", 0.), None);
@@ -346,5 +341,25 @@ fn the_separate_toolbar_is_unchanged_without_a_unified_title() {
     settle(&mut rt);
     assert_eq!(rect(&rt, "toolbar")[3], crate::app::theme::TOOLBAR);
     assert!(has(&rt, "pane-header:block:a") && !has(&rt, "title-name"));
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn a_live_mode_leaves_exactly_one_gap_beside_the_tabs_and_drag_space() {
+    let (mut rt, _rx) = unified_at(&["single", "split"], (640., 480.));
+    rt.update(|s, _| {
+        super::key_mode_tests::with_modes(s, false);
+        s.enter_key_mode("resize", false);
+    });
+    settle(&mut rt);
+    assert_eq!(rect(&rt, "toggle-sidebar")[0], LIGHTS + 8.);
+    let [tx, _, tw, th] = rect(&rt, "tab-track");
+    let [mx, _, mw, mh] = rect(&rt, "mode-chip");
+    let [dx, _, dw, _] = rect(&rt, "title-drag");
+    assert_eq!([th, mh], [26., 26.]);
+    assert!((mx - tx - tw - 6.).abs() < 0.5 && (dx - mx - mw - 6.).abs() < 0.5);
+    assert!(dw >= 48.);
+    let close = rect(&rt, "pane-close:block:a");
+    assert!(close[0] + close[2] <= 632.5, "{close:?}");
     std::fs::remove_file(&rt.state.settings_path).ok();
 }

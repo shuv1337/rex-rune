@@ -27,10 +27,10 @@ pub const DISABLED_NOTICE: &str =
     "Enable Multi-server workspaces in Settings → Experimental to use this.";
 pub const FULL_NOTICE: &str = "A workspace holds up to four slots.";
 const ALREADY_NOTICE: &str = "That session or tab is already open in this slot.";
-pub const SLOT_HEADER: f32 = 30.;
-pub const GAP: f32 = 8.;
+pub const SLOT_HEADER: f32 = 28.;
+pub const GAP: f32 = 6.;
 /// Around the slots, inside the pane area.
-pub const SLOT_OUTER: f32 = 8.;
+pub const SLOT_OUTER: f32 = 6.;
 pub const FLOOR: f32 = 96.;
 
 fn direction_of(axis: SplitAxis) -> Direction {
@@ -83,6 +83,10 @@ pub struct ViewportSlot {
     /// The tab this slot was last bound to, as saved: kept while its session is gone, so the
     /// slot says what is missing and binds again if it comes back.
     pub saved: Option<SavedSlot>,
+    pub rail: super::workspace::TabStrip,
+    // The active tab, its ordinal and the measured viewport, local to this slot.
+    last_reveal: Option<(String, usize, f32)>,
+    reveal_again: bool,
 }
 
 impl ViewportSlot {
@@ -95,6 +99,9 @@ impl ViewportSlot {
             seen_choice_seq: None,
             area: [0.; 4],
             saved: None,
+            rail: Default::default(),
+            last_reveal: None,
+            reveal_again: false,
         }
     }
 }
@@ -102,6 +109,7 @@ impl ViewportSlot {
 pub struct Slots {
     pub leaves: Vec<ViewportSlot>,
     pub tree: SlotTree,
+    pub hovered_header: Option<SlotId>,
     pub focused: SlotId,
     pub area: Rect,
     view: ViewMode,
@@ -117,6 +125,7 @@ impl Default for Slots {
         Self {
             leaves: vec![ViewportSlot::vacant(SlotId(0), HostId(0))],
             tree: SlotTree::Leaf(SlotId(0)),
+            hovered_header: None,
             focused: SlotId(0),
             area: [0.; 4],
             view: ViewMode::Server,
@@ -161,7 +170,7 @@ impl Slots {
     pub fn get(&self, id: SlotId) -> Option<&ViewportSlot> {
         self.leaves.iter().find(|s| s.id == id)
     }
-    fn get_mut(&mut self, id: SlotId) -> Option<&mut ViewportSlot> {
+    pub(super) fn get_mut(&mut self, id: SlotId) -> Option<&mut ViewportSlot> {
         self.leaves.iter_mut().find(|s| s.id == id)
     }
     fn remove(&mut self, id: SlotId) -> bool {
@@ -203,7 +212,96 @@ pub struct SlotDrag {
     pub moved: bool,
 }
 
+/// Keep the menu tied to the slot and pane that opened it across host wakes.
+#[derive(Clone, Debug)]
+pub struct SlotMenu {
+    pub slot: SlotId,
+    host: HostId,
+    epoch: u64,
+    session: Option<String>,
+    window: Option<String>,
+    pane: Option<super::panel::PaneTarget>,
+}
+
 impl Workspace {
+    pub fn open_slot_menu(&mut self, id: SlotId, anchor: &str, tx: &mut Tx) {
+        if !self.slots.in_workspace() || self.slots.get(id).is_none() {
+            return;
+        }
+        self.focus_slot(id, tx);
+        let Some(cx) = self.slot_ctx(Some(id)) else {
+            return;
+        };
+        let menu = SlotMenu {
+            slot: id,
+            host: cx.host_id,
+            epoch: cx.model.connection_epoch,
+            session: cx.session.map(str::to_owned),
+            window: cx.window.and_then(|w| w.window_id.clone()),
+            pane: self.focused_block().and_then(|block| self.target(&block)),
+        };
+        self.open_panel(PanelKind::SlotMenu(menu), "Slot actions", &[]);
+        if let Some(panel) = &mut self.panel {
+            panel.anchor_to = Some(anchor.to_owned());
+        }
+        if let Some(first) = self.entries().iter().position(|e| e.enabled) {
+            self.panel.as_mut().unwrap().selected = first;
+        }
+    }
+
+    pub(super) fn slot_menu_entries(&self, menu: &SlotMenu) -> Vec<Entry> {
+        use super::{panel::PaneAction, splits::SplitWay};
+        let Some(cx) = self
+            .slot_ctx(Some(menu.slot))
+            .filter(|cx| cx.focused && cx.host_id == menu.host)
+        else {
+            return Vec::new();
+        };
+        let live = cx.model.connected
+            && cx.model.connection_epoch == menu.epoch
+            && cx.session.is_some()
+            && cx.session == menu.session.as_deref()
+            && cx.window.and_then(|w| w.window_id.as_ref()) == menu.window.as_ref();
+        let mut entries = Vec::new();
+        let mut push = |label: &str, intent, enabled, section| {
+            let mut row = Entry::new(label, "", "", intent).in_section(section);
+            row.enabled = enabled;
+            entries.push(row);
+        };
+        if let Some(pane) = &menu.pane {
+            for (label, way) in [
+                ("Split pane right", SplitWay::Right),
+                ("Split pane down", SplitWay::Down),
+            ] {
+                push(
+                    label,
+                    Intent::Pane(pane.clone(), PaneAction::Split(way)),
+                    live && pane.host == cx.host
+                        && cx.window.is_some_and(|w| {
+                            w.layers
+                                .iter()
+                                .flat_map(|l| &l.blocks)
+                                .any(|b| b.block_id.as_deref() == Some(&pane.block))
+                        }),
+                    0,
+                );
+            }
+        }
+        push("New tab", Intent::NewWindow, live, 0);
+        for (label, action, enabled) in [
+            ("Split workspace right", SPLIT_RIGHT, self.slots.can_split()),
+            ("Split workspace down", SPLIT_DOWN, self.slots.can_split()),
+            ("Swap slots", SWAP_SLOTS, self.slots.has_siblings()),
+            ("Equalize 50/50", EQUALIZE_SPLITS, self.slots.has_siblings()),
+        ] {
+            push(label, Intent::ClientAction(action, Value::Null), enabled, 1);
+        }
+        push("Switch session…", Intent::SlotPicker(menu.slot), true, 2);
+        push("Close slot", Intent::CloseSlot(menu.slot), true, 2);
+        self.shortcut_details(&mut entries);
+        entries
+    }
+
     pub fn multi_server_enabled(&self) -> bool {
         self.settings.experimental.multi_server_workspaces
     }
@@ -216,14 +314,78 @@ impl Workspace {
         self.multi_server_enabled()
     }
 
+    /// Reveal only the rail that changed. A focus change alone must not undo
+    /// a manual scroll in any other slot.
+    pub(super) fn reveal_slot_tabs(&mut self, tx: &mut Tx) -> bool {
+        if !self.slots.in_workspace() {
+            return false;
+        }
+        let mut changed = false;
+        for slot in &mut self.slots.leaves {
+            let place = (|| {
+                let host = self.hosts.iter().find(|h| h.id == slot.host)?;
+                let session = slot.session.as_deref()?;
+                let model = &host.model;
+                let id = model
+                    .window_in(session, slot.window.as_deref())?
+                    .window_id
+                    .as_deref()?;
+                let index = model
+                    .views
+                    .get(session)?
+                    .windows
+                    .iter()
+                    .position(|w| w.window_id.as_deref() == Some(id))?;
+                model.connected.then(|| {
+                    (
+                        format!("slot-tab:{}:{id}", slot.id.0),
+                        index,
+                        slot.rail.viewport,
+                    )
+                })
+            })();
+            if slot.last_reveal != place || slot.reveal_again {
+                if let Some((key, ..)) = &place {
+                    tx.scroll_into_view(key.clone());
+                    changed = true;
+                }
+                slot.reveal_again = slot.last_reveal != place;
+                slot.last_reveal = place;
+            }
+        }
+        changed
+    }
+
+    pub fn compact_slots(&self) -> bool {
+        self.settings.pane_density == rex_rune::settings::PaneDensity::Compact
+    }
+
+    /// A header reaching the top of the window keeps its controls below the
+    /// toolbar reveal edge. This is part of the body bounds as well as the paint.
+    pub fn slot_header_height(&self, rect: Rect) -> f32 {
+        let height = if self.compact_slots() {
+            26.
+        } else {
+            SLOT_HEADER
+        };
+        height + super::pane_header::clearance_in(self.slots.area, rect)
+    }
+
+    fn slot_gap(&self) -> f32 {
+        if self.compact_slots() { 2. } else { GAP }
+    }
+
     /// Where the slots go, in the pane area's own points: inset from its sides and bottom,
     /// and less from a top that already sits under the toolbar's row.
     pub fn slot_bounds(&self) -> Rect {
         let [_, _, w, h] = self.slots.area;
+        if self.compact_slots() {
+            return [0., 0., w, h];
+        }
         let top = if super::toolbar_reveal::top_margin(self) > 0. {
             SLOT_OUTER
         } else {
-            SLOT_OUTER / 2.
+            2.
         };
         [
             SLOT_OUTER,
@@ -234,11 +396,15 @@ impl Workspace {
     }
 
     pub fn slot_rects(&self) -> Vec<(SlotId, Rect)> {
-        self.slots.tree.rects(self.slot_bounds(), GAP, FLOOR)
+        self.slots
+            .tree
+            .rects(self.slot_bounds(), self.slot_gap(), FLOOR)
     }
 
     pub fn slot_dividers(&self) -> Vec<slots::Divider> {
-        self.slots.tree.dividers(self.slot_bounds(), GAP, FLOOR)
+        self.slots
+            .tree
+            .dividers(self.slot_bounds(), self.slot_gap(), FLOOR)
     }
 
     pub fn slot_ctx(&self, id: Option<SlotId>) -> Option<SlotCtx<'_>> {
@@ -278,9 +444,10 @@ impl Workspace {
     pub fn place_slots(&mut self) {
         let [x, y, ..] = self.slots.area;
         for (id, mut rect) in self.slot_rects() {
+            let header = self.slot_header_height(rect);
             rect[0] += x;
-            rect[1] += y + SLOT_HEADER;
-            rect[3] = (rect[3] - SLOT_HEADER).max(0.);
+            rect[1] += y + header;
+            rect[3] = (rect[3] - header).max(0.);
             if let Some(slot) = self.slots.get_mut(id) {
                 slot.area = rect;
             }
@@ -779,6 +946,7 @@ impl Workspace {
                     panel.kind,
                     PanelKind::SlotTarget(_)
                         | PanelKind::Pinned(_)
+                        | PanelKind::SlotMenu(_)
                         | PanelKind::WorkspaceSplitMenu
                         | PanelKind::WorkspaceRow(_)
                         | PanelKind::DeleteWorkspace(_)
@@ -1237,6 +1405,16 @@ impl Workspace {
                 "Choose a session or tab",
                 &[("", "Filter hosts, sessions and tabs…", "")],
             );
+            let entries = self.entries();
+            if let Some(panel) = &mut self.panel {
+                panel.anchor_to = Some(format!("slot-picker:{}", id.0));
+                panel.selected = entries
+                    .iter()
+                    .position(|e| e.current)
+                    .or_else(|| entries.iter().position(|e| e.detail.is_empty()))
+                    .unwrap_or(0);
+                panel.reveal = true;
+            }
         }
     }
 
@@ -1264,7 +1442,10 @@ impl Workspace {
                         session: session.session_id.clone(),
                         window,
                     };
-                    let detail = if self.slot_collision(id, &visit).is_some() {
+                    let current = self.slot_visit(id).as_ref() == Some(&visit);
+                    let detail = if current {
+                        "Current"
+                    } else if self.slot_collision(id, &visit).is_some() {
                         "Shown in split"
                     } else {
                         ""
@@ -1274,6 +1455,7 @@ impl Workspace {
                         host.id.0, visit.session, visit.window
                     );
                     let mut entry = Entry::new(name, detail, &group, Intent::SlotTarget(id, visit));
+                    entry.current = current;
                     entry.id = Some(key.into());
                     entries.push(entry);
                 };

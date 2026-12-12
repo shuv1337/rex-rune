@@ -2106,3 +2106,130 @@ fn prompt_hostile_title_draw() {
         camera.snap(&mut rt, &format!("prompt-hostile-{tag}-{suffix}"));
     }
 }
+
+/// Exercise actual children. A pin still takes toolbar space with Sidebar tabs,
+/// and the traffic-light inset is a runtime input, reset every frame.
+#[test]
+fn crowded_toolbar_keeps_all_controls_and_a_drag_area_in_640() {
+    use super::key_mode_tests::{ctrl, with_download, with_modes};
+    use super::pane_verb_tests::rect;
+    use crate::app::platform::chrome::buttons::ButtonLayout;
+    use rune::{ChromeInsets, PhysicalKeyCode as Code};
+
+    for layout in [
+        ":",
+        ":close",
+        ":minimize,maximize,close",
+        "close,minimize,maximize:",
+        "close:minimize,maximize",
+        "unified",
+    ] {
+        for hidden in [false, true] {
+            for kind in ["empty", "tabs", "sidebar", "pins"] {
+                let (mut ws, _rxs) = connected_ws(1);
+                let unified = layout == "unified";
+                ws.unified_title = unified;
+                ws.window_buttons = ButtonLayout::parse(layout);
+                ws.settings.interface.hide_toolbar_buttons = hidden;
+                ws.settings.experimental.multi_server_workspaces = true;
+                ws.settings.hosts[0].label = "an unusually long host name".repeat(3);
+                {
+                    let mut m = ws.hosts[0].connection.model.lock().unwrap();
+                    if kind == "empty" {
+                        m.sessions.clear();
+                        m.selected = None;
+                    } else {
+                        let (mut tabs, _rx) = tabbed_workspace("single");
+                        let mut view = tabs.hosts[0].model.views.remove("s").unwrap();
+                        view.label = Some("a very long session label".repeat(3));
+                        for n in 0..7 {
+                            let mut tab = view.windows[0].clone();
+                            tab.window_id = Some(format!("long-tab-{n}"));
+                            tab.label = Some(format!("a long project and terminal name {n}"));
+                            view.windows.push(tab);
+                        }
+                        m.views.insert("s".into(), view);
+                    }
+                }
+                ws.picker(false);
+                push_prompt_event(
+                    &mut ws,
+                    0,
+                    PromptEventKind::Requested(input_prompt("waiting", "Release notes")),
+                );
+                ws.close_panel(&mut Tx::default());
+                if kind == "pins" {
+                    for id in ["single", "split", "long-tab-0"] {
+                        ws.toggle_pin(&ws.current_tab(id).unwrap());
+                    }
+                }
+                ws.set_vertical_tabs(matches!(kind, "sidebar" | "pins"));
+                with_modes(&mut ws, false);
+                with_download(&mut ws);
+                let mut rt = runtime_at(ws, (640., 480.));
+                if unified {
+                    let mut insets = ChromeInsets::default();
+                    insets.leading = 76.;
+                    insets.height = crate::app::platform::chrome::TITLE_ROW;
+                    rt.set_chrome_insets(insets);
+                }
+                ctrl(&mut rt, Code::KeyL, 'l');
+                for sequence in [false, true] {
+                    if sequence {
+                        ctrl(&mut rt, Code::KeyB, 'b');
+                    }
+                    for _ in 0..32 {
+                        rt.frame(1. / 60.);
+                    }
+                    let note = format!("{layout} {kind} hidden={hidden} sequence={sequence}");
+                    let track = matches!(kind, "tabs" | "pins");
+                    assert_eq!(has(&rt, "tab-track"), track, "{note}");
+                    assert_eq!(has(&rt, "pending-sequence"), sequence, "{note}");
+                    assert_eq!(has(&rt, "download-chip"), !sequence || !track, "{note}");
+                    assert!(has(&rt, "prompt-chip") && has(&rt, "mode-chip"), "{note}");
+                    assert_eq!(has(&rt, "settings"), !hidden, "{note}");
+                    assert!(rect(&rt, "title-drag")[2] >= 47.5, "{note}");
+                    let mut controls: Vec<_> = [
+                        "toggle-sidebar",
+                        "identity",
+                        "mode-chip",
+                        "pending-sequence",
+                        "prompt-chip",
+                        "download-chip",
+                        "tab-track",
+                        "workspace-split",
+                        "commands",
+                        "new-tab",
+                        "settings",
+                        "title-drag",
+                        "minimize-app",
+                        "maximize-app",
+                        "close-app",
+                        "title",
+                        "pane-actions:block:a",
+                        "title-divider",
+                    ]
+                    .into_iter()
+                    .filter(|k| has(&rt, k))
+                    .map(|key| (key, rect(&rt, key)))
+                    .filter(|(_, r)| r[1] < 38.)
+                    .collect();
+                    controls.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
+                    let mut end = if unified { 84. } else { 0. };
+                    for (key, [x, y, w, h]) in &controls {
+                        assert!(
+                            *x >= end - 0.5
+                                && *w > 0.
+                                && x + w <= 640.5
+                                && *y >= 0.
+                                && y + h <= 40.5,
+                            "{note} {key} overlaps or clips: {controls:?}"
+                        );
+                        end = x + w;
+                    }
+                }
+                std::fs::remove_file(&rt.state.settings_path).ok();
+            }
+        }
+    }
+}

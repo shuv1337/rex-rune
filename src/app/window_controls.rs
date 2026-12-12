@@ -10,7 +10,7 @@
 use super::{
     platform::chrome::buttons::{Button, Side},
     theme::*,
-    toolbar::{GAP, bar_button, split_fits},
+    toolbar::{GAP, MARGIN, bar_button, split_fits},
     toolbar_reveal,
     workspace::Workspace,
 };
@@ -143,7 +143,7 @@ pub fn reserve(s: &Workspace) -> f32 {
 }
 
 fn divider(key: &'static str) -> El {
-    el().key(key).w(1.).h(16.).fill(tint(0.1))
+    el().key(key).w(1.).h(14.).fill(border_subtle())
 }
 
 fn button(s: &Workspace, button: Button, width: f32, at_left: bool) -> El {
