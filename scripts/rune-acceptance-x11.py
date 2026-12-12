@@ -40,11 +40,16 @@ SHELL = {"block": {"flavor": "com.superlogical.terminal.shell"}}
 
 
 # Layout that pointer scripts depend on, pinned into each private workspace.json instead of
-# inherited from the app's defaults: the toolbar is 52 pt tall, and a single pane has no card edge
+# inherited from the app's defaults: a single pane has no card edge
 # and (pinned here; by default it has one) no header row, so the grid starts PANE_PADDING in from
 # the left and PANE_PADDING below the toolbar.
 PANE_PADDING = 8
-TOOLBAR_HEIGHT = 52
+TOOLBAR_HEIGHT = 40
+# The 1024 pt tab fixtures have a 112 pt identity, no status chips and Close alone.
+# Leave room for the 48 pt drag area and three app buttons after the scrolling rail.
+TAB_Y = TOOLBAR_HEIGHT // 2
+PREVIOUS_TAB_ARROW = 8 + 28 + 6 + 112 + 6 + 15
+NEXT_TAB_ARROW = 1024 - 44 - 13 - 3 * 34 - 6 - 48 - 6 - 15
 # At scale 1, JetBrainsMono at 11.25 pt renders at 15 px and gives 9 x 21 px cells.
 FONT_SIZE = 11.25
 CELL = (9, 21)
