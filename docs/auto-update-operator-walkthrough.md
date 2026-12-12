@@ -79,8 +79,8 @@ Built today. Steps 1 to 5 can run any time; step 6 starts the clock.
    ```
 
 7. **CI builds and attests.** Both architectures are rebuilt and tested, the `attest` job records provenance for the packages, and `publish` enters the `release` environment (proceeding automatically while no required reviewer is configured, or pausing for approval if one is added).
-8. **[Agent] Post the pre-approval summary to the queue:** the tag and its commit; that the commit is on `master` (`git merge-base --is-ancestor vX.Y.Z origin/master`); what changed in the pipeline since the last release (`git diff vPREV..vX.Y.Z --stat -- .github scripts packaging`); the build and attestation results; the run's URL.
-9. **[User] Approve.** Open the run, choose **Review deployments**, tick `release`, **Approve and deploy**. A pending approval lapses after 30 days.
+8. **[Agent] Post the pre-approval summary to the queue** (only while a required reviewer is configured; today `publish` does not wait for it)**:** the tag and its commit; that the commit is on `master` (`git merge-base --is-ancestor vX.Y.Z origin/master`); what changed in the pipeline since the last release (`git diff vPREV..vX.Y.Z --stat -- .github scripts packaging`); the build and attestation results; the run's URL.
+9. **[User] Approve** (only while a required reviewer is configured)**.** Open the run, choose **Review deployments**, tick `release`, **Approve and deploy**. A pending approval lapses after 30 days.
 10. **CI signs and publishes.** In `publish`, in this order:
     - writes `SHA256SUMS` and `latest.json`, and saves both as `unsigned-release-metadata`;
     - signs both with the CI minisign key;
@@ -529,7 +529,7 @@ All **[Agent]**, read-only, about ten minutes. Report only what is wrong.
    ```
 
    Expect: no administrator bypass; no required reviewer configured (or reviewer `shuv1337` if re-added); only `v*` tags; the secret names from section 9 and no others; both tag rulesets active; nothing waiting.
-4. **Recent release runs:** each tag run was approved by the owner, and none ran from a ref other than a `v*` tag.
+4. **Recent release runs:** each tag run was approved by the owner while a required reviewer was configured, and none ran from a ref other than a `v*` tag.
 5. **The install script** (after PR U1): section 3, steps 3 and 4.
 6. **The site** (after PR U2):
 
