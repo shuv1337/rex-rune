@@ -18,6 +18,7 @@ pub enum Intent {
     Select(usize, String),
     Tab(String),
     SlotPicker(rex_rune::slots::SlotId),
+    SlotAction(Box<super::slots::SlotMenu>, super::slots::SlotAction),
     SlotTarget(rex_rune::slots::SlotId, super::navigation::Visit),
     CloseSlot(rex_rune::slots::SlotId),
     /// A new workspace slot beside the focused one, showing this session or tab.
@@ -142,6 +143,25 @@ impl Intent {
             Self::RemoveHost(_) => ("client.host.remove", Value::Null),
             Self::NewSession => ("session.new", Value::Null),
             Self::NewWindow => ("client.tab.new", Value::Null),
+            Self::SlotAction(menu, action) => {
+                use super::slots::{self, SlotAction};
+                use rex_rune::slots::SplitAxis;
+                if menu.slot != menu.foreground {
+                    // The shortcut acts on the keyboard slot.
+                    return None;
+                }
+                match action {
+                    SlotAction::NewTab => ("client.tab.new", Value::Null),
+                    SlotAction::SplitPane(way) => ("pane.split", json!({"direction":way.arg()})),
+                    SlotAction::SplitWorkspace(SplitAxis::Horizontal) => {
+                        (slots::SPLIT_RIGHT, Value::Null)
+                    }
+                    SlotAction::SplitWorkspace(SplitAxis::Vertical) => {
+                        (slots::SPLIT_DOWN, Value::Null)
+                    }
+                    SlotAction::Swap => (slots::SWAP_SLOTS, Value::Null),
+                }
+            }
             Self::RenameSession => ("session.rename", Value::Null),
             Self::RenameWindow(_) => ("client.tab.rename", Value::Null),
             Self::CloseWindow(_) => ("client.tab.close", Value::Null),
@@ -469,6 +489,7 @@ pub enum PanelKind {
     /// The toolbar's workspace menu, under its button: the workspaces in one server's view,
     /// the layout in a workspace.
     WorkspaceSplitMenu,
+    SlotMenu(super::slots::SlotMenu),
     /// A sidebar workspace row's menu, by ID.
     WorkspaceRow(String),
     /// Confirm deleting a workspace with slots; its sessions and tabs keep running.
@@ -586,7 +607,7 @@ impl Panel {
     /// A finder row can move between pointer down and release. Give it a
     /// stable key distinct from the same terminal in the rail.
     pub fn entry_key(&self, index: usize, id: Option<&str>) -> String {
-        if matches!(self.kind, PanelKind::Terminals)
+        if matches!(self.kind, PanelKind::Terminals | PanelKind::SlotTarget(_))
             && let Some(id) = id
         {
             return format!("entry:{id}");
@@ -639,6 +660,7 @@ impl Panel {
                 | PanelKind::Picker(_)
                 | PanelKind::SlotTarget(_)
                 | PanelKind::Pinned(_)
+                | PanelKind::SlotMenu(_)
                 | PanelKind::WorkspaceSplitMenu
                 | PanelKind::WorkspaceRow(_)
                 | PanelKind::AddToWorkspace(_)
@@ -1063,6 +1085,9 @@ impl Workspace {
         }
         if let PanelKind::Pinned(pin) = &panel.kind {
             return self.pin_menu_entries(pin);
+        }
+        if let PanelKind::SlotMenu(menu) = &panel.kind {
+            return self.slot_menu_entries(menu);
         }
         if matches!(panel.kind, PanelKind::WorkspaceSplitMenu) {
             return self.workspace_split_menu_entries();

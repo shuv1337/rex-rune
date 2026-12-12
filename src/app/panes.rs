@@ -1,4 +1,4 @@
-//! The pane area: server-placed terminals as floating cards in 8pt gutters, each with a header
+//! The pane area: server-placed terminals, flush inside workspace slots, each with a header
 //! (its program's glyph, label, activity, exception pill and the pane's buttons), drag handles
 //! in the gutters, and empty states. A tab with a single pane draws it edge to edge instead.
 //! Compact density removes card decorations and gaps from every placement. Where a header is,
@@ -9,7 +9,7 @@ use super::{
     drag, find, floating_drag, pane_focus,
     pane_header::{self, Placement, full_bleed},
     panel::{Form, Intent, PanelKind},
-    slots::{SLOT_HEADER, SlotCtx, SlotDrag, SlotState},
+    slots::{SlotCtx, SlotDrag, SlotState},
     tab_icons,
     term::{self, CursorLook, GridLook, Metrics, MouseGesture},
     theme::*,
@@ -83,6 +83,31 @@ fn card_rect_in(s: &Workspace, area: [f32; 4], rect: [f64; 4]) -> [f32; 4] {
     c[2] = c[2].max(0.);
     c[3] = c[3].max(0.);
     c
+}
+
+/// A workspace slot already supplies the outer frame. Only its tiled layer
+/// docks against that frame. Floating cards still use their sizing and grips.
+pub(super) fn flush(s: &Workspace, window: &Window, layer: usize) -> bool {
+    s.slots.in_workspace() && !layers::floating(&window.layers[layer])
+}
+
+pub(super) fn placement_rect(
+    s: &Workspace,
+    area: [f32; 4],
+    window: &Window,
+    placement: &layout::Placement,
+) -> [f32; 4] {
+    if flush(s, window, placement.layer_index) {
+        let [x, y, w, h] = placement.rect;
+        [
+            x as f32 * area[2],
+            y as f32 * area[3],
+            w as f32 * area[2],
+            h as f32 * area[3],
+        ]
+    } else {
+        card_rect_in(s, area, placement.rect)
+    }
 }
 
 enum CardState {
@@ -374,8 +399,10 @@ fn pane_card(
     card_bleed: bool,
     faded: bool,
 ) -> El {
-    let bleed = card_bleed || s.settings.pane_density == PaneDensity::Compact;
-    let lead = pane_header::lead(s, card_bleed);
+    let floating = layers::layer_of(window, block).is_some_and(layers::floating);
+    let flat = card_bleed || cx.id.is_some() && !floating;
+    let bleed = flat || s.settings.pane_density == PaneDensity::Compact;
+    let lead = pane_header::lead(s, flat);
     let key = cx.key(block);
     let slot = cx.id;
     // The search field has the terminal's top-right corner, so nothing floats over it.
@@ -424,9 +451,14 @@ fn pane_card(
     if cx.focused {
         c = pane_focus::follow(s, c, key.clone());
     }
-    // A flat single pane has no neighbour to distinguish; cards (including zoomed
-    // cards) retain the existing density-following cue unless explicitly overridden.
-    let outlined = focused && outlines(s, window, bleed);
+    // Flush tiled outlines come after the slot frame and the split dividers.
+    let outlined = focused
+        && s.window_focused
+        && if slot.is_some() {
+            floating && pane_header::can_zoom(window) && s.settings.highlights_active_pane()
+        } else {
+            outlines(s, window, bleed)
+        };
     let ring = bleed && (outlined || s.drop_hover.as_ref() == Some(&key));
     if !bleed {
         c = c
@@ -434,20 +466,13 @@ fn pane_card(
             .continuous_corners()
             .clip_rounded(CARD_RADIUS);
         c = match state {
-            CardState::Focused if outlined => c
-                .border_gradient(1., rgb(accent()).alpha(0.85), rgb(accent()).alpha(0.5))
-                .box_shadow(shadow(0., 0., 24., rgb(accent()).alpha(0.2)))
-                .box_shadow(shadow(0., 14., 40., drop_shadow(0.55))),
-            CardState::Target => c.border(1., rgb(accent()).alpha(0.85)).box_shadow(shadow(
-                0.,
-                10.,
-                30.,
-                drop_shadow(0.45),
-            )),
-            CardState::Focused | CardState::Plain => c
-                .border_gradient(1., tint(0.10), tint(0.035))
-                .box_shadow(shadow(0., 10., 30., drop_shadow(0.45))),
+            CardState::Focused if outlined => c.border(1., rgb(palette().focus_border)),
+            CardState::Target => c.border(1.5, rgb(accent())),
+            CardState::Focused | CardState::Plain => c.border(1., border_subtle()),
         };
+        if floating {
+            c = c.box_shadow(shadow(0., 10., 30., drop_shadow(0.45)));
+        }
     }
     let clear = if headed {
         pane_header::clearance_in(cx.area, rect)
@@ -892,7 +917,7 @@ fn pane_card(
             el().key(format!("pane-outline:{block}"))
                 .absolute(0., 0.)
                 .size(rect[2], rect[3])
-                .border(1., rgb(accent()).alpha(0.85))
+                .border(1., rgb(palette().focus_border))
                 .inert()
                 .motion(STILL),
         )
@@ -900,7 +925,10 @@ fn pane_card(
         c
     };
     // With no header to hold it, the strip floats over the pane's top-right corner.
-    let c = match strip_in(s, cx, block, rect[2], m).filter(|_| placement == Placement::None) {
+    let c = match strip_in(s, cx, block, rect[2], m).filter(|_| {
+        placement == Placement::None
+            || (placement == Placement::Title && super::title_row::retry_floats(s))
+    }) {
         Some(strip) => c.child(strip.pin(None, Some(8.), Some(12.), None)),
         None => c,
     };
@@ -935,7 +963,7 @@ fn empty_in(s: &Workspace, cx: SlotCtx<'_>) -> El {
                     None,
                 ),
                 SlotState::Vacant => (
-                    "Choose a session",
+                    "Empty slot",
                     "Or drag one here from the sidebar.".to_owned(),
                     choose,
                     None,
@@ -1246,7 +1274,7 @@ pub fn area(s: &Workspace, px: f32) -> El {
         .on_layout(|s: &mut Workspace, r| s.on_workspace_layout(r));
     let area = s.rearrange.measure_canvas(area);
     if !s.multi_server_enabled() || !s.slots.in_workspace() {
-        return slot_area(s, s.slot_ctx(None).expect("active slot"), area, &m);
+        return slot_area(s, s.slot_ctx(None).expect("active slot"), area, &m).0;
     }
     if s.slots.is_empty_canvas() {
         return area.child(workspace_empty(s));
@@ -1256,45 +1284,95 @@ pub fn area(s: &Workspace, px: f32) -> El {
         let Some(cx) = s.slot_ctx(Some(id)) else {
             continue;
         };
+        let height = s.slot_header_height(rect);
+        let radius = if s.compact_slots() { 0. } else { CARD_RADIUS };
         let body = el()
             .key(format!("slot-body:{}:{}", id.0, cx.host_id.0))
-            .absolute(0., SLOT_HEADER)
+            .absolute(0., height)
             .size(cx.area[2], cx.area[3])
             .clip_rounded(0.);
         // Over the terminal, so a body that fills its slot never paints over the edge.
         let outline = el()
             .key(format!("slot-outline:{}", id.0))
             .pin(Some(0.), Some(0.), Some(0.), Some(0.))
-            .radius(CARD_RADIUS)
+            .radius(radius)
             .continuous_corners()
             .inert()
             .motion(STILL);
-        let outline = if cx.focused {
-            outline.border(1.5, rgb(accent()).alpha(0.5))
+        let captured = matches!(s.panel.as_ref().map(|p| &p.kind), Some(PanelKind::SlotMenu(menu)) if menu.slot == id);
+        let focused = cx.focused
+            && s.panel.is_none()
+            && s.window_focused
+            && cx.model.connected
+            && s.settings.highlights_active_pane()
+            && cx
+                .window
+                .is_some_and(|window| !pane_header::can_zoom(window));
+        let outline = if captured {
+            outline.border(1.5, rgb(accent()))
+        } else if focused {
+            outline.border(1., rgb(palette().focus_border))
+        } else if cx.focused {
+            outline.border(1., border_strong())
         } else {
-            outline.border(1., tint(0.10))
+            outline.border(1., border_subtle())
         };
+        let (body, front) = slot_area(s, cx, body, &m);
         let card = el()
             .key(format!("slot:{}", id.0))
             .absolute(rect[0], rect[1])
             .size(rect[2], rect[3])
             .instant_changes()
             .motion(STILL)
-            .radius(CARD_RADIUS)
+            .radius(radius)
             .continuous_corners()
-            .clip_rounded(CARD_RADIUS)
+            .clip_rounded(radius)
             .fill(rgb(card()))
             .on_press(move |s: &mut Workspace, tx: &mut Tx| s.focus_slot(id, tx))
-            .child(slot_area(s, cx, body, &m))
-            .child(slot_header(s, cx))
-            .child(outline);
+            .child(body)
+            .child(slot_header(
+                s,
+                cx,
+                height,
+                pane_header::clearance_in(s.slots.area, rect),
+            ))
+            .child(outline)
+            .children((!front.is_empty()).then(|| {
+                el().key(format!("slot-front:{}:{}", id.0, cx.host_id.0))
+                    .absolute(0., height)
+                    .size(cx.area[2], cx.area[3])
+                    .clip_rounded(0.)
+                    .children(front)
+            }));
+        let card = if cx.focused {
+            pane_focus::watch(s, card)
+        } else {
+            card
+        };
         area = area.child(s.rearrange.measure_slot(card, id));
     }
     for d in s.slot_dividers() {
         let [x, y, w, h] = d.rect;
         let across = d.axis.dimension() == 0;
         let dragging = s.slot_drag.is_some_and(|drag| drag.id == d.id);
-        let (lw, lh) = if across { (1., h) } else { (w, 1.) };
+        let (x, y, w, h, lw, lh) = if across {
+            (x + w / 2. - 5., y, 10., h, 2., h)
+        } else {
+            (x, y + h / 2. - 5., w, 10., w, 2.)
+        };
+        let mut line = el()
+            .key(format!("slot-divider-line:{}", d.id))
+            .size(lw, lh)
+            .fill(if dragging {
+                rgb(accent())
+            } else {
+                border_strong()
+            })
+            .motion(STILL)
+            .inert();
+        if !dragging && !s.compact_slots() {
+            line = line.group_opacity(0., 1.);
+        }
         area = area.child(
             el().key(format!("slot-divider:{}", d.id))
                 .absolute(x, y)
@@ -1309,22 +1387,7 @@ pub fn area(s: &Workspace, px: f32) -> El {
                 .hover_group()
                 .preserve_focus_on_press(true)
                 .motion(STILL)
-                .child(
-                    el().size(lw, lh)
-                        .fill(if dragging { rgb(accent()) } else { tint(0.14) })
-                        .inert(),
-                )
-                // The hover cue gives way to the drag's accent line while it is held.
-                .children((!dragging).then(|| {
-                    el().absolute(
-                        if across { (w - lw) / 2. } else { 0. },
-                        if across { 0. } else { (h - lh) / 2. },
-                    )
-                    .size(lw, lh)
-                    .fill(tint(0.30))
-                    .group_opacity(0., 1.)
-                    .inert()
-                }))
+                .child(line)
                 .on_drag(move |s: &mut Workspace, g, tx| {
                     if g.phase == Phase::Down {
                         s.cancel_slot_drag();
@@ -1399,9 +1462,9 @@ fn slot_button(key: String, label: &str, action: impl Fn(&mut Workspace, &mut Tx
         )
 }
 
-/// A 22 pt square button in a slot header.
 fn slot_icon(
     key: String,
+    width: f32,
     icon: &'static rune::Icon,
     label: &str,
     help: &str,
@@ -1411,187 +1474,201 @@ fn slot_icon(
         .role("button")
         .label(label.to_owned())
         .help(help.to_owned())
-        .size(22., 22.)
+        .size(width, 24.)
         .center()
-        .radius(6.)
-        .continuous_corners()
-        .hover(tint(0.09))
-        .press(tint(0.13))
+        .hover_group()
         .cursor(Cursor::Pointer)
         .preserve_focus_on_press(true)
+        .tab_index(-1)
         .on_press(action)
-        .child(glyph(icon, 13., rgb(muted())))
+        .child(
+            el().pin(Some(1.), Some(1.), Some(1.), Some(1.))
+                .radius(6.)
+                .fill(tint(0.10))
+                .group_opacity(0., 1.)
+                .inert(),
+        )
+        .child(glyph(icon, 14., rgb(palette().muted_on_slot_tab)))
 }
 
-/// `[● host · session ▾] [tabs] [⇄] [×]`. The focused slot's picker is tinted in `ACCENT`;
-/// the others' are quieter. A session with one tab shows no pill for it: the picker and the
-/// toolbar already name it.
-fn slot_header(s: &Workspace, cx: SlotCtx<'_>) -> El {
-    let id = cx.id.expect("split slot");
-    let host = &s.settings.hosts[cx.host].label;
+fn slot_header(s: &Workspace, cx: SlotCtx<'_>, height: f32, clear: f32) -> El {
+    let id = cx.id.expect("workspace slot");
+    let host = &s.settings.hosts[cx.host];
     let session = cx
         .session
         .and_then(|id| cx.model.sessions.iter().find(|sess| sess.session_id == id));
-    let identity = session.map_or_else(|| host.clone(), |sess| format!("{host} · {}", sess.label));
-    let (fill, border, hover, words) = if cx.focused {
-        (
-            rgb(accent()).alpha(0.14),
-            rgb(accent()).alpha(0.28),
-            rgb(accent()).alpha(0.20),
-            rgb(ink()),
-        )
-    } else {
-        (tint(0.05), tint(0.), tint(0.09), rgb(muted()))
-    };
-    // The dot keeps 3:1 on the picker's fill at rest and under the pointer alike.
-    let surfaces = slot_picker_surfaces(cx.focused);
-    let picker = row()
-        .key(format!("slot-picker:{}", id.0))
+    let identity = session.map_or_else(
+        || host.label.clone(),
+        |sess| format!("{} · {}", host.label, sess.label),
+    );
+    let p = palette();
+    let surface = p.surface_header[usize::from(cx.focused)];
+    let width = cx.area[2];
+    let tight = width < 220.;
+    let narrow = width < 136.;
+    // A wide sidebar beside four columns can push slots below their 96 pt
+    // requested floor. Keep a quarter each for picker, tab, menu and close.
+    let squeezed = width < super::slots::FLOOR;
+    let button = if squeezed { (width / 4.).floor() } else { 24. };
+    let action_gap = if squeezed { 0. } else { 2. };
+    let picker_key = format!("slot-picker:{}", id.0);
+    let mut picker = row()
+        .key(picker_key.clone())
         .role("button")
         .label(format!("{identity} · Switch host or session"))
-        .help("Switch host or session")
-        .h(22.)
-        .px(7.)
-        .gap(5.)
+        .help(format!("{identity} · Switch host or session"))
+        .h(24.)
+        .px(if tight { 3. } else { 6. })
+        .gap(4.)
         .shrink()
-        .min_w(0.)
-        .max_w((cx.area[2] * 0.5).max(48.))
+        .min_w(if narrow {
+            20.
+        } else if tight {
+            38.
+        } else {
+            46.
+        })
+        .max_w(if narrow { 20. } else { (width * 0.45).max(46.) })
         .center_y()
         .radius(6.)
-        .continuous_corners()
-        .fill(fill)
-        .border(1., border)
-        .hover(hover)
+        .hover(tint(0.08))
         .cursor(Cursor::Pointer)
         .preserve_focus_on_press(true)
+        .tab_index(-1)
         .on_press(move |s: &mut Workspace| s.open_slot_picker(id))
-        .child(host_dot_on(
-            format!("slot-dot:{}", id.0),
-            &s.settings.hosts[cx.host].endpoint,
-            &surfaces,
-            7.,
-        ))
-        .child(
-            text(identity)
-                .font(medium(11.))
-                .color(words)
-                .truncate()
-                .shrink(),
-        )
-        .child(glyph(&CHEVRON, 12., words));
-    let mut tabs = row()
-        .key(format!("slot-tabs:{}", id.0))
-        .gap(2.)
-        .grow(1.)
-        .min_w(0.)
-        .scroll_x()
-        .clip_rounded(0.);
-    if cx.model.connected
-        && let Some(session_id) = cx.session
-        && let Some(view) = cx.model.views.get(session_id)
+        .on_secondary_press(move |s: &mut Workspace, _, _| s.open_slot_menu(id, &picker_key))
+        .child(host_glyph(
+            s,
+            format!("slot-host:{}", id.0),
+            &host.endpoint,
+            surface,
+        ));
+    if matches!(s.panel.as_ref().map(|p| &p.kind), Some(PanelKind::SlotTarget(slot)) if *slot == id)
     {
-        let named = |w: &rexrs::api::session::Window| {
-            super::activity::tab_name(cx.model, w, s.generated_titles())
-        };
-        let shown = view.windows.len() > 1
-            || !cx.focused
-                && view
-                    .windows
-                    .first()
-                    .is_some_and(|w| session.is_some_and(|sess| sess.label != named(w)));
-        for w in view.windows.iter().filter(|_| shown) {
-            let Some(window) = &w.window_id else {
-                continue;
-            };
-            let selected = cx.window.and_then(|w| w.window_id.as_ref()) == Some(window);
-            let label = named(w);
-            let visit = super::navigation::Visit {
-                host: cx.host_id,
-                session: session_id.into(),
-                window: Some(window.clone()),
-            };
-            let color = if !cx.focused {
-                rgb(muted()).alpha(0.8)
-            } else if selected {
-                rgb(ink())
-            } else {
-                rgb(muted())
-            };
-            tabs = tabs.child(
-                row()
-                    .key(format!("slot-tab:{}:{window}", id.0))
-                    .role("button")
-                    .label(label.clone())
-                    .help(label.clone())
-                    .h(22.)
-                    .px(7.)
-                    .max_w(130.)
-                    .shrink()
-                    .min_w(0.)
-                    .center_y()
-                    .radius(6.)
-                    .continuous_corners()
-                    .fill(if selected { tint(0.10) } else { tint(0.) })
-                    .hover(tint(0.07))
-                    .cursor(Cursor::Pointer)
-                    .preserve_focus_on_press(true)
-                    .on_press(move |s: &mut Workspace, tx: &mut Tx| {
-                        s.choose_slot(id, visit.clone(), tx)
-                    })
-                    .child(
-                        text(label)
-                            .font(medium(11.))
-                            .color(color)
-                            .truncate()
-                            .shrink(),
-                    ),
-            );
-        }
+        picker = picker.border(1.5, rgb(accent()));
     }
-    row()
+    if squeezed {
+        picker = picker.px(0.).min_w(button).max_w(button).justify_center();
+    } else if !narrow {
+        let tone = rgb(if cx.focused {
+            ink()
+        } else {
+            p.muted_on_slot_tab
+        });
+        let label = |value: &str| {
+            text(value.to_owned())
+                .font(medium(11.5))
+                .color(tone)
+                .truncate()
+                .shrink()
+                .min_w(0.)
+        };
+        // The session survives longer than the host prefix as the picker narrows.
+        if !tight && let Some(session) = session {
+            picker = picker
+                .child(label(&format!("{} ·", host.label)))
+                .child(label(&session.label).min_w(40.));
+        } else {
+            picker = picker.child(label(session.map_or(&host.label, |v| &v.label)));
+        }
+        picker = picker.children((!tight).then(|| glyph(&CHEVRON, 13., rgb(p.muted_on_slot_tab))));
+    }
+    let more = format!("slot-more:{}", id.0);
+    let actions = if cx.focused
+        || s.slots.hovered_header == Some(id)
+        || s.panel.as_ref().and_then(|panel| panel.anchor_to.as_ref()) == Some(&more)
+        || s.slot_state(id) != Some(SlotState::Bound)
+    {
+        row()
+            .gap(action_gap)
+            .child(slot_icon(
+                more.clone(),
+                button,
+                &MORE,
+                "Slot actions",
+                "Slot actions",
+                move |s, _| s.open_slot_menu(id, &more),
+            ))
+            .child(slot_icon(
+                format!("slot-close:{}", id.0),
+                button,
+                &CLOSE,
+                "Close slot",
+                "Close slot (server panes stay running)",
+                move |s, tx| s.perform(Intent::CloseSlot(id), tx),
+            ))
+    } else {
+        el().size(button * 2. + action_gap, 24.).inert()
+    };
+    let header = row()
         .key(format!("slot-header:{}", id.0))
         .absolute(0., 0.)
         .w_full()
-        .h(SLOT_HEADER)
-        .px(5.)
-        .gap(4.)
+        .h(height)
+        .pt(clear)
+        .px(if squeezed {
+            0.
+        } else if narrow {
+            2.
+        } else if tight {
+            3.
+        } else {
+            6.
+        })
+        .gap(if squeezed {
+            0.
+        } else if narrow {
+            1.
+        } else if tight {
+            2.
+        } else {
+            3.
+        })
         .center_y()
+        .fill(rgb(surface))
+        .on_hover_change(move |s: &mut Workspace, inside, _| {
+            if inside {
+                s.slots.hovered_header = Some(id);
+            } else if s.slots.hovered_header == Some(id) {
+                s.slots.hovered_header = None;
+            }
+        })
         .child(picker)
-        .child(tabs)
-        .children((!cx.model.connected).then(|| {
+        .child(super::tab_rail::slot_tabs(s, cx, id))
+        .children((!cx.model.connected && width >= 202.).then(|| {
             text("Reconnecting")
-                .font(medium(10.))
-                .color(rgb(warning()))
-                .truncate()
-                .max_w((cx.area[2] * 0.34).max(24.))
+                .font(medium(11.5))
+                .color(rgb(p.warning_on_chip))
         }))
-        .children(s.slots.has_siblings().then(|| {
-            slot_icon(
-                format!("slot-swap:{}", id.0),
-                &SWAP_SLOTS,
-                "Swap workspace slots",
-                "Swap workspace slots",
-                move |s, tx| s.swap_workspace_slots(id, tx),
-            )
-        }))
-        .child(slot_icon(
-            format!("slot-close:{}", id.0),
-            &CLOSE,
-            "Close slot",
-            "Close slot (server panes stay running)",
-            move |s, tx| s.perform(Intent::CloseSlot(id), tx),
-        ))
+        .child(actions)
         .child(
             el().pin(Some(0.), None, Some(0.), Some(0.))
                 .h(1.)
-                .fill(tint(0.06))
+                .fill(border_subtle())
                 .inert(),
-        )
+        );
+    s.rearrange.measure_header(header, id)
 }
 
-fn slot_area(s: &Workspace, cx: SlotCtx<'_>, mut area: El, m: &Metrics) -> El {
+/// Only the bottom corners shared with the slot's outer frame are rounded.
+/// Rune takes per-corner radii clockwise, starting at the top left.
+pub(super) fn focus_corners([x, y, w, h]: [f32; 4], size: [f32; 2], radius: f32) -> [f32; 4] {
+    let bottom = y + h >= size[1] - 0.5;
+    let left = if bottom && x <= 0.5 { radius } else { 0. };
+    let right = if bottom && x + w >= size[0] - 0.5 {
+        radius
+    } else {
+        0.
+    };
+    [0., 0., right, left]
+}
+
+/// In a workspace only, the slot frame sits between the tiled body and
+/// the foreground (the keyboard outline, then floating layers and grips).
+fn slot_area(s: &Workspace, cx: SlotCtx<'_>, mut area: El, m: &Metrics) -> (El, Vec<El>) {
+    let mut front = Vec::new();
     let Some(current) = cx.window.filter(|_| cx.id.is_none() || cx.model.connected) else {
-        return area.child(empty_in(s, cx));
+        return (area.child(empty_in(s, cx)), front);
     };
     let focused = cx.focused.then(|| cx.model.focused()).flatten();
     let target = cx.focused.then(|| target_block(s)).flatten();
@@ -1603,19 +1680,19 @@ fn slot_area(s: &Workspace, cx: SlotCtx<'_>, mut area: El, m: &Metrics) -> El {
     let (panes, dividers) =
         layout::placements(current, preview.as_ref().map(|(k, r)| (k.as_str(), *r)));
     let bleed = full_bleed(s, current);
-    let [ix, iy, iw, ih] = inner_in(s, cx.area);
     // Whether inactive panes fade here, from the placements just made: once for the slot.
     let fading = pane_focus::fading(s, panes.len());
-    if cx.focused {
+    if cx.focused && cx.id.is_none() {
         area = pane_focus::watch(s, area);
     }
 
-    let emit_card = |placement: &layout::Placement| {
+    let mut tile_focus = None;
+    let mut emit_card = |placement: &layout::Placement| {
         let card_bleed = pane_header::placement_full_bleed(s, current, placement);
         let rect = if card_bleed {
             [0., 0., cx.area[2], cx.area[3]]
         } else {
-            card_rect_in(s, cx.area, placement.rect)
+            placement_rect(s, cx.area, current, placement)
         };
         let is_focus = focused == Some(placement.block.as_str());
         let state = if target.as_deref() == Some(placement.block.as_str())
@@ -1627,6 +1704,26 @@ fn slot_area(s: &Workspace, cx: SlotCtx<'_>, mut area: El, m: &Metrics) -> El {
         } else {
             CardState::Plain
         };
+        if cx.id.is_some()
+            && matches!(state, CardState::Focused)
+            && s.window_focused
+            && s.settings.highlights_active_pane()
+            && flush(s, current, placement.layer_index)
+            && pane_header::can_zoom(current)
+        {
+            let radius = if s.compact_slots() { 0. } else { CARD_RADIUS };
+            let corners = focus_corners(rect, [cx.area[2], cx.area[3]], radius);
+            tile_focus = Some(
+                el().key(format!("pane-outline:{}", placement.block))
+                    .absolute(rect[0], rect[1])
+                    .size(rect[2], rect[3])
+                    .corners(corners)
+                    .continuous_corners()
+                    .border(1., rgb(palette().focus_border))
+                    .inert()
+                    .motion(STILL),
+            );
+        }
         let card = pane_card(
             s,
             cx,
@@ -1653,7 +1750,10 @@ fn slot_area(s: &Workspace, cx: SlotCtx<'_>, mut area: El, m: &Metrics) -> El {
         if cx.focused
             && matches!(&s.rearrange.cue, Some(drag::Cue::Swap(block)) if block == &placement.block)
         {
-            let radius = if card_bleed || s.settings.pane_density == PaneDensity::Compact {
+            let radius = if card_bleed
+                || flush(s, current, placement.layer_index)
+                || s.settings.pane_density == PaneDensity::Compact
+            {
                 0.
             } else {
                 CARD_RADIUS
@@ -1674,6 +1774,12 @@ fn slot_area(s: &Workspace, cx: SlotCtx<'_>, mut area: El, m: &Metrics) -> El {
     };
 
     let emit_divider = |divider: &layout::Divider| {
+        let docked = flush(s, current, divider.layer_index);
+        let [ix, iy, iw, ih] = if docked {
+            [0., 0., cx.area[2], cx.area[3]]
+        } else {
+            inner_in(s, cx.area)
+        };
         let [x, y, w, h] = divider.rect;
         let horizontal = divider.horizontal;
         let dragging = s
@@ -1700,7 +1806,7 @@ fn slot_area(s: &Workspace, cx: SlotCtx<'_>, mut area: El, m: &Metrics) -> El {
             handle.key(format!("divider:{}", divider.key())),
             horizontal,
             dragging,
-            s.settings.pane_density == PaneDensity::Compact,
+            docked || s.settings.pane_density == PaneDensity::Compact,
         );
         if !cx.focused {
             return handle.inert();
@@ -1725,7 +1831,7 @@ fn slot_area(s: &Workspace, cx: SlotCtx<'_>, mut area: El, m: &Metrics) -> El {
                 // Cancelled (Escape, a host or session change): later motion never re-arms it.
                 return;
             }
-            let [_, _, iw, ih] = inner(s);
+            let [_, _, iw, ih] = if docked { s.area } else { inner(s) };
             let scale = s.ui_scale() as f64;
             if let Some(drag) = &mut s.drag {
                 let [_, _, w, h] = drag.divider.rect;
@@ -1749,9 +1855,21 @@ fn slot_area(s: &Workspace, cx: SlotCtx<'_>, mut area: El, m: &Metrics) -> El {
         })
     };
 
+    let mut add = |area: El, child: El, floating: bool| {
+        if cx.id.is_some() && floating {
+            front.push(child);
+            area
+        } else {
+            area.child(child)
+        }
+    };
     if layout::full_window_zoom(current).is_some() {
         for placement in &panes {
-            area = area.child(emit_card(placement));
+            area = add(
+                area,
+                emit_card(placement),
+                layers::floating(&current.layers[placement.layer_index]),
+            );
         }
     } else {
         // Emit layer by layer back to front: that layer's cards, then its own split dividers,
@@ -1762,14 +1880,18 @@ fn slot_area(s: &Workspace, cx: SlotCtx<'_>, mut area: El, m: &Metrics) -> El {
                 continue;
             }
             for placement in panes.iter().filter(|p| p.layer_index == layer_index) {
-                area = area.child(emit_card(placement));
+                area = add(
+                    area,
+                    emit_card(placement),
+                    layers::floating(&current.layers[placement.layer_index]),
+                );
             }
             for divider in dividers.iter().filter(|d| d.layer_index == layer_index) {
-                area = area.child(emit_divider(divider));
+                area = add(area, emit_divider(divider), layers::floating(layer));
             }
             if cx.focused && !bleed && layers::floating(layer) {
                 for grip in floating_drag::grips(s, layer) {
-                    area = area.child(grip);
+                    area = add(area, grip, true);
                 }
             }
         }
@@ -1777,9 +1899,12 @@ fn slot_area(s: &Workspace, cx: SlotCtx<'_>, mut area: El, m: &Metrics) -> El {
     if cx.focused
         && let Some(ghost) = floating_drag::ghost(s)
     {
-        area = area.child(ghost);
+        area = add(area, ghost, true);
     }
-    area
+    if let Some(outline) = tile_focus {
+        front.insert(0, outline);
+    }
+    (area, front)
 }
 
 /// A divider's ratio after a drag of `delta` points across a split `span` points long, kept
@@ -1804,7 +1929,11 @@ pub fn divider_handle(e: El, vertical_line: bool, dragging: bool, compact: bool)
     };
     let line = line.key("divider-line");
     let line = if compact {
-        line.fill(if dragging { rgb(accent()) } else { tint(0.18) })
+        line.fill(if dragging {
+            rgb(accent())
+        } else {
+            border_subtle()
+        })
     } else if dragging {
         line.radius(1.).fill(rgb(accent())).box_shadow(shadow(
             0.,

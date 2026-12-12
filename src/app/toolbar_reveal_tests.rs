@@ -11,7 +11,7 @@ use rex_rune::settings::{
 };
 use serde_json::Value;
 
-const TOOLBAR: f32 = 52.;
+const TOOLBAR: f32 = 40.;
 const MARGIN: f32 = 10.;
 
 fn settle(rt: &mut Runtime<Workspace>) {
@@ -778,7 +778,7 @@ fn a_waiting_key_sequence_still_shows_with_no_toolbar_to_hold_it() {
     assert_eq!(rt.state.bindings.sequence.depth, 1);
     assert!(!has(&rt, "toolbar"));
     let chip = rect(&rt, "pending-sequence-float");
-    assert_eq!((chip[0], chip[1]), (MARGIN, 8.));
+    assert_eq!((chip[0], chip[1]), (8., 8.));
     assert!(has(&rt, "pending-sequence"));
     press(&mut rt, Key::Escape);
     settle(&mut rt);

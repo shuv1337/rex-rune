@@ -384,7 +384,7 @@ fn interface(s: &Workspace) -> El {
                 super::tab_icons::preview(s),
                 setting(
                     "Tabs fill available space",
-                    "Only toolbar tabs share the available width.",
+                    "Horizontal tabs share the available width.",
                     Switch::new(s.settings.interface.tabs_fill_available_space)
                         .label("Tabs fill available space")
                         .hide_label()

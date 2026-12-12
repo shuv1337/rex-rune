@@ -44,7 +44,7 @@ RECEIPTS_ROOT = Path(
 )
 
 WIN_W, WIN_H = 1024, 700
-TOOLBAR_H = 52.0
+TOOLBAR_H = 40
 MARGIN = 10.0
 GUTTER = 8.0
 INNER_X, INNER_Y = MARGIN, 0.0
@@ -117,7 +117,7 @@ def measure_focused_card_rect(png_path):
 
     In Midnight Comfortable mode, the focused card border is painted with accent `#7cc4ff`
     over `#001528`, producing distinct bright-blue edge pixels (`b >= 135, b - r >= 45, g >= 95`).
-    Counting accent pixels per row and column below the toolbar (`y >= 54`) isolates the card's
+    Counting accent pixels per row and column below the toolbar isolates the card's
     four straight border edges without interference from text or glow.
     """
     raw = subprocess.check_output(
@@ -128,7 +128,7 @@ def measure_focused_card_rect(png_path):
     row_counts = [0] * WIN_H
     col_counts = [0] * WIN_W
     mv = memoryview(raw)
-    for y in range(54, WIN_H):
+    for y in range(TOOLBAR_H + 2, WIN_H):
         base = y * WIN_W * 3
         rc = 0
         for x in range(WIN_W):

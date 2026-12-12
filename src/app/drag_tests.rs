@@ -1704,6 +1704,243 @@ mod canvas {
     }
 
     #[test]
+    fn an_overflowing_slot_without_paging_buttons_pans_under_a_finger() {
+        use crate::app::tests::workspaces_tests::view_of;
+        let (mut ws, rx) = two_hosts((640., 480.));
+        ws.hosts[0]
+            .model
+            .views
+            .insert("s0".into(), view_of(&["w", "second", "third"], 0));
+        let mut rt = runtime_at(ws, (640., 480.));
+        rt.update(|s, tx| {
+            s.split_workspace(rex_rune::slots::SplitAxis::Horizontal, tx);
+            s.slots.tree.set_ratio(1, 0.15);
+            s.place_slots();
+        });
+        settle(&mut rt);
+        let rail = element(&rt, "slot-tabs:0").rect;
+        assert!(rail[2] < 72. && !has(&rt, "slot-next-tabs:0"), "{rail:?}");
+        let from = visible_center(&rt, "slot-tab:0:w");
+        super::swipe(&mut rt, from, (from.0 - 78., from.1));
+        let start = element(&rt, "slot-names:0").rect[0];
+        assert!(start < rail[0] - 30., "content at {start}, rail {rail:?}");
+        assert!(quiet(&rx));
+        assert_eq!(rt.state.slots.focused, SlotId(1));
+    }
+
+    #[test]
+    fn the_top_of_a_minimum_height_slot_body_splits_upward() {
+        use rex_rune::slots::SplitAxis;
+        let (mut ws, rx) = two_hosts((640., 480.));
+        let mut tx = Tx::default();
+        ws.split_workspace(SplitAxis::Vertical, &mut tx);
+        ws.slots.tree.set_ratio(1, 0.85);
+        add_session(&mut ws, 0, "third");
+        let mut rt = runtime_at(ws, (640., 480.));
+        settle(&mut rt);
+        let [x, y, w, h] = element(&rt, "slot:1").rect;
+        assert!((96.0..=100.).contains(&h), "height {h}");
+        let header = element(&rt, "slot-header:1").rect;
+        let dest = (x + w * 0.5, header[1] + header[3] + 3.);
+        lift(&mut rt, "session:0:third");
+        motion(&mut rt, dest);
+        assert_eq!(
+            target(&rt),
+            Some(DropTarget::Split(SlotId(1), Direction::Up))
+        );
+        assert_eq!(element(&rt, "workspace-drop-zone").rect, [x, y, w, h / 2.]);
+        up(&mut rt, dest);
+        assert!(element(&rt, "slot:2").rect[1] < element(&rt, "slot:1").rect[1]);
+        assert!(quiet(&rx));
+    }
+
+    #[test]
+    fn pinned_toolbar_leaves_split_and_replace_in_the_short_top_slot() {
+        use rex_rune::settings::{PaneDensity, interface::ToolbarBehavior};
+        for density in [PaneDensity::Comfortable, PaneDensity::Compact] {
+            let (mut ws, rx) = two_hosts((640., 480.));
+            ws.settings.pane_density = density;
+            ws.settings.interface.toolbar = ToolbarBehavior::OnHover;
+            ws.toolbar_reveal.pinned = true;
+            ws.split_workspace(rex_rune::slots::SplitAxis::Vertical, &mut Tx::default());
+            ws.slots.tree.set_ratio(1, 0.15);
+            add_session(&mut ws, 0, "third");
+            let mut rt = runtime_at(ws, (640., 480.));
+            settle(&mut rt);
+            let [x, y, w, h] = element(&rt, "slot:0").rect;
+            assert_eq!(h, 96.);
+            let centre = x + w / 2.;
+            let start = element(&rt, "toolbar").rect[3] + 24.;
+            lift(&mut rt, "session:0:third");
+            motion(&mut rt, (centre, start - 1.));
+            assert_eq!(target(&rt), None);
+            motion(&mut rt, (centre, (start + y + h) / 2.));
+            assert_eq!(target(&rt), Some(DropTarget::Replace(SlotId(0))));
+            let dest = (centre, start + 2.);
+            motion(&mut rt, dest);
+            assert_eq!(
+                target(&rt),
+                Some(DropTarget::Split(SlotId(0), Direction::Up))
+            );
+            up(&mut rt, dest);
+            assert!(element(&rt, "slot:2").rect[1] < element(&rt, "slot:0").rect[1]);
+            assert!(quiet(&rx));
+        }
+    }
+
+    #[test]
+    fn a_floating_download_chip_blocks_reorder_only_inside_its_measured_bounds() {
+        use crate::app::tests::{key_mode_tests::with_download, workspaces_tests::view_of};
+        use rex_rune::settings::interface::ToolbarBehavior;
+        let (mut ws, rx) = two_hosts((1440., 800.));
+        ws.settings.interface.toolbar = ToolbarBehavior::Hidden;
+        ws.sidebar.set_open(false);
+        ws.settings.hosts[0].label = "h".into();
+        ws.hosts[0].model.sessions[0].label = "s".into();
+        ws.hosts[0]
+            .model
+            .views
+            .insert("s0".into(), view_of(&["w", "second", "last"], 0));
+        ws.new_workspace_from_view(&mut Tx::default());
+        with_download(&mut ws);
+        ws.hosts[0].model.downloads[0].name = Some("a-long-downloading-file-name.iso".into());
+        let mut rt = runtime_at(ws, (1440., 800.));
+        settle(&mut rt);
+        let [x, y, w, h] = element(&rt, "download-chip").rect;
+        let dest = inside(&rt, "slot-tab:0:w", 0.1, 0.5);
+        assert!(
+            dest.0 >= x && dest.0 < x + w && dest.1 >= y && dest.1 < y + h,
+            "{dest:?} under chip {:?}",
+            [x, y, w, h]
+        );
+        lift(&mut rt, "slot-tab:0:last");
+        motion(&mut rt, dest);
+        assert!(rt.state.rearrange.cue.is_none());
+        up(&mut rt, dest);
+        assert!(quiet(&rx));
+        rt.update(|s, _| s.hosts[0].model.downloads.clear());
+        settle(&mut rt);
+        lift(&mut rt, "slot-tab:0:last");
+        motion(&mut rt, dest);
+        assert!(matches!(rt.state.rearrange.cue, Some(Cue::Insert { .. })));
+        press(&mut rt, Key::Escape);
+        up(&mut rt, dest);
+        assert!(quiet(&rx));
+    }
+
+    #[test]
+    fn floating_toolbar_covers_the_underlying_slot_insertion_target() {
+        use crate::app::tests::workspaces_tests::view_of;
+        use rex_rune::settings::interface::ToolbarBehavior;
+        let (mut ws, rx) = two_hosts((1440., 800.));
+        ws.settings.interface.toolbar = ToolbarBehavior::OnHover;
+        ws.hosts[0]
+            .model
+            .views
+            .insert("s0".into(), view_of(&["w", "second"], 0));
+        let mut rt = runtime_at(ws, (1440., 800.));
+        rt.update(|s, tx| s.split_workspace(rex_rune::slots::SplitAxis::Horizontal, tx));
+        settle(&mut rt);
+        let dest = inside(&rt, "slot-tab:0:second", 0.85, 0.5);
+        lift(&mut rt, "slot-tab:0:w");
+        motion(&mut rt, dest);
+        assert!(matches!(rt.state.rearrange.cue, Some(Cue::Insert { .. })));
+        rt.update(|s, _| s.toolbar_reveal.pinned = true);
+        settle(&mut rt);
+        assert!(dest.1 < element(&rt, "toolbar").rect[3]);
+        motion(&mut rt, (dest.0 + 1., dest.1));
+        assert!(rt.state.rearrange.cue.is_none());
+        up(&mut rt, dest);
+        assert!(quiet(&rx));
+    }
+
+    #[test]
+    fn slot_tabs_distinguish_reorder_transfer_headers_and_canvas() {
+        use super::commands;
+        use crate::app::tests::workspaces_tests::view_of;
+        use rex_rune::slots::SplitAxis;
+        use serde_json::json;
+
+        let (mut ws, rx) = two_hosts((1440., 800.));
+        ws.hosts[0]
+            .model
+            .views
+            .insert("s0".into(), view_of(&["w", "second"], 0));
+        for host in 0..2 {
+            add_session(&mut ws, host, "other");
+        }
+        let mut rt = runtime_at(ws, (1440., 800.));
+        rt.update(|s, tx| s.split_workspace(SplitAxis::Horizontal, tx));
+        settle(&mut rt);
+        for r in &rx {
+            r.try_iter().count();
+        }
+        // Both hosts have a "w". A release over either header is never a canvas drop.
+        for key in ["slot-tab:0:w", "slot-tab:1:w", "session:1:other"] {
+            let dest = visible_center(&rt, key);
+            lift(&mut rt, "slot-tab:0:w");
+            motion(&mut rt, dest);
+            assert!(rt.state.rearrange.cue.is_none(), "{key}");
+            up(&mut rt, dest);
+            assert!(quiet(&rx));
+            assert_eq!(rt.state.slots.focused, SlotId(1));
+        }
+        let dest = inside(&rt, "slot-tab:0:second", 0.85, 0.5);
+        lift(&mut rt, "slot-tab:0:w");
+        motion(&mut rt, dest);
+        assert!(matches!(rt.state.rearrange.cue, Some(Cue::Insert { .. })));
+        assert_eq!(element(&rt, "drag-insertion").rect[2], 2.);
+        up(&mut rt, dest);
+        assert_eq!(
+            commands(&rx[0]),
+            [(
+                7,
+                "session.move_window",
+                json!({"session_id":"s0","window_id":"w"})
+            )]
+        );
+
+        let dest = visible_center(&rt, "session:0:other");
+        lift(&mut rt, "slot-tab:0:w");
+        motion(&mut rt, dest);
+        assert!(has(&rt, "session-target:0:other"));
+        up(&mut rt, dest);
+        assert_eq!(
+            commands(&rx[0]),
+            [(
+                7,
+                "session.transfer_window",
+                json!({"session_id":"s0","window_id":"w","to_session_id":"other"})
+            )]
+        );
+        assert_eq!(rt.state.slots.focused, SlotId(1));
+
+        let dest = inside(&rt, "slot:1", 0.5, 0.5);
+        lift(&mut rt, "slot-tab:0:second");
+        motion(&mut rt, dest);
+        assert!(target(&rt).is_some());
+        press(&mut rt, Key::Escape);
+        up(&mut rt, dest);
+        assert_eq!(rt.state.active, 1);
+        assert!(quiet(&rx));
+        lift(&mut rt, "slot-tab:0:second");
+        motion(&mut rt, dest);
+        up(&mut rt, dest);
+        assert_eq!(rt.state.active, 0);
+        assert_eq!(
+            rt.state.slots.get(SlotId(1)).unwrap().window.as_deref(),
+            Some("second")
+        );
+        for slot in 0..2 {
+            for window in ["w", "second"] {
+                assert!(has(&rt, &format!("slot-tab:{slot}:{window}")));
+            }
+        }
+        assert!(quiet(&rx));
+        std::fs::remove_file(&rt.state.settings_path).ok();
+    }
+
+    #[test]
     fn toolbar_and_sidebar_tabs_carry_onto_the_canvas_too() {
         let (mut ws, rx) = two_hosts(SIZE);
         ws.hosts[0].model.views.insert(

@@ -216,8 +216,6 @@ pub struct Workspace {
     pub last_tab: (Option<(String, usize)>, i32, bool, u8, [i32; 2]),
     pub reveal_tab_again: bool,
     pub tab_strip: TabStrip,
-    pub tab_pos: rune::Live<[f32; 2]>,
-    pub tab_fade: [rune::Live<f32>; 2],
     pub sidebar_fx: ScrollFx,
     pub switcher_fx: ScrollFx,
     /// The Settings page's scroll thumb.
@@ -274,14 +272,26 @@ pub struct Workspace {
     pub prompts: super::prompts::PromptStore,
 }
 
-#[derive(Default)]
+/// Each horizontal strip owns its measurements and scroll position. Compare
+/// content with the space *without* arrows so they also disappear on resize.
+#[derive(Clone, Debug)]
 pub struct TabStrip {
+    pub room: f32,
     pub viewport: f32,
     pub content: f32,
+    pub pos: rune::Live<[f32; 2]>,
+    pub fade: [rune::Live<f32>; 2],
 }
-impl TabStrip {
-    pub fn overflows(&self) -> bool {
-        self.content > self.viewport + 1.
+
+impl Default for TabStrip {
+    fn default() -> Self {
+        Self {
+            room: 0.,
+            viewport: 0.,
+            content: 0.,
+            pos: rune::Live::new([0.; 2]),
+            fade: [rune::Live::new(0.35), rune::Live::new(1.)],
+        }
     }
 }
 
@@ -468,8 +478,6 @@ impl Workspace {
             last_tab: (None, 0, false, 0, [0; 2]),
             reveal_tab_again: false,
             tab_strip: TabStrip::default(),
-            tab_pos: rune::Live::new([0.; 2]),
-            tab_fade: [rune::Live::new(0.4), rune::Live::new(1.)],
             sidebar_fx: ScrollFx::default(),
             switcher_fx: ScrollFx::default(),
             settings_fx: ScrollFx::default(),
@@ -2073,6 +2081,7 @@ impl Workspace {
         let experimental = match &action {
             Intent::SlotPicker(_)
             | Intent::SlotTarget(..)
+            | Intent::SlotAction(..)
             | Intent::CloseSlot(_)
             | Intent::OpenInSplit(..)
             | Intent::GoPinned(..)
@@ -2139,6 +2148,7 @@ impl Workspace {
         }
         match action {
             Intent::SlotPicker(id) => self.open_slot_picker(id),
+            Intent::SlotAction(menu, action) => self.slot_action(&menu, action, tx),
             Intent::SlotTarget(id, visit) => self.choose_slot(id, visit, tx),
             Intent::CloseSlot(id) => self.close_workspace_split(id, tx),
             Intent::OpenInSplit(visit, axis) => self.open_in_split(visit, axis, tx),
@@ -3261,7 +3271,7 @@ impl Workspace {
             || self
                 .panel
                 .as_ref()
-                .is_some_and(|p| matches!(p.kind, PanelKind::Terminals)))
+                .is_some_and(|p| matches!(p.kind, PanelKind::Terminals | PanelKind::SlotTarget(_))))
             && let Some((_, id)) = self.panel.as_ref().and_then(|p| p.row.as_ref())
             && !entries.iter().any(|e| e.id.as_deref() == Some(id))
         {
@@ -3308,7 +3318,7 @@ impl Workspace {
         let Some((index, row)) = panel.row.clone() else {
             // The finder can open or receive a query before the first matching
             // tab arrives. Remember it before a later wake can replace it.
-            if matches!(panel.kind, PanelKind::Terminals) {
+            if matches!(panel.kind, PanelKind::Terminals | PanelKind::SlotTarget(_)) {
                 self.select_row(0);
             }
             return;
@@ -3366,7 +3376,7 @@ impl Workspace {
             Some((index, row)) if *index == panel.selected => entries
                 .iter()
                 .position(|entry| entry.id.as_deref() == Some(row.as_str())),
-            _ if matches!(panel.kind, PanelKind::Terminals) => None,
+            _ if matches!(panel.kind, PanelKind::Terminals | PanelKind::SlotTarget(_)) => None,
             _ => Some(panel.selected),
         }
     }
