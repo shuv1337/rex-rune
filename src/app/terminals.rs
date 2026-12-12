@@ -50,6 +50,23 @@ impl Section {
             (ProgramState::Idle, _) => Self::Idle,
         }
     }
+
+    // A bell, progress from another pane or a held state can put the tab in
+    // a different section. Only credit the reporter for its own state.
+    fn decided_by(self, state: ProgramState, unseen_done: bool) -> bool {
+        match self {
+            Self::NeedsYou => matches!(state, ProgramState::Blocked | ProgramState::Error),
+            Self::Paused => false,
+            Self::Running => state == ProgramState::Working && !unseen_done,
+            Self::Done => state == ProgramState::Done,
+            Self::Idle => state == ProgramState::Idle,
+        }
+    }
+}
+
+fn name_hint(raw: &str) -> Option<String> {
+    let hint = sanitize_text(raw, 48);
+    (!hint.is_empty()).then_some(hint)
 }
 
 /// A short gap between jobs shouldn't move the row away and back. Keep this on
@@ -174,16 +191,21 @@ impl Workspace {
         };
         let name = tab_name_or(model, tab.window, self.generated_titles(), || {
             // Keep the location searchable even when several panes report the same app.
-            // The reporter explains the displayed state, even in an unfocused split.
             let location = format!("{} tab {}", tab.session.label, tab.position);
-            let reporter = activity.source.as_deref().filter(|app| {
-                shown && !app.contains(['/', '\\']) && !app.eq_ignore_ascii_case("shell")
-            });
-            match focused_pane_label(tab.window)
-                .or(reporter)
-                .map(|hint| sanitize_text(hint, 48))
-                .filter(|hint| !hint.is_empty())
-            {
+            let hint = focused_pane_label(tab.window)
+                .and_then(name_hint)
+                .or_else(|| {
+                    if !shown || !section.decided_by(activity.state, unseen) {
+                        return None;
+                    }
+                    activity
+                        .source
+                        .as_deref()
+                        .filter(|app| !app.contains(['/', '\\']))
+                        .and_then(name_hint)
+                        .filter(|app| !app.eq_ignore_ascii_case("shell"))
+                });
+            match hint {
                 Some(hint) => format!("{hint} · {location}"),
                 None => location,
             }

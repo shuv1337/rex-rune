@@ -642,6 +642,63 @@ fn cached_names_keep_the_location_until_a_title_or_tab_label_wins() {
 }
 
 #[test]
+fn pane_hints_share_focus_fallback_and_skip_empty_sanitized_names() {
+    let (mut ws, _rx) = fixture();
+    for label in ["", " \t ", "\u{202e}\u{7}"] {
+        let w = &mut ws.hosts[0].model.views.get_mut("other").unwrap().windows[0];
+        w.label = None;
+        w.layers[0].blocks[0].label = Some(label.into());
+        assert_eq!(build_name(&ws), "cargo · other-label tab 1");
+    }
+    for focus in [None, Some("vanished".into())] {
+        let w = &mut ws.hosts[0].model.views.get_mut("other").unwrap().windows[0];
+        w.focused_block_id = focus;
+        w.layers[0].blocks[0].label = Some(format!(" \u{202e}{}\u{7} ", "界".repeat(49)));
+        assert_eq!(
+            build_name(&ws),
+            format!("{} · other-label tab 1", "界".repeat(48))
+        );
+    }
+}
+
+#[test]
+fn a_split_does_not_credit_a_working_app_for_another_panes_progress_or_bell() {
+    let (mut ws, rx) = fixture();
+    let w = &mut ws.hosts[0].model.views.get_mut("other").unwrap().windows[0];
+    w.label = None;
+    w.layers[0].blocks.push(
+        serde_json::from_value(serde_json::json!({
+            "block_id":"review"
+        }))
+        .unwrap(),
+    );
+    assert_eq!(build_name(&ws), "cargo · other-label tab 1");
+    for (progress, expected) in [
+        (TerminalProgress::Error(None), Section::NeedsYou),
+        (TerminalProgress::Paused(Some(32)), Section::Paused),
+    ] {
+        ws.hosts[0].model.progress.insert("review".into(), progress);
+        assert_eq!(section(&ws, Instant::now()), expected);
+        assert_eq!(build_name(&ws), "other-label tab 1");
+    }
+    ws.hosts[0].model.progress.clear();
+    ws.unseen_bells.insert((ws.hosts[0].id, "build".into()));
+    assert_eq!(section(&ws, Instant::now()), Section::NeedsYou);
+    assert_eq!(build_name(&ws), "other-label tab 1");
+    // A blocked report takes priority even over the bell.
+    ws.hosts[0]
+        .model
+        .activity
+        .get_mut("build")
+        .unwrap()
+        .get_mut("")
+        .unwrap()
+        .state = ProgramState::Blocked;
+    assert_eq!(build_name(&ws), "cargo · other-label tab 1");
+    assert!(rx.iter().all(|r| r.is_empty()));
+}
+
+#[test]
 fn a_split_names_the_reporter_without_promoting_messages_or_muted_activity() {
     let (mut ws, rx) = fixture();
     let m = &mut ws.hosts[0].model;
@@ -657,7 +714,11 @@ fn a_split_names_the_reporter_without_promoting_messages_or_muted_activity() {
     for (app, expected) in [
         (None, "other-label tab 1"),
         (Some("/private/path"), "other-label tab 1"),
+        (Some("private\\path"), "other-label tab 1"),
         (Some("Shell"), "other-label tab 1"),
+        (Some("  sH\u{202e}eLl\t"), "other-label tab 1"),
+        (Some("\u{7}\u{202e}"), "other-label tab 1"),
+        (Some("  co\u{202e}de\u{7}x "), "codex · other-label tab 1"),
         (Some("codex"), "codex · other-label tab 1"),
     ] {
         let status = StatusRecord {

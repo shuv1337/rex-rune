@@ -109,7 +109,7 @@ fn default_pane_label(block: &session::LayerBlock) -> bool {
 
 /// Only a chosen label on the focused pane can stand in for a missing tab title.
 pub(super) fn focused_pane_label(window: &session::Window) -> Option<&str> {
-    let id = window.focused_block_id.as_deref()?;
+    let id = focused_block(window)?;
     window
         .layers
         .iter()
@@ -117,6 +117,7 @@ pub(super) fn focused_pane_label(window: &session::Window) -> Option<&str> {
         .find(|b| b.block_id.as_deref() == Some(id) && !default_pane_label(b))?
         .label
         .as_deref()
+        .filter(|label| !label.trim().is_empty())
 }
 
 /// What a pane is called: its server label, or while that is still the default its terminal
