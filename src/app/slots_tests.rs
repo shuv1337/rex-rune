@@ -2903,3 +2903,159 @@ fn narrow_lone_tab_keeps_its_name_and_activity_word_inside_the_visible_rail() {
         }
     }
 }
+
+#[test]
+fn slot_focus_paints_above_the_frame_but_below_floating_cards() {
+    use crate::app::panes::focus_corners;
+    use rex_rune::settings::PaneDensity;
+    let size = [200., 180.];
+    for (rect, corners) in [
+        ([0., 0., 200., 90.], [0.; 4]),
+        ([0., 90., 200., 90.], [0., 0., 12., 12.]),
+        ([0., 0., 100., 180.], [0., 0., 0., 12.]),
+        ([100., 0., 100., 180.], [0., 0., 12., 0.]),
+    ] {
+        assert_eq!(focus_corners(rect, size, 12.), corners);
+        assert_eq!(focus_corners(rect, size, 0.), [0.; 4]);
+    }
+    let (mut rt, _rx) = fixture_at(true, (1024., 700.));
+    rt.update(|s, tx| {
+        s.window_focused = true;
+        s.settings.pane_density = PaneDensity::Compact;
+        s.new_workspace_from_view(tx);
+    });
+    frames(&mut rt);
+    assert!(focus_perimeters(&rt).is_empty(), "Compact Auto, unsplit");
+    rt.update(|s, _| {
+        s.hosts[0].model.views.insert(
+            "s0".into(),
+            serde_json::from_value(json!({
+                "revision":1, "active_window_id":"w", "windows":[{
+                    "window_id":"w", "label":"test", "focused_block_id":"bottom",
+                    "layers":[{"kind":"tiled","layout":{"split":{"direction":"vertical","ratio":0.5,
+                        "before":{"block_id":"top"},"after":{"block_id":"bottom"}}},
+                        "blocks":[{"block_id":"top"},{"block_id":"bottom"}]},
+                        {"kind":"floating","layer_id":"front","layout":{"block_id":"pop"},
+                        "blocks":[{"block_id":"pop"}],"x":0.25,"y":0.25,"width":0.5,"height":0.5}]
+                }]
+            }))
+            .unwrap(),
+        );
+    });
+    frames(&mut rt);
+    assert!(focus_perimeters(&rt).is_empty(), "Compact Auto, split");
+    for density in [PaneDensity::Comfortable, PaneDensity::Compact] {
+        rt.update(|s, _| {
+            s.settings.pane_density = density;
+            s.settings.interface.highlight_active_pane = Some(true);
+        });
+        for _ in 0..12 {
+            frames(&mut rt);
+        }
+        assert_eq!(focus_perimeters(&rt), ["pane-outline:bottom"]);
+        let elements = rt.elements();
+        let at = |key: &str| {
+            elements
+                .iter()
+                .position(|e| !e.exiting && e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key}"))
+        };
+        let ring = at("pane-outline:bottom");
+        for key in ["divider-line", "slot-outline:0", "slot-header:0"] {
+            assert!(ring > at(key), "{key} covers the pane outline");
+        }
+        assert!(ring < at("pane:pop"));
+        assert!(elements[ring].inert);
+        assert_eq!(elements[ring].rect, elements[at("pane:bottom")].rect);
+    }
+}
+
+#[test]
+fn lone_tab_reserves_the_full_status_before_optional_glyphs_and_duplicate_names() {
+    use rex_rune::connection::activity::{ProgramState, StatusRecord, TerminalProgress};
+    use rex_rune::settings::PaneDensity;
+    for (size, compact) in [
+        ((640., 480.), false),
+        ((1024., 700.), true),
+        ((2000., 1100.), false),
+    ] {
+        let (mut ws, _rx) = two_hosts(true, size);
+        ws.settings.pane_density = if compact {
+            PaneDensity::Compact
+        } else {
+            PaneDensity::Comfortable
+        };
+        ws.sidebar.set_open(false);
+        for host in 0..2 {
+            let model = &mut ws.hosts[host].model;
+            model.sessions[0].label = "Example".into();
+            model.views.get_mut(&format!("s{host}")).unwrap().windows[0].label =
+                Some("Example".into());
+        }
+        ws.hosts[0]
+            .model
+            .progress
+            .insert("block:shared".into(), TerminalProgress::Set(Some(40)));
+        ws.hosts[1].model.activity.insert(
+            "block:shared".into(),
+            [(
+                String::new(),
+                StatusRecord {
+                    state: ProgramState::Blocked,
+                    live: true,
+                    ..Default::default()
+                },
+            )]
+            .into(),
+        );
+        let mut rt = runtime_at(ws, size);
+        rt.update(|s, tx| {
+            s.split_workspace(SplitAxis::Horizontal, tx);
+            s.slots.tree.set_ratio(1, 0.68);
+            s.place_slots();
+        });
+        for duplicate in [true, false] {
+            if !duplicate {
+                rt.update(|s, _| {
+                    s.hosts[1].model.views.get_mut("s1").unwrap().windows[0].label =
+                        Some("A deliberately long and different tab title".into());
+                });
+            }
+            for _ in 0..12 {
+                frames(&mut rt);
+            }
+            assert!(!has(&rt, "slot-tab-name:0:w") && has(&rt, "slot-tab-progress:0:w"));
+            assert!(rect(&rt, "slot-tab:0:w")[2] >= 34.);
+            assert_eq!(has(&rt, "slot-tab-name:1:w"), !duplicate);
+            let [x, _, w, _] = rect(&rt, "slot-tabs:1");
+            let elements = rt.elements();
+            let get = |key: &str| {
+                elements
+                    .iter()
+                    .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("missing {key}"))
+            };
+            let word = get("slot-tab-word:1:w");
+            assert_eq!(word.text.as_deref(), Some("Needs input"));
+            let advance =
+                rune::text::measure("Needs input", &[], crate::app::theme::medium(11.5), None).0;
+            assert!(
+                word.rect[2] >= advance - 0.5,
+                "word {:?}, advance {advance}",
+                word.rect
+            );
+            assert!(
+                word.visible[2] >= word.rect[2] - 0.1 && word.rect[0] + word.rect[2] <= x + w + 0.1,
+                "{size:?} {:?} in {w}",
+                word.rect
+            );
+            let tab = get("slot-tab:1:w");
+            assert!(tab.label.as_ref().unwrap().ends_with(" · Needs input"));
+            if duplicate {
+                assert!(has(&rt, "slot-tab-icon:1:w"));
+            }
+            assert_eq!(get("slot-more:1").rect[2..], [24., 24.]);
+            assert_eq!(get("slot-close:1").rect[2..], [24., 24.]);
+        }
+    }
+}

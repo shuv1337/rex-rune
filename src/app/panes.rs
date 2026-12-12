@@ -451,15 +451,11 @@ fn pane_card(
     if cx.focused {
         c = pane_focus::follow(s, c, key.clone());
     }
-    // A flat single pane has no neighbour to distinguish; cards (including zoomed
-    // cards) retain the existing density-following cue unless explicitly overridden.
-    // A workspace slot owns the outline for an unsplit tab. A split keeps
-    // the outline on its focused pane even when zoom leaves one placement.
+    // Flush tiled outlines come after the slot frame and the split dividers.
     let outlined = focused
         && s.window_focused
         && if slot.is_some() {
-            pane_header::can_zoom(window)
-                && s.settings.interface.highlight_active_pane != Some(false)
+            floating && pane_header::can_zoom(window) && s.settings.highlights_active_pane()
         } else {
             outlines(s, window, bleed)
         };
@@ -1278,7 +1274,7 @@ pub fn area(s: &Workspace, px: f32) -> El {
         .on_layout(|s: &mut Workspace, r| s.on_workspace_layout(r));
     let area = s.rearrange.measure_canvas(area);
     if !s.multi_server_enabled() || !s.slots.in_workspace() {
-        return slot_area(s, s.slot_ctx(None).expect("active slot"), area, &m);
+        return slot_area(s, s.slot_ctx(None).expect("active slot"), area, &m).0;
     }
     if s.slots.is_empty_canvas() {
         return area.child(workspace_empty(s));
@@ -1308,7 +1304,7 @@ pub fn area(s: &Workspace, px: f32) -> El {
             && s.panel.is_none()
             && s.window_focused
             && cx.model.connected
-            && s.settings.interface.highlight_active_pane != Some(false)
+            && s.settings.highlights_active_pane()
             && cx
                 .window
                 .is_some_and(|window| !pane_header::can_zoom(window));
@@ -1321,6 +1317,7 @@ pub fn area(s: &Workspace, px: f32) -> El {
         } else {
             outline.border(1., border_subtle())
         };
+        let (body, front) = slot_area(s, cx, body, &m);
         let card = el()
             .key(format!("slot:{}", id.0))
             .absolute(rect[0], rect[1])
@@ -1332,14 +1329,26 @@ pub fn area(s: &Workspace, px: f32) -> El {
             .clip_rounded(radius)
             .fill(rgb(card()))
             .on_press(move |s: &mut Workspace, tx: &mut Tx| s.focus_slot(id, tx))
-            .child(slot_area(s, cx, body, &m))
+            .child(body)
             .child(slot_header(
                 s,
                 cx,
                 height,
                 pane_header::clearance_in(s.slots.area, rect),
             ))
-            .child(outline);
+            .child(outline)
+            .children((!front.is_empty()).then(|| {
+                el().key(format!("slot-front:{}:{}", id.0, cx.host_id.0))
+                    .absolute(0., height)
+                    .size(cx.area[2], cx.area[3])
+                    .clip_rounded(0.)
+                    .children(front)
+            }));
+        let card = if cx.focused {
+            pane_focus::watch(s, card)
+        } else {
+            card
+        };
         area = area.child(s.rearrange.measure_slot(card, id));
     }
     for d in s.slot_dividers() {
@@ -1495,7 +1504,7 @@ fn slot_header(s: &Workspace, cx: SlotCtx<'_>, height: f32, clear: f32) -> El {
     let p = palette();
     let surface = p.surface_header[usize::from(cx.focused)];
     let width = cx.area[2];
-    let tight = width < 230.;
+    let tight = width < 220.;
     let narrow = width < 136.;
     // A wide sidebar beside four columns can push slots below their 96 pt
     // requested floor. Keep a quarter each for picker, tab, menu and close.
@@ -1512,7 +1521,13 @@ fn slot_header(s: &Workspace, cx: SlotCtx<'_>, height: f32, clear: f32) -> El {
         .px(if tight { 3. } else { 6. })
         .gap(4.)
         .shrink()
-        .min_w(if tight { 20. } else { 46. })
+        .min_w(if narrow {
+            20.
+        } else if tight {
+            38.
+        } else {
+            46.
+        })
         .max_w(if narrow { 20. } else { (width * 0.45).max(46.) })
         .center_y()
         .radius(6.)
@@ -1595,6 +1610,8 @@ fn slot_header(s: &Workspace, cx: SlotCtx<'_>, height: f32, clear: f32) -> El {
             0.
         } else if narrow {
             2.
+        } else if tight {
+            3.
         } else {
             6.
         })
@@ -1602,6 +1619,8 @@ fn slot_header(s: &Workspace, cx: SlotCtx<'_>, height: f32, clear: f32) -> El {
             0.
         } else if narrow {
             1.
+        } else if tight {
+            2.
         } else {
             3.
         })
@@ -1631,9 +1650,25 @@ fn slot_header(s: &Workspace, cx: SlotCtx<'_>, height: f32, clear: f32) -> El {
     s.rearrange.measure_header(header, id)
 }
 
-fn slot_area(s: &Workspace, cx: SlotCtx<'_>, mut area: El, m: &Metrics) -> El {
+/// Only the bottom corners shared with the slot's outer frame are rounded.
+/// Rune takes per-corner radii clockwise, starting at the top left.
+pub(super) fn focus_corners([x, y, w, h]: [f32; 4], size: [f32; 2], radius: f32) -> [f32; 4] {
+    let bottom = y + h >= size[1] - 0.5;
+    let left = if bottom && x <= 0.5 { radius } else { 0. };
+    let right = if bottom && x + w >= size[0] - 0.5 {
+        radius
+    } else {
+        0.
+    };
+    [0., 0., right, left]
+}
+
+/// In a workspace only, the slot frame sits between the tiled body and
+/// the foreground (the keyboard outline, then floating layers and grips).
+fn slot_area(s: &Workspace, cx: SlotCtx<'_>, mut area: El, m: &Metrics) -> (El, Vec<El>) {
+    let mut front = Vec::new();
     let Some(current) = cx.window.filter(|_| cx.id.is_none() || cx.model.connected) else {
-        return area.child(empty_in(s, cx));
+        return (area.child(empty_in(s, cx)), front);
     };
     let focused = cx.focused.then(|| cx.model.focused()).flatten();
     let target = cx.focused.then(|| target_block(s)).flatten();
@@ -1647,11 +1682,12 @@ fn slot_area(s: &Workspace, cx: SlotCtx<'_>, mut area: El, m: &Metrics) -> El {
     let bleed = full_bleed(s, current);
     // Whether inactive panes fade here, from the placements just made: once for the slot.
     let fading = pane_focus::fading(s, panes.len());
-    if cx.focused {
+    if cx.focused && cx.id.is_none() {
         area = pane_focus::watch(s, area);
     }
 
-    let emit_card = |placement: &layout::Placement| {
+    let mut tile_focus = None;
+    let mut emit_card = |placement: &layout::Placement| {
         let card_bleed = pane_header::placement_full_bleed(s, current, placement);
         let rect = if card_bleed {
             [0., 0., cx.area[2], cx.area[3]]
@@ -1668,6 +1704,26 @@ fn slot_area(s: &Workspace, cx: SlotCtx<'_>, mut area: El, m: &Metrics) -> El {
         } else {
             CardState::Plain
         };
+        if cx.id.is_some()
+            && matches!(state, CardState::Focused)
+            && s.window_focused
+            && s.settings.highlights_active_pane()
+            && flush(s, current, placement.layer_index)
+            && pane_header::can_zoom(current)
+        {
+            let radius = if s.compact_slots() { 0. } else { CARD_RADIUS };
+            let corners = focus_corners(rect, [cx.area[2], cx.area[3]], radius);
+            tile_focus = Some(
+                el().key(format!("pane-outline:{}", placement.block))
+                    .absolute(rect[0], rect[1])
+                    .size(rect[2], rect[3])
+                    .corners(corners)
+                    .continuous_corners()
+                    .border(1., rgb(palette().focus_border))
+                    .inert()
+                    .motion(STILL),
+            );
+        }
         let card = pane_card(
             s,
             cx,
@@ -1799,9 +1855,21 @@ fn slot_area(s: &Workspace, cx: SlotCtx<'_>, mut area: El, m: &Metrics) -> El {
         })
     };
 
+    let mut add = |area: El, child: El, floating: bool| {
+        if cx.id.is_some() && floating {
+            front.push(child);
+            area
+        } else {
+            area.child(child)
+        }
+    };
     if layout::full_window_zoom(current).is_some() {
         for placement in &panes {
-            area = area.child(emit_card(placement));
+            area = add(
+                area,
+                emit_card(placement),
+                layers::floating(&current.layers[placement.layer_index]),
+            );
         }
     } else {
         // Emit layer by layer back to front: that layer's cards, then its own split dividers,
@@ -1812,14 +1880,18 @@ fn slot_area(s: &Workspace, cx: SlotCtx<'_>, mut area: El, m: &Metrics) -> El {
                 continue;
             }
             for placement in panes.iter().filter(|p| p.layer_index == layer_index) {
-                area = area.child(emit_card(placement));
+                area = add(
+                    area,
+                    emit_card(placement),
+                    layers::floating(&current.layers[placement.layer_index]),
+                );
             }
             for divider in dividers.iter().filter(|d| d.layer_index == layer_index) {
-                area = area.child(emit_divider(divider));
+                area = add(area, emit_divider(divider), layers::floating(layer));
             }
             if cx.focused && !bleed && layers::floating(layer) {
                 for grip in floating_drag::grips(s, layer) {
-                    area = area.child(grip);
+                    area = add(area, grip, true);
                 }
             }
         }
@@ -1827,9 +1899,12 @@ fn slot_area(s: &Workspace, cx: SlotCtx<'_>, mut area: El, m: &Metrics) -> El {
     if cx.focused
         && let Some(ghost) = floating_drag::ghost(s)
     {
-        area = area.child(ghost);
+        area = add(area, ghost, true);
     }
-    area
+    if let Some(outline) = tile_focus {
+        front.insert(0, outline);
+    }
+    (area, front)
 }
 
 /// A divider's ratio after a drag of `delta` points across a split `span` points long, kept

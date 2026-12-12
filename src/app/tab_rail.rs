@@ -109,13 +109,21 @@ fn handle(s: &Workspace, cx: SlotCtx<'_>, session: &str, id: &str, tab: El) -> E
 /// Append a session's tabs, returning the width to reserve before distributing
 /// spare space. In a workspace a pin is a global shortcut and its tab still has a
 /// local handle. On a single server the pin itself takes the tab's place.
-pub(super) fn append(s: &Workspace, cx: SlotCtx<'_>, mut names: El) -> (El, f32) {
+pub(super) fn append(s: &Workspace, cx: SlotCtx<'_>, names: El) -> (El, f32) {
+    let (names, floors, _) = append_tabs(s, cx, names);
+    (names, floors)
+}
+
+// A lone tab has no paging controls. Let the picker give up room for the
+// tab's status before truncating either the word or the session name.
+fn append_tabs(s: &Workspace, cx: SlotCtx<'_>, mut names: El) -> (El, f32, f32) {
+    let mut reserved = 0.;
     let model = cx.model;
     let Some(session) = cx.session else {
-        return (names, 0.);
+        return (names, 0., 0.);
     };
     let Some(view) = model.views.get(session) else {
-        return (names, 0.);
+        return (names, 0., 0.);
     };
     let slot = cx.id;
     let local = slot.is_some();
@@ -163,47 +171,55 @@ pub(super) fn append(s: &Workspace, cx: SlotCtx<'_>, mut names: El) -> (El, f32)
         let progress = tab_progress(&activity).filter(|_| shown);
         let duplicate = local
             && single
-            && word.is_none()
-            && progress.is_none()
-            && !quiet
             && model
                 .sessions
                 .iter()
                 .any(|s| s.session_id == session && s.label == label);
         let key = |part| tab_key(slot, part, id);
         let radius = if local { 6. } else { 8. };
-        let (pad, gap) = if room < 96. {
+        let (pad, gap) = if room < 80. || (room < 106. && digits.is_some()) {
             (2., 2.)
+        } else if local && single {
+            (4., 3.)
         } else if local {
             (6., 4.)
         } else {
             (14., 8.)
         };
         let inner = (room - 2. * pad).max(0.);
-        let word_limit = ((inner - gap) * 0.65).max(0.);
-        let status = word.as_ref().map_or(0., |(word, _)| {
-            gap + (word.chars().count() as f32 * 7.).min(word_limit)
-        }) + if quiet { gap + 14. } else { 0. };
-        // Preserve a readable part of the name before adding program glyphs.
-        let spare = inner - status - if duplicate { 15. } else { 32. };
-        let digits = digits.filter(|&n| spare >= number_width(n) + gap);
+        let word_width = word.as_ref().map_or(0., |(word, _)| {
+            if local && single {
+                let measured = rune::text::measure(word, &[], medium(11.5), None).0.ceil();
+                // One handle or a short, truncated title plus the whole word.
+                reserved = measured + 27. + if digits.is_some() { 10. } else { 0. };
+                measured
+            } else {
+                word.chars().count() as f32 * 7.
+            }
+        });
+        let word_limit = (inner - gap - 15.).max(0.);
+        let status = if word.is_some() {
+            gap + word_width.min(word_limit)
+        } else if quiet {
+            gap + 14.
+        } else {
+            0.
+        };
+        let spare = inner - status;
+        let digits = digits.filter(|&n| spare >= 15. + number_width(n) + gap);
         let number = digits.map_or(0., |n| gap + number_width(n));
         if room.is_finite() {
-            let for_icons = if duplicate {
-                inner - number
-            } else {
-                spare - number
-            };
-            icons.truncate(((for_icons + if duplicate { gap } else { 0. }) / (15. + gap)) as usize);
+            let icon_room = spare - number + if duplicate { gap } else { -32. };
+            icons.truncate((icon_room / (15. + gap)) as usize);
         }
         let mut e = row()
             .key(key("tab"))
             .role("tab")
             .focus_selected(active)
             .label(match &word {
-                _ if duplicate => format!("Tab: {label}"),
                 Some((word, _)) => format!("{label} · {word}"),
                 None if quiet => format!("{label} · Muted"),
+                None if duplicate => format!("Tab: {label}"),
                 None => label.clone(),
             })
             .h_full()
@@ -222,7 +238,7 @@ pub(super) fn append(s: &Workspace, cx: SlotCtx<'_>, mut names: El) -> (El, f32)
             e = e.grow(1.).min_w(floor).justify_center();
         } else if local {
             e = e
-                .min_w(room.min(28.))
+                .min_w(room.min(if progress.is_some() { 34. } else { 28. }))
                 .max_w((marks + 2. * pad + 16.).max(160.).min(room));
         } else {
             e = e
@@ -302,7 +318,12 @@ pub(super) fn append(s: &Workspace, cx: SlotCtx<'_>, mut names: El) -> (El, f32)
                 .font(medium(11.5))
                 .color(rgb(tone));
             if room.is_finite() {
-                mark = mark.max_w(word_limit).truncate();
+                // Truncation enables flex shrink in Rune. Reserve the word's
+                // measured advance so only the preceding title yields first.
+                mark = mark
+                    .truncate()
+                    .min_w(word_width.min(word_limit))
+                    .max_w(word_limit);
             }
             if let Some(msg) = activity.msg.clone().filter(|_| !done) {
                 mark = mark.help(msg);
@@ -325,7 +346,7 @@ pub(super) fn append(s: &Workspace, cx: SlotCtx<'_>, mut names: El) -> (El, f32)
         }
         names = names.child(handle(s, cx, session, id, e));
     }
-    (names, floors)
+    (names, floors, reserved)
 }
 
 impl TabStrip {
@@ -401,8 +422,13 @@ pub(super) fn slot_tabs(s: &Workspace, cx: SlotCtx<'_>, id: SlotId) -> El {
                 slot.rail.viewport = r[2];
             }
         });
+    let mut minimum = if cx.area[2] < super::slots::FLOOR {
+        0.
+    } else {
+        18.
+    };
     if cx.model.connected {
-        let (mut names, floors) = append(
+        let (mut names, floors, reserved) = append_tabs(
             s,
             cx,
             row()
@@ -415,6 +441,12 @@ pub(super) fn slot_tabs(s: &Workspace, cx: SlotCtx<'_>, id: SlotId) -> El {
                     }
                 }),
         );
+        if cx.area[2] >= 136. && reserved > 0. {
+            // Leave the picker 38 pt on tight rows and 46 pt otherwise,
+            // plus the two 24 pt slot actions and their surrounding gaps.
+            let others = if cx.area[2] < 220. { 98. } else { 114. };
+            minimum = reserved.min(cx.area[2] - others);
+        }
         if s.settings.interface.tabs_fill_available_space {
             let width = (floors - 2.).max(0.);
             names = names.grow(1.).w(width).min_w(width);
@@ -425,11 +457,7 @@ pub(super) fn slot_tabs(s: &Workspace, cx: SlotCtx<'_>, id: SlotId) -> El {
         .key(format!("slot-track:{}", id.0))
         .w(0.)
         .grow(1.)
-        .min_w(if cx.area[2] < super::slots::FLOOR {
-            0.
-        } else {
-            18.
-        })
+        .min_w(minimum)
         .h(22.)
         .center_y()
         .on_layout(move |s: &mut Workspace, r| {
