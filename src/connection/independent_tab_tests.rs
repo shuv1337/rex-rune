@@ -43,7 +43,9 @@ struct Fake {
     next: u32,
     /// Another client opens and focuses a tab just before a `session.new_window` reply.
     interleave: bool,
-    /// Where `focus_history.reverse` goes.
+    /// Consecutive visits to the same session and tab count once.
+    visits: Vec<(String, String)>,
+    /// Override the recorded target for tests that start mid-history.
     history: Option<(String, String)>,
     /// The tab a config `client.action` focuses, as a Lua action may.
     action_switch: Option<String>,
@@ -140,6 +142,9 @@ impl Fake {
         if !s.tabs.iter().any(|t| t.id == window) {
             return Err("conflict");
         }
+        if s.active.as_deref() == Some(window) {
+            return Ok(vec![]);
+        }
         s.active = Some(window.into());
         Ok(vec![self.changed(session)])
     }
@@ -169,6 +174,16 @@ impl Fake {
         }
         self.closed.push(Closed::Tab(session.into(), index, closed));
         vec![self.changed(session)]
+    }
+
+    fn record_visit(&mut self, session: &str) {
+        let Some(window) = self.session(session).unwrap().active.clone() else {
+            return;
+        };
+        let visit = (session.to_owned(), window);
+        if self.visits.last() != Some(&visit) {
+            self.visits.push(visit);
+        }
     }
 
     fn handle(&mut self, method: &str, payload: &Value) -> (Reply, Vec<Value>) {
@@ -217,16 +232,22 @@ impl Fake {
                 Ok(json!({"client_id": "client:test", "view": self.view(&session)})),
                 vec![],
             ),
-            "session.view" => (Ok(self.view(&session)), vec![]),
+            "session.view" => {
+                self.record_visit(&session);
+                (Ok(self.view(&session)), vec![])
+            }
             "session.focus_window" if self.refuse_focus => (Err("conflict"), vec![]),
             "session.focus_window" if self.focus_undone => {
                 (Ok(json!({})), vec![self.changed(&session)])
             }
             "session.focus_window" => {
-                match self.focus(&session, payload["window_id"].as_str().unwrap()) {
-                    Ok(events) => (Ok(json!({})), events),
-                    Err(code) => (Err(code), vec![]),
-                }
+                let events = match self.focus(&session, payload["window_id"].as_str().unwrap()) {
+                    Ok(events) => events,
+                    Err(code) => return (Err(code), vec![]),
+                };
+                self.record_visit(&session);
+                let revision = self.session(&session).unwrap().revision;
+                (Ok(json!({"revision": revision})), events)
             }
             "session.new_window" => {
                 let mut events = Vec::new();
@@ -328,7 +349,13 @@ impl Fake {
                 (Ok(json!({})), vec![self.changed(&session)])
             }
             "focus_history.reverse" => {
-                let (session, window) = self.history.clone().unwrap();
+                let Some((session, window)) = self
+                    .history
+                    .clone()
+                    .or_else(|| self.visits.iter().rev().nth(1).cloned())
+                else {
+                    return (Ok(json!({"reversed": false})), vec![]);
+                };
                 let events = self.focus(&session, &window).unwrap();
                 (
                     Ok(json!({"reversed": true, "cursor": 1, "session_id": session,
@@ -552,6 +579,84 @@ async fn returning_to_an_attached_host_needs_no_focus_or_view() {
 }
 
 #[tokio::test]
+async fn previous_focus_after_returning_to_a_host_with_a_background_visit() {
+    for api in [19, 21, 37] {
+        let mut fake = Fake::with(vec![
+            (S, vec![tab("t", &[])], "t"),
+            (R, vec![tab("r", &[])], "r"),
+        ]);
+        fake.record_visit(S);
+        let server = Server::start_at(fake, api).await;
+        let host = server.spawn(false);
+        // The background sweep reads R with session.view. S remains selected locally.
+        until(&host, |m| m.connected && m.background_views.contains(R)).await;
+        let epoch = host.model.lock().unwrap().connection_epoch;
+        assert_eq!(
+            server.with(|f| f.visits.clone()),
+            [
+                (S.to_owned(), "t".to_owned()),
+                (R.to_owned(), "r".to_owned())
+            ]
+        );
+        let from = log_len(&server);
+        host.commands.send(HostCommand::Visibility(true)).unwrap();
+        navigated(&host, 1, S, Some("t")).await;
+        host.commands
+            .send(HostCommand::ReverseFocusHistory {
+                epoch,
+                id: 1,
+                scope: FocusHistoryScope::Any,
+                cursor: None,
+                deadline: Instant::now() + Duration::from_secs(8),
+            })
+            .unwrap();
+        until(&host, |m| m.focus_history_result.is_some()).await;
+        {
+            let m = host.model.lock().unwrap();
+            let previous = m.focus_history_result.as_ref().unwrap();
+            assert_eq!(previous.session_id.as_deref(), Some(R), "API {api}");
+            assert_eq!(previous.window_id.as_deref(), Some("r"));
+        }
+        assert_eq!(navigation_rpcs(&server, from, S), ["session.focus_window"]);
+        until(&host, |m| m.selected.as_deref() == Some(R)).await;
+    }
+}
+
+#[tokio::test]
+async fn returning_before_another_clients_tab_event_restores_the_named_tab() {
+    let server = Server::start(Fake::with(vec![(
+        S,
+        vec![tab("t1", &[]), tab("t2", &[])],
+        "t1",
+    )]))
+    .await;
+    let host = server.spawn(false);
+    connected(&host).await;
+    let delayed = server.with(|f| f.focus(S, "t2").unwrap());
+    let from = log_len(&server);
+    host.commands.send(HostCommand::Visibility(true)).unwrap();
+    navigated(&host, 1, S, Some("t1")).await;
+    assert_eq!(
+        server
+            .with(|f| f.session(S).unwrap().active.clone())
+            .as_deref(),
+        Some("t1")
+    );
+    assert_eq!(
+        host.model.lock().unwrap().views[S].revision,
+        revision(&server, S)
+    );
+    assert_eq!(
+        navigation_rpcs(&server, from, S),
+        ["session.focus_window", "session.view"]
+    );
+    server.other(move |_| delayed).await;
+    let from = log_len(&server);
+    navigated(&host, 2, S, Some("t1")).await;
+    assert_eq!(navigation_rpcs(&server, from, S), ["session.focus_window"]);
+}
+
+#[tokio::test]
 async fn named_session_switch_records_history_and_reconnect_requires_a_new_attachment() {
     let server = Server::start(Fake::with(vec![
         (S, vec![tab("t", &[])], "t"),
@@ -673,7 +778,11 @@ async fn a_tab_change_before_the_view_event_invalidates_the_fast_path() {
     navigated(&host, 2, S, Some("t1")).await;
     assert_eq!(
         navigation_rpcs(&server, from, S),
-        ["session.focus_window", "session.view"]
+        [
+            "session.focus_window",
+            "session.view",
+            "session.focus_window"
+        ]
     );
     assert_eq!(
         server
