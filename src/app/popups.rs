@@ -346,7 +346,7 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
         } else if sessions {
             // Follow the measured identity chip through desktop layout changes.
             s.title_session[0]
-        } else if pane {
+        } else if pane && !matches!(panel.kind, PanelKind::AddToWorkspace(_)) {
             vw - 450.
         } else {
             (vw - width) / 2.

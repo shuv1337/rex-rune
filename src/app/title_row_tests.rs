@@ -11,7 +11,7 @@ const ROW: f32 = crate::app::platform::chrome::TITLE_ROW;
 
 /// What a window reports with its traffic lights ending `leading` points in: 0 in full
 /// screen.
-fn lights(leading: f32) -> ChromeInsets {
+pub(super) fn lights(leading: f32) -> ChromeInsets {
     let mut insets = ChromeInsets::default();
     insets.leading = leading;
     insets.height = ROW;
@@ -361,5 +361,38 @@ fn a_live_mode_leaves_exactly_one_gap_beside_the_tabs_and_drag_space() {
     assert!(dw >= 48.);
     let close = rect(&rt, "pane-close:block:a");
     assert!(close[0] + close[2] <= 632.5, "{close:?}");
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn a_lone_title_tab_offers_the_same_menu_rename_and_confirmed_close() {
+    use rune::PointerButton;
+    let (mut rt, rx) = unified(&["single"]);
+    let key = "tab:single";
+    secondary_click(&mut rt, key);
+    assert!(matches!(
+        rt.state.panel.as_ref().map(|p| &p.kind),
+        Some(PanelKind::Window)
+    ));
+    press(&mut rt, Key::Escape);
+    settle(&mut rt);
+    let [x, y, w, h] = rect(&rt, key);
+    let (x, y) = (x + w / 2., y + h / 2.);
+    rt.button_down(x, y, PointerButton::Middle);
+    rt.button_up(x, y, PointerButton::Middle);
+    settle(&mut rt);
+    assert!(
+        matches!(rt.state.panel.as_ref().map(|p| &p.kind), Some(PanelKind::Confirm { method, .. }) if method == "session.close_window")
+    );
+    press(&mut rt, Key::Escape);
+    settle(&mut rt);
+    click(&mut rt, key);
+    click(&mut rt, key);
+    assert!(matches!(rt.state.panel.as_ref().map(|p| &p.kind),
+        Some(PanelKind::Form(Form::RenameWindow(id))) if id == "single"));
+    assert!(
+        !rx.try_iter()
+            .any(|c| matches!(c, HostCommand::Close { .. }))
+    );
     std::fs::remove_file(&rt.state.settings_path).ok();
 }

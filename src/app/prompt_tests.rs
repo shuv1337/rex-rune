@@ -2114,7 +2114,7 @@ fn crowded_toolbar_keeps_all_controls_and_a_drag_area_in_640() {
     use super::key_mode_tests::{ctrl, with_download, with_modes};
     use super::pane_verb_tests::rect;
     use crate::app::platform::chrome::buttons::ButtonLayout;
-    use rune::{ChromeInsets, PhysicalKeyCode as Code};
+    use rune::PhysicalKeyCode as Code;
 
     for layout in [
         ":",
@@ -2166,12 +2166,20 @@ fn crowded_toolbar_keeps_all_controls_and_a_drag_area_in_640() {
                 ws.set_vertical_tabs(matches!(kind, "sidebar" | "pins"));
                 with_modes(&mut ws, false);
                 with_download(&mut ws);
+                let retry = unified && matches!(kind, "tabs" | "pins");
+                if retry {
+                    let tx = ws.hosts[0].connection.commands.clone();
+                    live_terminal(&mut ws, "block:a", &tx);
+                    ws.terminals[&ws.term_key("block:a")]
+                        .connection
+                        .model
+                        .lock()
+                        .unwrap()
+                        .connected = false;
+                }
                 let mut rt = runtime_at(ws, (640., 480.));
                 if unified {
-                    let mut insets = ChromeInsets::default();
-                    insets.leading = 76.;
-                    insets.height = crate::app::platform::chrome::TITLE_ROW;
-                    rt.set_chrome_insets(insets);
+                    rt.set_chrome_insets(super::title_row_tests::lights(76.));
                 }
                 ctrl(&mut rt, Code::KeyL, 'l');
                 for sequence in [false, true] {
@@ -2189,7 +2197,11 @@ fn crowded_toolbar_keeps_all_controls_and_a_drag_area_in_640() {
                     assert!(has(&rt, "prompt-chip") && has(&rt, "mode-chip"), "{note}");
                     assert_eq!(has(&rt, "settings"), !hidden, "{note}");
                     assert!(rect(&rt, "title-drag")[2] >= 47.5, "{note}");
+                    if retry {
+                        assert!(has(&rt, "strip-action:block:a"));
+                    }
                     let mut controls: Vec<_> = [
+                        "strip",
                         "toggle-sidebar",
                         "identity",
                         "mode-chip",
@@ -2220,7 +2232,7 @@ fn crowded_toolbar_keeps_all_controls_and_a_drag_area_in_640() {
                         assert!(
                             *x >= end - 0.5
                                 && *w > 0.
-                                && x + w <= 640.5
+                                && x + w <= if unified { 632.5 } else { 640.5 }
                                 && *y >= 0.
                                 && y + h <= 40.5,
                             "{note} {key} overlaps or clips: {controls:?}"

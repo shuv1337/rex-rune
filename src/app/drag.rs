@@ -446,6 +446,13 @@ impl Workspace {
 
     /// Reordering and transfers within the lists first; past them, the canvas.
     fn destination(&self, g: &Gesture, host: usize, point: [f32; 2]) -> Option<Cue> {
+        // A revealed toolbar can cover an entire slot rail. Its own tabs
+        // still accept reorder gestures, but the rail underneath cannot.
+        if self.slots.in_workspace()
+            && point[1] < super::toolbar_reveal::shown_height(self) * self.ui_scale()
+        {
+            return None;
+        }
         // Slot rails live *inside* the canvas. Even a no-op insertion or an
         // invalid transfer must consume the drop over the header.
         if self.slots.in_workspace()
@@ -527,7 +534,13 @@ impl Workspace {
             } else if slot.session.is_none() {
                 (DropTarget::Fill(slot.id), rect)
             } else {
-                match drop_zone(rect, point, scale, self.slots.can_split())? {
+                // The header has its own gestures. Start the top split band
+                // immediately below it, even on a minimum-height card. Paint
+                // the cue over the whole half that the new slot will occupy.
+                let [x, y, width, height] = rect;
+                let [_, top, _, h] = state.rect(Measure::Header(slot.id))?;
+                let body = [x, top + h, width, (y + height - top - h).max(0.)];
+                match drop_zone(body, point, scale, self.slots.can_split())? {
                     DropZone::Edge(way) => {
                         (DropTarget::Split(slot.id, way), half_toward(rect, way))
                     }

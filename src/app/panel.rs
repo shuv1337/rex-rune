@@ -18,6 +18,7 @@ pub enum Intent {
     Select(usize, String),
     Tab(String),
     SlotPicker(rex_rune::slots::SlotId),
+    SlotAction(Box<super::slots::SlotMenu>, super::slots::SlotAction),
     SlotTarget(rex_rune::slots::SlotId, super::navigation::Visit),
     CloseSlot(rex_rune::slots::SlotId),
     /// A new workspace slot beside the focused one, showing this session or tab.
@@ -142,6 +143,25 @@ impl Intent {
             Self::RemoveHost(_) => ("client.host.remove", Value::Null),
             Self::NewSession => ("session.new", Value::Null),
             Self::NewWindow => ("client.tab.new", Value::Null),
+            Self::SlotAction(menu, action) => {
+                use super::slots::{self, SlotAction};
+                use rex_rune::slots::SplitAxis;
+                if menu.slot != menu.foreground {
+                    // The shortcut acts on the keyboard slot.
+                    return None;
+                }
+                match action {
+                    SlotAction::NewTab => ("client.tab.new", Value::Null),
+                    SlotAction::SplitPane(way) => ("pane.split", json!({"direction":way.arg()})),
+                    SlotAction::SplitWorkspace(SplitAxis::Horizontal) => {
+                        (slots::SPLIT_RIGHT, Value::Null)
+                    }
+                    SlotAction::SplitWorkspace(SplitAxis::Vertical) => {
+                        (slots::SPLIT_DOWN, Value::Null)
+                    }
+                    SlotAction::Swap => (slots::SWAP_SLOTS, Value::Null),
+                }
+            }
             Self::RenameSession => ("session.rename", Value::Null),
             Self::RenameWindow(_) => ("client.tab.rename", Value::Null),
             Self::CloseWindow(_) => ("client.tab.close", Value::Null),

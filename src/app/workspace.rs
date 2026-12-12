@@ -2081,6 +2081,7 @@ impl Workspace {
         let experimental = match &action {
             Intent::SlotPicker(_)
             | Intent::SlotTarget(..)
+            | Intent::SlotAction(..)
             | Intent::CloseSlot(_)
             | Intent::OpenInSplit(..)
             | Intent::GoPinned(..)
@@ -2147,6 +2148,7 @@ impl Workspace {
         }
         match action {
             Intent::SlotPicker(id) => self.open_slot_picker(id),
+            Intent::SlotAction(menu, action) => self.slot_action(&menu, action, tx),
             Intent::SlotTarget(id, visit) => self.choose_slot(id, visit, tx),
             Intent::CloseSlot(id) => self.close_workspace_split(id, tx),
             Intent::OpenInSplit(visit, axis) => self.open_in_split(visit, axis, tx),

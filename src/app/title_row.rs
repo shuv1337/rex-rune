@@ -208,13 +208,7 @@ fn app_buttons(s: &Workspace, bar: El) -> El {
         CONTROL,
         |s, _| s.picker(false),
     ))
-    .child(chrome_button(
-        "new-tab",
-        &PLUS,
-        &s.shortcut_help("New tab", "client.tab.new"),
-        CONTROL,
-        |s, tx| s.perform(Intent::NewWindow, tx),
-    ))
+    .child(toolbar::new_tab_button(s))
     .child(chrome_button(
         "settings",
         &SETTINGS,
@@ -235,13 +229,14 @@ fn pane_end(s: &Workspace, bar: El, divider: bool, compact: bool) -> El {
         return bar;
     };
     let width = s.viewport[0] / s.ui_scale();
-    bar.children(panes::strip(
-        s,
-        &block,
-        if compact { 0. } else { width },
-        &s.metrics(),
-    ))
-    .children(divider.then(|| {
+    // The compact cluster leaves Retry on the terminal, in the same floating
+    // position it uses with a hidden pane header.
+    bar.children(
+        (!compact)
+            .then(|| panes::strip(s, &block, width, &s.metrics()))
+            .flatten(),
+    )
+    .children((divider && !compact).then(|| {
         el().key("title-divider")
             .w(1.)
             .h(14.)

@@ -93,7 +93,17 @@ fn handle(s: &Workspace, cx: SlotCtx<'_>, session: &str, id: &str, tab: El) -> E
     if s.rearrange.dimmed(&item) {
         tab = tab.opacity(drag::DIM);
     }
-    drag::attach(s.rearrange.measure_item(tab, item.clone()), item)
+    let tab = drag::attach(s.rearrange.measure_item(tab, item.clone()), item);
+    if let Some(slot) = slot.and_then(|id| s.slots.get(id))
+        && slot.rail.overflows()
+        && slot.rail.room < SLOT_PAGING_WIDTH
+    {
+        // Without paging buttons, a sideways swipe must pan the strip. A
+        // vertical touch drag can still carry a tab out onto the canvas.
+        tab.touch_drag_axis(false)
+    } else {
+        tab
+    }
 }
 
 /// Append a session's tabs, returning the width to reserve before distributing
@@ -110,6 +120,14 @@ pub(super) fn append(s: &Workspace, cx: SlotCtx<'_>, mut names: El) -> (El, f32)
     let slot = cx.id;
     let local = slot.is_some();
     let single = view.windows.len() == 1;
+    // A lone local tab has no page buttons. Its contents must fit all the
+    // way to the trailing status, even when Fill is on or the sidebar is wide.
+    let room = slot
+        .filter(|_| single)
+        .and_then(|id| s.slots.get(id))
+        .map(|slot| slot.rail.room)
+        .filter(|room| *room > 0.)
+        .unwrap_or(f32::INFINITY);
     let interface = &s.settings.interface;
     let digits = interface
         .tab_numbers
@@ -131,7 +149,7 @@ pub(super) fn append(s: &Workspace, cx: SlotCtx<'_>, mut names: El) -> (El, f32)
         let active = cx.window.and_then(|w| w.window_id.as_deref()) == Some(id);
         let label = tab_name(model, tab, s.generated_titles());
         let activity = tab_activity(model, tab);
-        let icons = tab_icons::icons_of(&tab_programs(model, tab), interface.tab_icon_count);
+        let mut icons = tab_icons::icons_of(&tab_programs(model, tab), interface.tab_icon_count);
         let shown = s.tab_activity_shown(cx.host, id);
         let quiet = s.tab_muted(cx.host, id);
         let working = shown && model.connected && s.settings.notifications.show_working_in_tabs;
@@ -154,8 +172,30 @@ pub(super) fn append(s: &Workspace, cx: SlotCtx<'_>, mut names: El) -> (El, f32)
                 .any(|s| s.session_id == session && s.label == label);
         let key = |part| tab_key(slot, part, id);
         let radius = if local { 6. } else { 8. };
-        let gap = if local { 4. } else { 8. };
-        let pad = if local { 6. } else { 14. };
+        let (pad, gap) = if room < 96. {
+            (2., 2.)
+        } else if local {
+            (6., 4.)
+        } else {
+            (14., 8.)
+        };
+        let inner = (room - 2. * pad).max(0.);
+        let word_limit = ((inner - gap) * 0.65).max(0.);
+        let status = word.as_ref().map_or(0., |(word, _)| {
+            gap + (word.chars().count() as f32 * 7.).min(word_limit)
+        }) + if quiet { gap + 14. } else { 0. };
+        // Preserve a readable part of the name before adding program glyphs.
+        let spare = inner - status - if duplicate { 15. } else { 32. };
+        let digits = digits.filter(|&n| spare >= number_width(n) + gap);
+        let number = digits.map_or(0., |n| gap + number_width(n));
+        if room.is_finite() {
+            let for_icons = if duplicate {
+                inner - number
+            } else {
+                spare - number
+            };
+            icons.truncate(((for_icons + if duplicate { gap } else { 0. }) / (15. + gap)) as usize);
+        }
         let mut e = row()
             .key(key("tab"))
             .role("tab")
@@ -173,22 +213,24 @@ pub(super) fn append(s: &Workspace, cx: SlotCtx<'_>, mut names: El) -> (El, f32)
             .radius(radius)
             .continuous_corners();
         // Allow room for the whole mark, including when five icons precede it.
-        let marks = (15. + gap) * icons.len() as f32
-            + digits.map_or(0., |n| gap + number_width(n))
-            + word
-                .as_ref()
-                .map_or(0., |(word, _)| gap + word.chars().count() as f32 * 7.)
-            + if quiet { gap + 14. } else { 0. };
+        let marks = (15. + gap) * icons.len() as f32 + number + status;
         if interface.tabs_fill_available_space {
-            let floor = (2. * pad + marks + 40.).max(if local { 64. } else { 96. });
+            let floor = (2. * pad + marks + 40.)
+                .max(if local { 64. } else { 96. })
+                .min(room);
             floors += floor + 2.;
             e = e.grow(1.).min_w(floor).justify_center();
         } else if local {
-            e = e.min_w(28.).max_w((marks + 2. * pad + 16.).max(160.));
+            e = e
+                .min_w(room.min(28.))
+                .max_w((marks + 2. * pad + 16.).max(160.).min(room));
         } else {
             e = e
                 .min_w(if single { 64. } else { 96. })
                 .max_w((marks + 2. * pad + 16.).max(228.));
+        }
+        if room.is_finite() && interface.tabs_fill_available_space {
+            e = e.max_w(room);
         }
         if active && !(local && single) {
             e = e.child(
@@ -204,7 +246,7 @@ pub(super) fn append(s: &Workspace, cx: SlotCtx<'_>, mut names: El) -> (El, f32)
         } else {
             e = e.hover(tint(0.07));
         }
-        if interface.tab_numbers {
+        if digits.is_some() {
             e = e.child(tab_number(key("tab-number"), position + 1, None).color(rgb(secondary)));
         }
         e = tab_icons::append(
@@ -259,6 +301,9 @@ pub(super) fn append(s: &Workspace, cx: SlotCtx<'_>, mut names: El) -> (El, f32)
                 .key(key("tab-word"))
                 .font(medium(11.5))
                 .color(rgb(tone));
+            if room.is_finite() {
+                mark = mark.max_w(word_limit).truncate();
+            }
             if let Some(msg) = activity.msg.clone().filter(|_| !done) {
                 mark = mark.help(msg);
             }
@@ -311,6 +356,8 @@ impl TabStrip {
     }
 }
 
+const SLOT_PAGING_WIDTH: f32 = 72.;
+
 pub(super) fn slot_tabs(s: &Workspace, cx: SlotCtx<'_>, id: SlotId) -> El {
     let rail = &s.slots.get(id).expect("slot header").rail;
     let key = format!("slot-tabs:{}", id.0);
@@ -320,7 +367,7 @@ pub(super) fn slot_tabs(s: &Workspace, cx: SlotCtx<'_>, id: SlotId) -> El {
             .and_then(|session| cx.model.views.get(session))
             .is_some_and(|v| v.windows.len() > 1);
     // In a very small slot, preserve the tab handle and wheel/touch scrolling.
-    let arrows = multi && rail.overflows() && rail.room >= 72.;
+    let arrows = multi && rail.overflows() && rail.room >= SLOT_PAGING_WIDTH;
     let arrow = |next: bool| {
         let (name, icon, help, direction) = if next {
             ("next", &RIGHT, "Scroll next tabs", 1)
@@ -378,7 +425,11 @@ pub(super) fn slot_tabs(s: &Workspace, cx: SlotCtx<'_>, id: SlotId) -> El {
         .key(format!("slot-track:{}", id.0))
         .w(0.)
         .grow(1.)
-        .min_w(18.)
+        .min_w(if cx.area[2] < super::slots::FLOOR {
+            0.
+        } else {
+            18.
+        })
         .h(22.)
         .center_y()
         .on_layout(move |s: &mut Workspace, r| {

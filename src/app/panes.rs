@@ -453,7 +453,16 @@ fn pane_card(
     }
     // A flat single pane has no neighbour to distinguish; cards (including zoomed
     // cards) retain the existing density-following cue unless explicitly overridden.
-    let outlined = focused && s.window_focused && outlines(s, window, bleed);
+    // A workspace slot owns the outline for an unsplit tab. A split keeps
+    // the outline on its focused pane even when zoom leaves one placement.
+    let outlined = focused
+        && s.window_focused
+        && if slot.is_some() {
+            pane_header::can_zoom(window)
+                && s.settings.interface.highlight_active_pane != Some(false)
+        } else {
+            outlines(s, window, bleed)
+        };
     let ring = bleed && (outlined || s.drop_hover.as_ref() == Some(&key));
     if !bleed {
         c = c
@@ -920,7 +929,12 @@ fn pane_card(
         c
     };
     // With no header to hold it, the strip floats over the pane's top-right corner.
-    let c = match strip_in(s, cx, block, rect[2], m).filter(|_| placement == Placement::None) {
+    let c = match strip_in(s, cx, block, rect[2], m).filter(|_| {
+        placement == Placement::None
+            || (placement == Placement::Title
+                && super::toolbar_reveal::placement(s) != super::toolbar_reveal::Placement::None
+                && super::toolbar::shortfall(s).compact_actions)
+    }) {
         Some(strip) => c.child(strip.pin(None, Some(8.), Some(12.), None)),
         None => c,
     };
@@ -1291,11 +1305,7 @@ pub fn area(s: &Workspace, px: f32) -> El {
             .continuous_corners()
             .inert()
             .motion(STILL);
-        let captured = s.panel.as_ref().is_some_and(|panel| match &panel.kind {
-            PanelKind::SlotMenu(menu) => menu.slot == id,
-            PanelKind::SlotTarget(slot) => *slot == id,
-            _ => false,
-        });
+        let captured = matches!(s.panel.as_ref().map(|p| &p.kind), Some(PanelKind::SlotMenu(menu)) if menu.slot == id);
         let focused = cx.focused
             && s.panel.is_none()
             && s.window_focused
@@ -1447,6 +1457,7 @@ fn slot_button(key: String, label: &str, action: impl Fn(&mut Workspace, &mut Tx
 
 fn slot_icon(
     key: String,
+    width: f32,
     icon: &'static rune::Icon,
     label: &str,
     help: &str,
@@ -1456,7 +1467,7 @@ fn slot_icon(
         .role("button")
         .label(label.to_owned())
         .help(help.to_owned())
-        .size(24., 24.)
+        .size(width, 24.)
         .center()
         .hover_group()
         .cursor(Cursor::Pointer)
@@ -1464,8 +1475,7 @@ fn slot_icon(
         .tab_index(-1)
         .on_press(action)
         .child(
-            el().absolute(1., 1.)
-                .size(22., 22.)
+            el().pin(Some(1.), Some(1.), Some(1.), Some(1.))
                 .radius(6.)
                 .fill(tint(0.10))
                 .group_opacity(0., 1.)
@@ -1489,6 +1499,11 @@ fn slot_header(s: &Workspace, cx: SlotCtx<'_>, height: f32, clear: f32) -> El {
     let width = cx.area[2];
     let tight = width < 230.;
     let narrow = width < 136.;
+    // A wide sidebar beside four columns can push slots below their 96 pt
+    // requested floor. Keep a quarter each for picker, tab, menu and close.
+    let squeezed = width < super::slots::FLOOR;
+    let button = if squeezed { (width / 4.).floor() } else { 24. };
+    let action_gap = if squeezed { 0. } else { 2. };
     let picker_key = format!("slot-picker:{}", id.0);
     let mut picker = row()
         .key(picker_key.clone())
@@ -1508,14 +1523,20 @@ fn slot_header(s: &Workspace, cx: SlotCtx<'_>, height: f32, clear: f32) -> El {
         .preserve_focus_on_press(true)
         .tab_index(-1)
         .on_press(move |s: &mut Workspace| s.open_slot_picker(id))
-        .on_secondary_press(move |s: &mut Workspace, _, tx| s.open_slot_menu(id, &picker_key, tx))
+        .on_secondary_press(move |s: &mut Workspace, _, _| s.open_slot_menu(id, &picker_key))
         .child(host_glyph(
             s,
             format!("slot-host:{}", id.0),
             &host.endpoint,
             surface,
         ));
-    if !narrow {
+    if matches!(s.panel.as_ref().map(|p| &p.kind), Some(PanelKind::SlotTarget(slot)) if *slot == id)
+    {
+        picker = picker.border(1.5, rgb(accent()));
+    }
+    if squeezed {
+        picker = picker.px(0.).min_w(button).max_w(button).justify_center();
+    } else if !narrow {
         let tone = rgb(if cx.focused {
             ink()
         } else {
@@ -1542,26 +1563,29 @@ fn slot_header(s: &Workspace, cx: SlotCtx<'_>, height: f32, clear: f32) -> El {
     let more = format!("slot-more:{}", id.0);
     let actions = if cx.focused
         || s.slots.hovered_header == Some(id)
+        || s.panel.as_ref().and_then(|panel| panel.anchor_to.as_ref()) == Some(&more)
         || s.slot_state(id) != Some(SlotState::Bound)
     {
         row()
-            .gap(2.)
+            .gap(action_gap)
             .child(slot_icon(
                 more.clone(),
+                button,
                 &MORE,
                 "Slot actions",
                 "Slot actions",
-                move |s, tx| s.open_slot_menu(id, &more, tx),
+                move |s, _| s.open_slot_menu(id, &more),
             ))
             .child(slot_icon(
                 format!("slot-close:{}", id.0),
+                button,
                 &CLOSE,
                 "Close slot",
                 "Close slot (server panes stay running)",
                 move |s, tx| s.perform(Intent::CloseSlot(id), tx),
             ))
     } else {
-        el().size(50., 24.).inert()
+        el().size(button * 2. + action_gap, 24.).inert()
     };
     let header = row()
         .key(format!("slot-header:{}", id.0))
@@ -1569,8 +1593,20 @@ fn slot_header(s: &Workspace, cx: SlotCtx<'_>, height: f32, clear: f32) -> El {
         .w_full()
         .h(height)
         .pt(clear)
-        .px(if narrow { 2. } else { 6. })
-        .gap(if narrow { 1. } else { 3. })
+        .px(if squeezed {
+            0.
+        } else if narrow {
+            2.
+        } else {
+            6.
+        })
+        .gap(if squeezed {
+            0.
+        } else if narrow {
+            1.
+        } else {
+            3.
+        })
         .center_y()
         .fill(rgb(surface))
         .on_hover_change(move |s: &mut Workspace, inside, _| {

@@ -514,6 +514,36 @@ pub(super) fn bar_button(
         )
 }
 
+/// Keep the same pitch without an active press target when Commands has no
+/// session in which to create a tab. A connected session with no tabs is valid.
+pub(super) fn new_tab_button(s: &Workspace) -> El {
+    let model = s.model();
+    if !model.connected || model.view().is_none() {
+        let (w, h, icon) = if s.unified_title {
+            (28., 28., 16.)
+        } else {
+            (34., TOOLBAR, 15.)
+        };
+        return row()
+            .key("new-tab")
+            .role("button")
+            .label("New tab")
+            .help("Connect to a session to open a new tab")
+            .size(w, h)
+            .center()
+            .disabled(true)
+            .opacity(0.35)
+            .child(glyph(&PLUS, icon, rgb(muted())));
+    }
+    let help = s.shortcut_help("New tab", "client.tab.new");
+    let open = |s: &mut Workspace, tx: &mut Tx| s.perform(Intent::NewWindow, tx);
+    if s.unified_title {
+        chrome_button("new-tab", &PLUS, &help, 28., open)
+    } else {
+        bar_button("new-tab", &PLUS, "New tab", &help, 34., false, open)
+    }
+}
+
 /// The workspace button's tooltip: what a press opens now.
 pub(super) fn workspace_split_help(s: &Workspace) -> String {
     if s.slots.in_workspace() {
@@ -834,15 +864,7 @@ pub fn toolbar(s: &Workspace) -> El {
                         false,
                         |s, _| s.picker(false),
                     ))
-                    .child(bar_button(
-                        "new-tab",
-                        &PLUS,
-                        "New tab",
-                        &s.shortcut_help("New tab", "client.tab.new"),
-                        34.,
-                        false,
-                        |s, tx| s.perform(Intent::NewWindow, tx),
-                    ))
+                    .child(new_tab_button(s))
                     .child(bar_button(
                         "settings",
                         &SETTINGS,

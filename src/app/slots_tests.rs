@@ -181,6 +181,33 @@ fn collision_and_edge_focus_only_move_the_local_slot() {
     rt.update(|s, tx| s.split_workspace(SplitAxis::Horizontal, tx));
     frames(&mut rt);
     click(&mut rt, "slot-picker:1");
+    let panel = rt.state.panel.as_ref().unwrap();
+    assert_eq!(panel.anchor_to.as_deref(), Some("slot-picker:1"));
+    let entries = rt.state.entries();
+    let selected = &entries[panel.selected];
+    assert!(selected.current);
+    assert_eq!(
+        (selected.label.as_str(), selected.detail.as_str()),
+        ("Tab 1", "Current")
+    );
+    for _ in 0..15 {
+        frames(&mut rt);
+    }
+    let [x, y, w, h] = rect(&rt, "menu-surface");
+    let [px, py, pw, ph] = rect(&rt, "slot-picker:1");
+    assert_eq!(w, 360.);
+    assert!((x - (px + pw - w).clamp(8., 640. - w - 8.)).abs() < 0.5);
+    assert!((y - (py + ph + crate::app::popups::CONTROL_GAP)).abs() < 0.5);
+    assert!(y + h <= 480. - 8.);
+    let picker = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some("slot-picker:1"))
+        .unwrap();
+    assert_eq!(
+        picker.border_color,
+        Some(crate::app::theme::rgb(rt.state.chrome.palette.accent))
+    );
     let row = rt
         .state
         .entries()
@@ -204,6 +231,146 @@ fn collision_and_edge_focus_only_move_the_local_slot() {
     assert!(rx[1].try_iter().any(|cmd| matches!(cmd,
         HostCommand::Request { method, payload } if method == "session.focus_block"
             && payload["session_id"] == "s1")));
+}
+
+#[test]
+fn picker_enter_tracks_its_current_visit_across_reorder_and_removal() {
+    for remove in [false, true] {
+        let (mut rt, _rx) = fixture();
+        rt.update(|s, tx| {
+            s.hosts[1].model.views.insert(
+                "s1".into(),
+                super::workspaces_tests::view_of(&["w", "next"], 1),
+            );
+            s.split_workspace(SplitAxis::Horizontal, tx);
+        });
+        frames(&mut rt);
+        click(&mut rt, "slot-picker:1");
+        let saved = rt.state.panel.as_ref().unwrap().row.clone().unwrap();
+        assert_eq!(saved.0, 1);
+        rt.update(|s, _| {
+            let windows = &mut s.hosts[1].model.views.get_mut("s1").unwrap().windows;
+            if remove {
+                windows.remove(0);
+            } else {
+                windows.reverse();
+            }
+            s.restore_row_selection();
+        });
+        frames(&mut rt);
+        let entries = rt.state.entries();
+        assert_eq!(rt.state.highlighted_row(&entries), (!remove).then_some(2));
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.panel.is_some(), remove);
+        assert_eq!(rt.state.slots.focused, SlotId(1));
+        assert_eq!(
+            rt.state.slots.get(SlotId(1)).unwrap().window.as_deref(),
+            Some("w")
+        );
+    }
+}
+
+#[test]
+fn background_slot_menu_swaps_the_invoking_slot_with_the_keyboard_slot() {
+    let (mut rt, rx) = fixture_at(true, (1440., 800.));
+    rt.update(|s, tx| {
+        s.split_workspace(SplitAxis::Horizontal, tx);
+        super::workspaces_tests::add_session(s, 1, "third");
+        s.split_workspace(SplitAxis::Vertical, tx);
+        s.focus_slot(SlotId(0), tx);
+    });
+    frames(&mut rt);
+    let (a, b, c) = (
+        rect(&rt, "slot:0"),
+        rect(&rt, "slot:1"),
+        rect(&rt, "slot:2"),
+    );
+    assert!(b[0] > a[0] && c[1] > b[1] && b[0] == c[0]);
+    for r in &rx {
+        r.try_iter().count();
+    }
+    secondary_click(&mut rt, "slot-picker:2");
+    assert_eq!(rt.state.slots.focused, SlotId(0));
+    assert_eq!(rt.state.active, 0);
+    choose(&mut rt, "Swap with focused slot");
+    assert_eq!(rt.state.slots.focused, SlotId(0));
+    assert_eq!(rt.state.active, 0);
+    assert_eq!(rect(&rt, "slot:0"), c);
+    assert_eq!(rect(&rt, "slot:1"), b);
+    assert_eq!(rect(&rt, "slot:2"), a);
+    assert!(rx.iter().all(|r| !r.try_iter().any(|c| matches!(
+        c,
+        HostCommand::Navigate { .. }
+            | HostCommand::Request { .. }
+            | HostCommand::NewTerminal { .. }
+    ))));
+    secondary_click(&mut rt, "slot-picker:1");
+    assert_eq!(rt.state.slots.focused, SlotId(0));
+    choose(&mut rt, "Split pane right");
+    assert!(rx[1].try_iter().any(|c| matches!(c, HostCommand::NewTerminal { method, payload, .. } if method == "session.new_split" && payload["session_id"] == "s1")));
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn new_tab_has_no_press_target_without_a_connected_session_in_either_bar() {
+    for unified in [false, true] {
+        let (mut rt, rx) = fixture();
+        rt.update(|s, _| s.unified_title = unified);
+        frames(&mut rt);
+        let button = |rt: &Runtime<Workspace>| {
+            rt.elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some("new-tab"))
+                .unwrap()
+        };
+        let active = button(&rt);
+        assert!(!active.disabled);
+        // The selected session still exists in the cache while disconnected.
+        rt.update(|s, _| s.hosts[0].model.connected = false);
+        for _ in 0..15 {
+            frames(&mut rt);
+        }
+        let disabled = button(&rt);
+        assert!(disabled.disabled && !disabled.focusable);
+        assert_eq!(disabled.rect[2..], active.rect[2..]);
+        assert_eq!(disabled.opacity, 0.35);
+        click(&mut rt, "new-tab");
+        assert!(!rx[0].try_iter().any(|cmd| matches!(cmd,
+            HostCommand::Request { method, .. } | HostCommand::NewTerminal { method, .. }
+            if method == "session.new_window"
+        )));
+        rt.update(|s, tx| {
+            s.hosts[0].model.connected = true;
+            s.new_workspace(tx);
+        });
+        frames(&mut rt);
+        assert!(button(&rt).disabled);
+    }
+}
+
+#[test]
+fn add_to_workspace_uses_the_calling_menu_position_or_centres_without_one() {
+    let (mut rt, _rx) = fixture_at(true, (1024., 700.));
+    let visit = Visit {
+        host: rt.state.hosts[0].id,
+        session: "s0".into(),
+        window: Some("w".into()),
+    };
+    rt.update(|s, _| s.open_add_to_workspace(visit.clone()));
+    for _ in 0..15 {
+        frames(&mut rt);
+    }
+    let [x, _, width, _] = rect(&rt, "menu-surface");
+    assert!((2. * x + width - 1024.).abs() < 0.5);
+    rt.update(|s, _| {
+        s.panel.as_mut().unwrap().anchor = Some((35., 90.));
+        s.open_add_to_workspace(visit);
+    });
+    for _ in 0..15 {
+        frames(&mut rt);
+    }
+    let [x, y, ..] = rect(&rt, "menu-surface");
+    assert_eq!((x, y), (35., 90.));
 }
 
 #[test]
@@ -1289,7 +1456,7 @@ fn split_workspace_splits_then_opens_the_layout_menu() {
             ("Split right", true),
             ("Split down", true),
             ("Swap slots", true),
-            ("Equalize 50/50", true),
+            ("Equalize splits", true),
             ("Rename workspace…", true),
             ("Leave workspace", true),
             ("Close active slot", true),
@@ -1300,9 +1467,10 @@ fn split_workspace_splits_then_opens_the_layout_menu() {
     let entries = rt.state.entries();
     assert_eq!(
         entries.iter().map(|e| e.section).collect::<Vec<_>>(),
-        [0, 0, 1, 1, 2, 2, 3, 3]
+        [0, 0, 1, 1, 2, 2, 2, 3]
     );
     assert!(entries.last().unwrap().danger);
+    assert_eq!(entries.iter().filter(|entry| entry.danger).count(), 1);
     press(&mut rt, Key::Escape);
     assert_eq!(rt.state.slot_dividers()[0].axis, SplitAxis::Horizontal);
     assert_eq!(
@@ -1316,7 +1484,7 @@ fn split_workspace_splits_then_opens_the_layout_menu() {
         s.slots.tree.set_ratio(1, 0.3);
         s.place_slots();
     });
-    choose(&mut rt, "Equalize 50/50");
+    choose(&mut rt, "Equalize splits");
     assert_eq!(ratio(&rt), 0.5);
 
     let (left, right) = (rect(&rt, "slot:0")[0], rect(&rt, "slot:1")[0]);
@@ -1470,8 +1638,12 @@ fn slot_cards_swap_close_and_equalize_on_a_divider_double_click() {
     assert_eq!(rect(&rt, "slot-outline:1"), rect(&rt, "slot:1"));
 
     let (a, b) = (rect(&rt, "slot:0"), rect(&rt, "slot:1"));
-    click(&mut rt, "slot-more:1");
-    choose(&mut rt, "Swap slots");
+    let [x, y, ..] = rect(&rt, "slot-header:0");
+    rt.pointer_move(x + 12., y + 12.);
+    frames(&mut rt);
+    click(&mut rt, "slot-more:0");
+    assert_eq!(rt.state.slots.focused, SlotId(1));
+    choose(&mut rt, "Swap with focused slot");
     assert_eq!(rect(&rt, "slot:0"), b);
     assert_eq!(rect(&rt, "slot:1"), a);
     assert_eq!(rt.state.slots.focused, SlotId(1));
@@ -2363,11 +2535,36 @@ fn only_the_changed_slot_reveals_its_tab_after_resize_or_reorder() {
     });
     settle(&mut rt);
     in_view(&rt);
+    for change in ["numbers", "icons", "binding"] {
+        rt.update(|_, tx| tx.scroll_to_x("slot-tabs:0", 0.));
+        settle(&mut rt);
+        assert_eq!(rt.state.slots.get(SlotId(0)).unwrap().rail.pos.get()[0], 0.);
+        let viewport = rect(&rt, "slot-tabs:0")[2];
+        let sibling = offset(&rt);
+        rt.update(|s, tx| match change {
+            "numbers" => s.settings.interface.tab_numbers = true,
+            "icons" => s.settings.interface.tab_icon_count = 0,
+            _ => {
+                let view = s.hosts[0].model.views["s0"].clone();
+                let mut next = session("t0");
+                next.label = s.hosts[0].model.sessions[0].label.clone();
+                s.hosts[0].model.sessions.push(next);
+                s.hosts[0].model.views.insert("t0".into(), view);
+                s.choose_slot(SlotId(0), visit(s, 0, "t0", Some("last")), tx);
+            }
+        });
+        settle(&mut rt);
+        assert_eq!(rect(&rt, "slot-tabs:0")[2], viewport, "{change}");
+        in_view(&rt);
+        if change == "binding" {
+            assert_eq!(offset(&rt), sibling);
+        }
+    }
     rt.update(|s, _| {
         s.hosts[0]
             .model
             .views
-            .get_mut("s0")
+            .get_mut("t0")
             .unwrap()
             .windows
             .rotate_right(1)
@@ -2418,6 +2615,7 @@ fn focus_moves_between_slot_and_pane_without_moving_the_grid() {
     let actions = menu(&rt);
     assert!(actions.contains(&("Split pane right".to_owned(), true)));
     assert!(actions.contains(&("New tab".to_owned(), true)));
+    assert!(actions.contains(&("Equalize".to_owned(), true)));
     rt.update(|s, _| s.hosts[1].model.connection_epoch += 1);
     frames(&mut rt);
     let actions = menu(&rt);
@@ -2498,9 +2696,153 @@ fn six_tiled_grids_share_just_the_slot_gaps_and_user_padding() {
             if compact { 26. } else { 28. }
         );
         assert_eq!(focus_perimeters(&rt), ["pane-outline:top"]);
+        rt.update(|s, _| {
+            let focused = s.active;
+            let window = &mut s.hosts[focused].model.views.get_mut("s").unwrap().windows[0];
+            window.zoomed_block_id = Some("top".into());
+            window.tiled_zoomed_block_id = Some("top".into());
+            assert_eq!(rex_rune::layout::placements(window, None).0.len(), 1);
+        });
+        frames(&mut rt);
+        assert_eq!(
+            focus_perimeters(&rt),
+            ["pane-outline:top"],
+            "zoom at {size:?}"
+        );
         rt.update(|s, _| s.window_focused = false);
         frames(&mut rt);
         assert!(focus_perimeters(&rt).is_empty());
         std::fs::remove_file(&rt.state.settings_path).ok();
+    }
+}
+
+#[test]
+fn four_slots_keep_their_controls_beside_a_wide_sidebar_at_minimum_size() {
+    let (mut ws, _rx) = two_hosts(true, (640., 480.));
+    ws.sidebar.set_open(true);
+    ws.sidebar.drag_to(360.);
+    for index in 0..2 {
+        ws.hosts[index].model.views.insert(
+            format!("s{index}"),
+            super::workspaces_tests::view_of(&["w", "another"], index),
+        );
+    }
+    let mut rt = runtime_at(ws, (640., 480.));
+    rt.update(|s, tx| {
+        for _ in 0..3 {
+            s.split_workspace(SplitAxis::Horizontal, tx);
+        }
+    });
+    for _ in 0..12 {
+        frames(&mut rt);
+    }
+    assert_eq!(rt.state.slots.leaves.len(), 4);
+    for slot in 0..4 {
+        let [start, top, width, _] = rect(&rt, &format!("slot-header:{slot}"));
+        assert!(width < slots::FLOOR, "expected a narrow slot, got {width}");
+        rt.pointer_move(start + 7., top + 12.);
+        frames(&mut rt);
+        let mut end = start;
+        for part in ["picker", "tabs", "more", "close"] {
+            let [x, _, w, _] = rect(&rt, &format!("slot-{part}:{slot}"));
+            assert!(
+                w >= 14. && x >= end - 0.5 && x + w <= start + width + 0.5,
+                "slot {slot} {part} [{x}, {}] in [{start}, {}]",
+                x + w,
+                start + width
+            );
+            end = x + w;
+        }
+    }
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn slot_marks_and_fill_are_local_to_the_host_with_that_window_id() {
+    use rex_rune::connection::activity::TerminalProgress;
+    let (mut rt, rx) = fixture_at(true, (1440., 800.));
+    rt.update(|s, tx| {
+        s.split_workspace(SplitAxis::Horizontal, tx);
+        s.settings.interface.tabs_fill_available_space = true;
+        s.settings.interface.tab_numbers = true;
+        s.hosts[0]
+            .model
+            .progress
+            .insert("block:shared".into(), TerminalProgress::Set(Some(40)));
+        s.unseen_bells.insert((s.hosts[1].id, "w".to_owned()));
+    });
+    frames(&mut rt);
+    let word = |rt: &Runtime<Workspace>, slot| {
+        let key = format!("slot-tab-word:{slot}:w");
+        rt.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some(&key))
+            .and_then(|e| e.text)
+    };
+    for slot in 0..2 {
+        assert!(has(&rt, &format!("slot-tab-number:{slot}:w")));
+        assert!(has(&rt, &format!("slot-tab-icon:{slot}:w")));
+        let width = rect(&rt, &format!("slot-tabs:{slot}"))[2];
+        assert!((rect(&rt, &format!("slot-tab:{slot}:w"))[2] - width).abs() < 1.);
+    }
+    assert!(has(&rt, "slot-tab-progress:0:w") && !has(&rt, "slot-tab-progress:1:w"));
+    assert_eq!(word(&rt, 1).as_deref(), Some("Bell"));
+    rt.update(|s, _| {
+        s.unseen_bells.clear();
+        s.unseen_done.insert((s.hosts[1].id, "w".to_owned()));
+    });
+    frames(&mut rt);
+    assert_eq!(word(&rt, 1).as_deref(), Some("Done"));
+    for r in &rx {
+        r.try_iter().count();
+    }
+    rt.update(|s, _| {
+        let tab = s.tab_target(1, "s1", "w").unwrap();
+        s.set_tab_muted(&tab, true);
+    });
+    frames(&mut rt);
+    assert!(has(&rt, "slot-tab-muted:1:w") && !has(&rt, "slot-tab-muted:0:w"));
+    assert_eq!(word(&rt, 1), None);
+    assert!(has(&rt, "slot-tab-progress:0:w"));
+    assert!(rx.iter().all(|r| r.is_empty()));
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn narrow_lone_tab_keeps_its_name_and_activity_word_inside_the_visible_rail() {
+    for fill in [false, true] {
+        let (mut rt, _rx) = fixture();
+        rt.update(|s, tx| {
+            s.settings.interface.tabs_fill_available_space = fill;
+            s.settings.interface.tab_numbers = true;
+            s.hosts[1].model.views.get_mut("s1").unwrap().windows[0].label =
+                Some("Long-running application".into());
+            s.split_workspace(SplitAxis::Horizontal, tx);
+            s.unseen_bells.insert((s.hosts[1].id, "w".into()));
+            let available = s.slot_bounds()[2] - slots::GAP;
+            s.slots.tree.set_ratio(1, 1. - 200. / available);
+            s.place_slots();
+        });
+        for _ in 0..12 {
+            frames(&mut rt);
+        }
+        let [start, _, width, _] = rect(&rt, "slot-tabs:1");
+        assert!((40.0..80.).contains(&width), "rail {width}");
+        assert!(rect(&rt, "slot-tab:1:w")[2] <= width + 0.5);
+        for key in ["slot-tab-name:1:w", "slot-tab-word:1:w"] {
+            let e = rt
+                .elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+                .unwrap();
+            assert!(
+                e.visible[2] > 8.
+                    && e.rect[0] >= start - 0.5
+                    && e.rect[0] + e.rect[2] <= start + width + 0.5,
+                "{key} {:?} visible {:?} in {start} + {width}",
+                e.rect,
+                e.visible
+            );
+        }
     }
 }
