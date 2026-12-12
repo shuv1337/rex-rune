@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- **Rune `b3adba15`** advances the toolkit by 81 commits from `541435f0`. Rune can skip unchanged desktop frames, redraw smaller regions around effects and release stale GPU caches during use ([#6472](https://github.com/anomalyco/rune/pull/6472), [#6502](https://github.com/anomalyco/rune/pull/6502), [#6514](https://github.com/anomalyco/rune/pull/6514), [#6594](https://github.com/anomalyco/rune/pull/6594)). On macOS it flushes the first frame sooner and hides windows before the app's final quit callback ([#6579](https://github.com/anomalyco/rune/pull/6579), [#6596](https://github.com/anomalyco/rune/pull/6596)). Rex keeps its five Rune patches and the [#271](https://github.com/shuv1337/rex-rune/issues/271) fix for scrolled-in AT-SPI rows.
+
 ## 0.19.0 - 2026-12-12
 
 Group tabs by state and find terminals across connected machines, including unnamed tabs (#276, #342, #343, #347). Switch back to a session already open on another host without the 150 ms pause (#345, #349). You can also turn on terminal ligatures at zero character spacing (#328, #335) and hide toolbar buttons to make room for tabs (#323, #332). With toolbar buttons hidden, the experimental Split workspace button keeps its divider beside right-side window buttons (#333, #334). This release keeps CJK and fallback glyphs centred at non-zero Character spacing (#337, #344), marks the host filter in Commands with a chevron (#348), and advances Rune from `9917f7d5` to `541435f0` (#331, #336, #346).

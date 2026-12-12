@@ -1,7 +1,7 @@
 # Vendored Rune
 
 `crates/rune` is [anomalyco/rune](https://github.com/anomalyco/rune) at
-`541435f0e3b1aa79294d05b2bdcc4cd2ba542bbf` (MIT, see `LICENSE`). Its `Cargo.toml`
+`b3adba15d0eb32dd64ba5c50f0e19fefbb53b4d7` (MIT, see `LICENSE`). Its `Cargo.toml`
 expands inherited package fields and dependencies, pins internal dependencies
 to that revision, and drops the standalone crate's workspace lint reference.
 The other Rune crates and four of upstream's five registry patches (`winit`,
@@ -15,8 +15,10 @@ in Rune's git source (see #271 below).
 
 Rex Rune enables `accessibility`, `dbus`, `metal-backend`, `svg`, `tooling` and
 `x11`. It leaves Hunspell, Rune's default embedded fonts and `pdf-preview` off.
-`541435f0` keeps the same default list. Its new `exr` and `heif` decoders
-are opt-in and stay off in Rex.
+`b3adba15` keeps the same defaults as `541435f0`. The opt-in `exr` and `heif`
+decoders stay off. Rune's workspace now requires `libc` 0.2.190 or later
+([#6552](https://github.com/anomalyco/rune/pull/6552)). Both inherited
+entries use that floor and Rex already locks 0.2.191.
 Since [#6053](https://github.com/anomalyco/rune/pull/6053), `rune-media` is
 optional. Rex drops `ogg-audio`, which previously pulled in `macos-media`
 and its AVFoundation and CoreMedia playback/recording links. Rex uses no
@@ -81,8 +83,9 @@ code. `rune-present` has no build script, and `rune-transfer`'s build script
 only emits `x11` / `wayland_only` cfg flags (no asset staging); neither needs a
 new system library. Since [#5485](https://github.com/anomalyco/rune/pull/5485),
 `rune-kit` re-exports `rune-kit-core` with `studio` enabled, while the OpenCode
-theme depends on `rune-kit-core` directly. Rex keeps using the facade and the
-same `Kit` type and components. Since
+theme depends on `rune-kit-core` directly. The facade still enables the whole
+`studio` bundle after [#6496](https://github.com/anomalyco/rune/pull/6496)
+split it into per-widget features. Since
 [#5513](https://github.com/anomalyco/rune/pull/5513), Rune enables wgpu's GLES
 backend on Linux and can try hardware OpenGL/GLES when hardware Vulkan is
 unavailable. Vulkan stays first and EGL is loaded lazily; the existing
@@ -97,6 +100,14 @@ three after checking the run's advance. Run both
 `real_ligature_font_shapes_at_exact_cell_advances` and
 `ligatures_draw_in_the_pane_and_settings` with JetBrains Mono on a bump:
 the latter compares the pixels before and after switching back off.
+
+On macOS, [#6579](https://github.com/anomalyco/rune/pull/6579) and
+[#6596](https://github.com/anomalyco/rune/pull/6596) promote eligible foreground
+bundle launches at event-loop startup and flush the first frame before
+finishing deferred setup. Rex leaves the earlier `promote_launch_qos` call
+and `fast_exit_hide_after_last` opt-in unused. Rune still hides windows before
+`src/app/exit.rs` stops the workers and hands a restart to `exec`. A successful
+`exec` never returns to Rune to hide them later.
 
 To refresh the copy: replace `crates/rune` with upstream's at the new revision,
 expand `workspace = true` in its `Cargo.toml` from upstream's workspace table,
@@ -141,7 +152,7 @@ missing in AccessKit's AT-SPI adapter, which re-filters only the nodes an
 update changed, while `common_filter` keeps a clipping node's child only when
 it is inside (or next to a visible sibling inside) the node's bounding box:
 rows a scroll brought in were listed as children but never registered on
-D-Bus. Rune's adapter at `541435f0` is unchanged from `9eb34a72`. All five
+D-Bus. Rune's adapter at `b3adba15` is unchanged from `541435f0`. All five
 regressions still fail against upstream with only the test hunks and the
 `collect::<Vec<_>>()` annotation needed by the upstream spelling test.
 Rex carries the same fix.
@@ -151,7 +162,7 @@ Rex carries the same fix.
 - **Newly scrolled-in rows on AT-SPI (#271), outside this crate:** this
   crate is unchanged for it; the fix is in
   [`vendor/rune-accesskit-atspi-common`](../rune-accesskit-atspi-common/REX-RUNE.md),
-  Rune's internal adapter at `541435f0` plus a re-filter of a clipping node's
+  Rune's internal adapter at `b3adba15` plus a re-filter of a clipping node's
   children when its bounds or transform change. The root `Cargo.toml` patches
   the adapter in Rune's git source, so a Rune bump
   re-makes that copy from the new revision (or drops it once Rune's own copy

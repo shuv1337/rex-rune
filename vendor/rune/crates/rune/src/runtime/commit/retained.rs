@@ -82,6 +82,7 @@ impl Measurement<'_> {
             }
         }
 
+        let capture_loc = self.panic.enabled() && self.panic.capture_location();
         let emptied = self.panic.enabled().then(|| self.memo.emptied());
         let memo_guard = crate::memo::enter_retained(
             std::mem::take(self.memo),
@@ -100,6 +101,7 @@ impl Measurement<'_> {
             self.layout_seen.clone(),
         );
         let view_time = crate::frame::profile::Scope::new(crate::frame::profile::Phase::View);
+        let base_a11y_active = self.a11y_active;
         let base_zoom = self.zoom;
         let base_reduced_motion = self.reduced_motion;
         let base_time_scale = self.time_scale;
@@ -109,6 +111,7 @@ impl Measurement<'_> {
         let template_cx = self.fresh_cx();
         let state = self.app.states_ref();
         let mut fallback: Option<RetainedFallbackReason> = None;
+        let mut extra_a11y_read = false;
         let mut extra_caret_read = false;
         let mut extra_window_size_read = false;
         let mut extra_edr_read = false;
@@ -121,10 +124,13 @@ impl Measurement<'_> {
 
         self.key_diagnostics.begin_commit();
         let key_diagnostics = &mut *self.key_diagnostics;
+        let active_plan_idx = std::cell::Cell::new(None::<usize>);
         let mut run_builders = || {
             crate::text::lend(&mut *text, || {
-                for plan in &mut plans {
+                for (plan_idx, plan) in plans.iter_mut().enumerate() {
+                    active_plan_idx.set(Some(plan_idx));
                     let mut sub_cx = template_cx.clone();
+                    sub_cx.a11y_active = base_a11y_active;
                     sub_cx.zoom = base_zoom;
                     sub_cx.reduced_motion = base_reduced_motion;
                     sub_cx.time_scale = base_time_scale;
@@ -148,7 +154,6 @@ impl Measurement<'_> {
                         || child_cx.defaults != base_defaults
                         || child_cx.titlebar != base_titlebar
                         || child_cx.caption_color.is_some()
-                        || child_cx.a11y_read.get()
                         || child_cx.wm_state_read.get()
                         || child_cx.primary_pointer_read.get()
                         || child_cx.app_drag_read.get() != 0
@@ -160,6 +165,7 @@ impl Measurement<'_> {
                         fallback = Some(reason);
                         break;
                     }
+                    extra_a11y_read |= child_cx.a11y_read.get();
                     extra_caret_read |= child_cx.caret_read.get();
                     extra_window_size_read |= child_cx.window_size_read.get();
                     extra_edr_read |= child_cx.edr_headroom_read.get();
@@ -192,11 +198,13 @@ impl Measurement<'_> {
         };
 
         if let Some(emptied) = emptied {
+            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(capture_loc);
             if let Err(payload) =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_builders))
             {
                 drop((memo_guard, view_time));
-                self.note_remount_panic(emptied, payload);
+                let el_ctx = active_plan_idx.get().and_then(|idx| plans.get(idx)).map(|p| p.path.as_str().to_owned());
+                self.note_remount_panic(emptied, el_ctx.as_deref(), payload);
                 self.retained
                     .note_fallback(RetainedFallbackReason::BuilderPanicked);
                 return SpliceOutcome::Fallback;
@@ -329,6 +337,7 @@ impl Measurement<'_> {
                     committed: &empty_committed,
                     committed_lists: &empty_committed,
                     committed_siblings: None,
+                    parked: None,
                     retained: None,
                     pending,
                     reused,
@@ -524,6 +533,11 @@ impl Measurement<'_> {
             return SpliceOutcome::Fallback;
         }
 
+        if let Some(read) = &mut self.a11y_view
+            && (read.is_some() || extra_a11y_read)
+        {
+            **read = Some(base_a11y_active);
+        }
         #[cfg(test)]
         {
             self.retained.last_splice_order = built_order;

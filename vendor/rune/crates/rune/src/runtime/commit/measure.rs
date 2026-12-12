@@ -285,14 +285,14 @@ impl Measurement<'_> {
         self.key_diagnostics.begin_commit();
         let duplicates = crate::input::key_diagnostics::repair(&mut root);
         self.key_diagnostics.record_duplicates(duplicates);
-        self.expand_retained(&mut root, cx);
+        self.expand_retained(&mut root, cx, true);
         // Index-built rows build here, so memos inside them share the view's cache. A window that
         // fits its content lays its root out at its natural height, which nothing bounds.
         let bound_w = if self.content_sizing.fits_width() { f32::INFINITY } else { self.viewport.0 };
         let bound = if self.content_sizing.fits_height() { f32::INFINITY } else { self.viewport.1 };
         self.window_tree(&mut root, "", 0, None, tx, force_all, (bound_w, bound), false, false, false, false, false, None, false, keep_windows, false);
-        // Expand any retained regions constructed lazily inside virtual rows (`O(1)` no-op otherwise).
-        self.expand_retained(&mut root, cx);
+        // Expand any retained regions mounted inside virtual rows or eager virtualized lists (`O(1)` no-op otherwise).
+        self.expand_retained(&mut root, cx, false);
         portal::relocate_portals(self, &mut root, cx, tx, force_all, (bound_w, bound), keep_windows, portal_marks);
         root
     }
@@ -324,10 +324,17 @@ impl Measurement<'_> {
     }
 
     /// Cleans up partial virtual remount state after a row builder panicked during remount.
-    pub(super) fn note_remount_panic(&mut self, emptied: crate::memo::MemoCache, payload: Box<dyn std::any::Any + Send>) {
+    pub(super) fn note_remount_panic(
+        &mut self,
+        emptied: crate::memo::MemoCache,
+        element_context: Option<&str>,
+        payload: Box<dyn std::any::Any + Send>,
+    ) {
         *self.memo = emptied;
         self.abandon_build_staging();
-        self.panic.note_view_panic(panic_recovery::panic_message(&*payload), self.clock);
+        let location = panic_recovery::take_captured_location(self.panic.enabled() && self.panic.capture_location());
+        let context = panic_recovery::format_panic_context(self.window_key.as_deref(), element_context);
+        self.panic.note_view_panic(panic_recovery::panic_message(&*payload), location, context, self.clock);
     }
 
     /// Drops what a pass staged for memo-kept windows and culled rows before it measures again:
@@ -376,15 +383,27 @@ impl Measurement<'_> {
         fresh_cx: impl Fn(&Self) -> cx::CxCore,
         run: impl FnOnce(&mut Self, &mut TextSystem) -> (El, cx::CxCore),
     ) -> (El, cx::CxCore, crate::memo::Guard) {
+        let loc_guard = panic_recovery::LocationScopeGuard::enter(
+            self.panic.enabled() && self.panic.capture_location(),
+        );
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut *self, &mut *text))) {
             Ok((root, cx)) => {
+                drop(loc_guard);
                 self.panic.note_healthy_build(self.clock);
                 (root, cx, memo)
             }
             Err(payload) => {
+                let location = panic_recovery::take_captured_location(self.panic.enabled() && self.panic.capture_location());
+                drop(loc_guard);
                 drop(memo);
                 self.abandon_build_staging();
-                let report = self.panic.note_view_panic(panic_recovery::panic_message(&*payload), self.clock);
+                let context = panic_recovery::format_panic_context(self.window_key.as_deref(), None);
+                let report = self.panic.note_view_panic(
+                    panic_recovery::panic_message(&*payload),
+                    location,
+                    context,
+                    self.clock,
+                );
                 self.build_fallback_view(&report, text, tx, force_all, keep_windows, fallback_cache, fresh_cx)
             }
         }
@@ -644,6 +663,7 @@ impl Measurement<'_> {
                     committed: &self.memo.flattened,
                     committed_lists: &self.memo.flattened_lists,
                     committed_siblings: Some(&self.memo.flattened_siblings),
+                    parked: Some((&self.memo.parked, self.text_epoch)),
                     retained: Some(&*self.retained),
                     pending,
                     reused,
@@ -686,7 +706,10 @@ impl Measurement<'_> {
                     n.set_virtual_mount(quiet);
                 }
             }
-            if self.committing { release_kept_layouts(self.nodes, &mut nodes, &taffy, text, &reused, self.released_layouts); }
+            if self.committing {
+                memo_reuse::stage_unmounted_for_park(self.memo, self.nodes, self.tables, &taffy, &pending, self.text_epoch, self.commits);
+                release_kept_layouts(self.nodes, &mut nodes, &taffy, text, &reused, self.released_layouts);
+            }
             taffy.finish_flatten();
             let (taffy, nodes, above_fit_styles) = self.solve(text, taffy, root_id, nodes, &reused);
             break ViewMeasured { layout: taffy, nodes, pending, reused, above_fit_styles, root_authored_height };

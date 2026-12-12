@@ -3,16 +3,25 @@
 
 use std::sync::Arc;
 
-use winit::event::{ElementState, TouchPhase, WindowEvent};
+use winit::event::{ElementState, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::window::Window;
 
-use super::{performance_now, sync_key, sync_secondary, sync_wheel};
+use super::{performance_now, sync_key, sync_secondary, sync_tab_exit, sync_wheel};
 use crate::platform::web::{Running, pointer_telemetry};
 use crate::platform::web_math;
 
 impl Running {
     pub(in crate::platform::web) fn window_input(&mut self, event: &WindowEvent, window: &Arc<Window>) -> bool {
-        if let Some(redraw) = self.in_canvas_window_input(event, window) { return self.frame_touch.mark_full_if(redraw); }
+        let wheel_meta = match event {
+            WindowEvent::MouseWheel { delta: MouseScrollDelta::PixelDelta(pos), .. } => {
+                let scale = window.scale_factor();
+                (scale.is_finite() && scale > 0.0)
+                    .then(|| super::take_web_wheel_meta(&self.input.handle, pos.x / scale, pos.y / scale))
+                    .flatten()
+            }
+            _ => None,
+        };
+        if let Some(redraw) = self.in_canvas_window_input(event, window, wheel_meta) { return self.frame_touch.mark_full_if(redraw); }
         let scale = window.scale_factor() as f32;
         let mut activate = crate::input::host_events::WebActivate::Never;
         let (mut immediate, mut is_key_down, mut touch_scroll_only) = (false, false, false);
@@ -97,11 +106,12 @@ impl Running {
                 // desktop mouse wheels so WheelLock uses its idle timeout.
                 let points = self.app.rt().wheel_line().unwrap_or(crate::runtime::LINE_POINTS);
                 let (phase, cancelled) = crate::input::host_events::gesture_step(*phase);
-                let input = crate::input::host_events::web_mouse_wheel_input_with_cancel(
+                let input = crate::input::host_events::web_mouse_wheel_input_with_meta(
                     *delta, phase, cancelled, scale,
                     crate::window::map_mods(self.input.mods),
                     self.input.is_mac,
                     points,
+                    wheel_meta,
                 );
                 let (redraw, wheel_used) = crate::input::host_events::web_wheel(self.app.rt_mut(), input, self.input.document, self.input.fit_height);
                 if let Some(used) = wheel_used { sync_wheel(&self.input.handle, used); }
@@ -121,7 +131,11 @@ impl Running {
                 // derives `Tx::key_base` from `KeyboardEvent.key` when unmodified (or for shifted
                 // letters) while physical US positions arrive in `physical_key`.
                 is_key_down = event.state == ElementState::Pressed;
-                if is_key_down { self.app.rt_mut().take_key_consumed(); }
+                if is_key_down {
+                    let rt = self.app.rt_mut();
+                    rt.take_key_consumed();
+                    rt.take_tab_exit();
+                }
                 if !self.app.keyboard(event, self.input.mods) {
                     if is_key_down { sync_key(&self.input.handle, false); }
                     return false;
@@ -169,7 +183,13 @@ impl Running {
         // commit before the DOM handler returns (clipboard, links and keyboard focus).
         if immediate {
             self.app.frame(0.0);
-            if is_key_down { sync_key(&self.input.handle, self.app.rt_mut().take_key_consumed()); }
+            if is_key_down {
+                let rt = self.app.rt_mut();
+                sync_key(&self.input.handle, rt.take_key_consumed());
+                if rt.take_tab_exit().is_some() {
+                    sync_tab_exit(&self.input.handle);
+                }
+            }
             self.commit_requests(window);
             let focus = web_math::focus_policy::should_activate_web_for_policy(activate, self.app.rt(), self.input.preserve_host_focus);
             self.sync_input(focus);

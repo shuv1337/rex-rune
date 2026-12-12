@@ -163,6 +163,9 @@ pub(in crate::runtime) struct PaintKeep {
     pub(in crate::runtime::paint) prev_has_outlines: bool,
     /// `atlas.missed()` at `keep_open` so a capacity-missed (`Unplaced`) glyph never keeps.
     node_missed: u64,
+    /// Current node emitted non-quantized shape triangles (expanded strokes or gradient meshes)
+    /// whose `f32` vertex placement is not associative under `Instance::translate_geometry`.
+    pub(in crate::runtime::paint) node_unquantized_tri: bool,
     /// This paint's nodes: last paint's index of each, one past each subtree, whether each
     /// subtree is as it was.
     pub(in crate::runtime::paint) old: Vec<u32>,
@@ -264,6 +267,16 @@ impl PaintKeep {
     #[inline(always)]
     pub(in crate::runtime::paint) fn scan_flag(&self, i: usize, bit: u8) -> bool {
         self.scan_flags.get(i).is_some_and(|&f| f & bit != 0)
+    }
+
+    /// Returns `true` when `node_idx`'s subtree is not recorded as shift-safe (`SHIFT_VIS` cleared
+    /// or `PaintKeep` recording inactive), so retained fallback must fail closed instead of
+    /// translating previously emitted instances.
+    #[inline]
+    pub(in crate::runtime::paint) fn subtree_shift_vis_cleared(&self, node_idx: usize) -> bool {
+        !self.recording
+            || self.in_lifted
+            || self.shift.get(node_idx).is_none_or(|sr| (sr.flags & shift::SHIFT_VIS) == 0)
     }
 
 
@@ -610,20 +623,39 @@ impl RuntimeCore {
             k.open.clear();
             k.end_nodes_gen = Some(nodes_gen);
         }
-        for i in (0..n).rev() {
-            let o = k.old[i];
-            if (k.scan_flags[i] & SCAN_CLEAN) != 0 && k.prev[o as usize].end - o != k.end[i] - i as u32 {
-                k.scan_flags[i] &= !SCAN_CLEAN;
+        if same_topo && reuse_end {
+            // Under identical topology (`o == i`, `prev[i].end == end[i]`), every node that stayed
+            // `SCAN_CLEAN` after the forward loop already matched `prev[i].up == (i - p)`, so only
+            // dirty nodes need to clear their parent's `SCAN_CLEAN` bit.
+            let flags = &mut k.scan_flags;
+            let nodes = &self.tree.nodes;
+            #[cfg(debug_assertions)]
+            let (prev, end) = (&k.prev, &k.end);
+            for i in (0..n).rev() {
+                #[cfg(debug_assertions)]
+                debug_assert_eq!(prev[i].end, end[i]);
+                if (flags[i] & SCAN_CLEAN) == 0
+                    && let Some(p) = nodes[i].parent()
+                {
+                    flags[p] &= !SCAN_CLEAN;
+                }
             }
-            if let Some(p) = self.tree.nodes[i].parent() {
-                let up = (i - p) as u32;
-                let same_slot = o != NONE
-                    && k.prev[o as usize].up == up
-                    && k.old[p] != NONE
-                    && o >= up
-                    && o - up == k.old[p];
-                if (k.scan_flags[i] & SCAN_CLEAN) == 0 || !same_slot {
-                    k.scan_flags[p] &= !SCAN_CLEAN;
+        } else {
+            for i in (0..n).rev() {
+                let o = k.old[i];
+                if (k.scan_flags[i] & SCAN_CLEAN) != 0 && k.prev[o as usize].end - o != k.end[i] - i as u32 {
+                    k.scan_flags[i] &= !SCAN_CLEAN;
+                }
+                if let Some(p) = self.tree.nodes[i].parent() {
+                    let up = (i - p) as u32;
+                    let same_slot = o != NONE
+                        && k.prev[o as usize].up == up
+                        && k.old[p] != NONE
+                        && o >= up
+                        && o - up == k.old[p];
+                    if (k.scan_flags[i] & SCAN_CLEAN) == 0 || !same_slot {
+                        k.scan_flags[p] &= !SCAN_CLEAN;
+                    }
                 }
             }
         }
@@ -638,6 +670,7 @@ impl RuntimeCore {
 
     /// Opens node `i`'s record, before it paints anything.
     pub(in crate::runtime) fn keep_open(&mut self, i: usize, glyphs: usize) {
+        self.paint.keep.node_unquantized_tri = false;
         self.paint.slide_node_opens(i, self.instances.len(), self.env.scale);
         if !self.paint.keep.recording { return; }
         if self.paint.keep.has_lifted && !self.paint.keep.in_lifted && self.is_lifted_root(i) {
