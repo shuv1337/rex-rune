@@ -365,6 +365,54 @@ fn a_live_mode_leaves_exactly_one_gap_beside_the_tabs_and_drag_space() {
 }
 
 #[test]
+fn a_sidebar_title_keeps_its_activity_clear_of_live_chips() {
+    use super::key_mode_tests::{ctrl, with_download, with_modes};
+    use rex_rune::connection::activity::{ProgramState, StatusRecord};
+    use rune::PhysicalKeyCode as Code;
+
+    let (mut rt, _rx) = unified_at(&["single"], (640., 480.));
+    rt.update(|s, _| {
+        s.set_vertical_tabs(true);
+        with_modes(s, false);
+        s.hosts[0].model.activity.insert(
+            "block:a".into(),
+            [(
+                String::new(),
+                StatusRecord {
+                    state: ProgramState::Blocked,
+                    live: true,
+                    ..Default::default()
+                },
+            )]
+            .into(),
+        );
+    });
+    ctrl(&mut rt, Code::KeyL, 'l');
+    ctrl(&mut rt, Code::KeyB, 'b');
+    for download in [false, true] {
+        if download {
+            rt.update(|s, _| with_download(s));
+        }
+        settle(&mut rt);
+        assert_eq!(rect(&rt, "toggle-sidebar")[0], LIGHTS + 8.);
+        assert!(has(&rt, "pending-sequence") && !has(&rt, "tab-track"));
+        assert_eq!(has(&rt, "download-chip"), download);
+        let word = rect(&rt, "pane-word:block:a");
+        assert_eq!(
+            text_of(&rt, "pane-word:block:a").as_deref(),
+            Some("Needs input")
+        );
+        assert!(
+            word[0] + word[2] <= rect(&rt, "mode-chip")[0] - 5.5,
+            "{word:?}"
+        );
+        assert!(rect(&rt, "title-drag")[2] >= 48.);
+        let close = rect(&rt, "pane-close:block:a");
+        assert!(close[0] + close[2] <= 632.5, "{close:?}");
+    }
+}
+
+#[test]
 fn a_lone_title_tab_offers_the_same_menu_rename_and_confirmed_close() {
     use rune::PointerButton;
     let (mut rt, rx) = unified(&["single"]);

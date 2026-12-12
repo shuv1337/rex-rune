@@ -379,7 +379,7 @@ impl TabStrip {
 
 const SLOT_PAGING_WIDTH: f32 = 72.;
 
-pub(super) fn slot_tabs(s: &Workspace, cx: SlotCtx<'_>, id: SlotId) -> El {
+pub(super) fn slot_tabs(s: &Workspace, cx: SlotCtx<'_>, id: SlotId) -> (El, f32) {
     let rail = &s.slots.get(id).expect("slot header").rail;
     let key = format!("slot-tabs:{}", id.0);
     let multi = cx.model.connected
@@ -453,7 +453,7 @@ pub(super) fn slot_tabs(s: &Workspace, cx: SlotCtx<'_>, id: SlotId) -> El {
         }
         strip = strip.child(names);
     }
-    row()
+    let track = row()
         .key(format!("slot-track:{}", id.0))
         .w(0.)
         .grow(1.)
@@ -467,5 +467,6 @@ pub(super) fn slot_tabs(s: &Workspace, cx: SlotCtx<'_>, id: SlotId) -> El {
         })
         .children(arrows.then(|| arrow(false)))
         .child(s.rearrange.measure_rail(strip, Rail::Slot(id)))
-        .children(arrows.then(|| arrow(true)))
+        .children(arrows.then(|| arrow(true)));
+    (track, minimum)
 }

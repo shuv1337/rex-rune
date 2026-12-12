@@ -286,7 +286,7 @@ pub(super) fn pane_word(s: &Workspace, block: &str, size: f32) -> Option<El> {
 
 /// The word this pane's header draws beside its name, with its colour, when **Show activity in
 /// tabs** shows words at all.
-fn pane_word_of(
+pub(super) fn pane_word_of(
     s: &Workspace,
     model: &rex_rune::connection::HostModel,
     block: &str,
@@ -1504,7 +1504,16 @@ fn slot_header(s: &Workspace, cx: SlotCtx<'_>, height: f32, clear: f32) -> El {
     let p = palette();
     let surface = p.surface_header[usize::from(cx.focused)];
     let width = cx.area[2];
-    let tight = width < 220.;
+    let (tabs, tab_minimum) = super::tab_rail::slot_tabs(s, cx, id);
+    // The two actions, gaps and insets take 68 pt on the full row. The
+    // picker needs another 90 for its glyph, session, chevron and padding.
+    let reconnecting = !cx.model.connected && width >= 202.;
+    let extra = if reconnecting {
+        rune::text::measure("Reconnecting", &[], medium(11.5), None).0 + 3.
+    } else {
+        0.
+    };
+    let tight = width < 220. || width - tab_minimum - extra < 158.;
     let narrow = width < 136.;
     // A wide sidebar beside four columns can push slots below their 96 pt
     // requested floor. Keep a quarter each for picker, tab, menu and close.
@@ -1634,8 +1643,8 @@ fn slot_header(s: &Workspace, cx: SlotCtx<'_>, height: f32, clear: f32) -> El {
             }
         })
         .child(picker)
-        .child(super::tab_rail::slot_tabs(s, cx, id))
-        .children((!cx.model.connected && width >= 202.).then(|| {
+        .child(tabs)
+        .children(reconnecting.then(|| {
             text("Reconnecting")
                 .font(medium(11.5))
                 .color(rgb(p.warning_on_chip))

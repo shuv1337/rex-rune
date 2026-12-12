@@ -2976,6 +2976,7 @@ fn lone_tab_reserves_the_full_status_before_optional_glyphs_and_duplicate_names(
     use rex_rune::settings::PaneDensity;
     for (size, compact) in [
         ((640., 480.), false),
+        ((720., 480.), false),
         ((1024., 700.), true),
         ((2000., 1100.), false),
     ] {
@@ -3036,6 +3037,19 @@ fn lone_tab_reserves_the_full_status_before_optional_glyphs_and_duplicate_names(
                     .unwrap_or_else(|| panic!("missing {key}"))
             };
             let word = get("slot-tab-word:1:w");
+            let picker = get("slot-picker:1");
+            for child in elements
+                .iter()
+                .filter(|e| !e.exiting && e.path.contains("slot-picker:1"))
+            {
+                assert!(
+                    child.rect[0] + child.rect[2] <= picker.rect[0] + picker.rect[2] + 0.5,
+                    "{size:?}: {} {:?} outside {:?}",
+                    child.path,
+                    child.rect,
+                    picker.rect
+                );
+            }
             assert_eq!(word.text.as_deref(), Some("Needs input"));
             let advance =
                 rune::text::measure("Needs input", &[], crate::app::theme::medium(11.5), None).0;

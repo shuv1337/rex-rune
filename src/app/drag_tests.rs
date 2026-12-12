@@ -1789,6 +1789,83 @@ mod canvas {
     }
 
     #[test]
+    fn a_switcher_drop_above_a_slot_header_reorders_the_switcher() {
+        use super::{open_switcher, switcher_row};
+        let (mut ws, rx) = two_hosts(SIZE);
+        add_session(&mut ws, 0, "third");
+        ws.split_workspace(rex_rune::slots::SplitAxis::Vertical, &mut Tx::default());
+        let mut rt = runtime_at(ws, SIZE);
+        open_switcher(&mut rt);
+        let first = switcher_row(&rt, 0, "s0");
+        let third = switcher_row(&rt, 0, "third");
+        let dest = inside(&rt, &first, 0.5, 0.22);
+        let top = element(&rt, "slot:0").rect;
+        let bottom = element(&rt, "slot:1").rect;
+        let ratio = (dest.1 - top[1] - 14.) / (bottom[1] + bottom[3] - top[1]);
+        rt.update(|s, _| {
+            s.slots.tree.set_ratio(1, ratio);
+            s.place_slots();
+        });
+        settle(&mut rt);
+        let [x, y, w, h] = element(&rt, "slot-header:1").rect;
+        assert!(
+            (x..x + w).contains(&dest.0) && (y..y + h).contains(&dest.1),
+            "{dest:?} vs {y}"
+        );
+        lift(&mut rt, &third);
+        motion(&mut rt, dest);
+        assert!(has(&rt, "drag-insertion"));
+        up(&mut rt, dest);
+        assert!(
+            rx[0]
+                .try_iter()
+                .any(|c| matches!(c, HostCommand::LayoutDrop { .. }))
+        );
+    }
+
+    #[test]
+    fn floating_status_consumes_presses_over_a_tab() {
+        use crate::app::tests::key_mode_tests::{ctrl, with_modes};
+        use rex_rune::settings::interface::ToolbarBehavior;
+        use rune::{PhysicalKeyCode as Code, PointerButton};
+        for mode in [false, true] {
+            let (mut ws, rx) = two_hosts((640., 480.));
+            ws.settings.interface.toolbar = ToolbarBehavior::Hidden;
+            ws.sidebar.set_open(false);
+            ws.split_workspace(rex_rune::slots::SplitAxis::Horizontal, &mut Tx::default());
+            ws.slots.tree.set_ratio(1, 0.1);
+            with_modes(&mut ws, false);
+            let mut rt = runtime_at(ws, (640., 480.));
+            if mode {
+                ctrl(&mut rt, Code::KeyL, 'l');
+            } else {
+                ctrl(&mut rt, Code::KeyB, 'b');
+            }
+            settle(&mut rt);
+            let chip = if mode {
+                "mode-chip"
+            } else {
+                "pending-sequence"
+            };
+            let [x, y, w, h] = element(&rt, chip).rect;
+            let (a, b) = visible_center(&rt, "slot-tab:0:w");
+            assert!((x..x + w).contains(&a) && (y..y + h).contains(&b));
+            for button in [
+                PointerButton::Middle,
+                PointerButton::Secondary,
+                PointerButton::Primary,
+            ] {
+                rt.button_down(a, b, button);
+                rt.button_up(a, b, button);
+                settle(&mut rt);
+                assert!(rt.state.panel.is_none(), "{chip} {button:?}");
+                assert_eq!(rt.state.slots.focused, SlotId(1));
+                assert!(quiet(&rx));
+            }
+        }
+    }
+
+    #[test]
     fn a_floating_download_chip_blocks_reorder_only_inside_its_measured_bounds() {
         use crate::app::tests::{key_mode_tests::with_download, workspaces_tests::view_of};
         use rex_rune::settings::interface::ToolbarBehavior;

@@ -56,10 +56,25 @@ pub(super) fn ends_in_path(title: &str, path: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.ends_with(['/', ' ', ':']))
 }
 
+/// The name and directory can yield to a status word, but its gap and
+/// the optional program glyph still occupy space.
+pub(super) fn title_floor(s: &Workspace, merged: bool) -> f32 {
+    if merged
+        && let Some(block) = s.focused_block()
+        && let Some((word, _)) = panes::pane_word_of(s, s.model(), &block)
+    {
+        let icons = s.settings.interface.tab_icon_count.min(1);
+        return rune::text::measure(&word, &[], medium(11.5), None).0.ceil()
+            + 8.
+            + tab_icons::leading_width(usize::from(icons));
+    }
+    28.
+}
+
 /// The focused pane as the window's title: its program's glyph, its name, and the directory
 /// its program is in where the name doesn't already say. `merged` is the lone pane whose
 /// header this row is, which also shows its activity word and progress here.
-fn title(s: &Workspace, merged: bool) -> Option<El> {
+fn title(s: &Workspace, merged: bool, shortfall: f32) -> Option<El> {
     let model = s.model();
     let block = s.focused_block().filter(|_| model.window().is_some())?;
     let name = s.pane_name(&block);
@@ -76,7 +91,7 @@ fn title(s: &Workspace, merged: bool) -> Option<El> {
     let menu_id = block.clone();
     let mut t = row()
         .key("title")
-        .min_w(28.)
+        .min_w((title_floor(s, merged) - shortfall).max(28.))
         .shrink()
         .h(CONTROL)
         .gap(8.)
@@ -84,6 +99,16 @@ fn title(s: &Workspace, merged: bool) -> Option<El> {
         .on_secondary_press(move |s: &mut Workspace, p, _| {
             s.pane_menu(menu_id.clone(), Some((p.x, p.y)))
         });
+    if shortfall > 0.
+        && merged
+        && let Some(word) = panes::pane_word(s, &block, 11.5)
+    {
+        return Some(
+            t.label(name.clone())
+                .help(name)
+                .child(word.truncate().shrink()),
+        );
+    }
     t = tab_icons::append(
         t,
         "title-icon",
@@ -164,7 +189,7 @@ pub fn title_row(s: &Workspace) -> El {
         } else if s.slots.in_workspace() {
             None
         } else {
-            title(s, merged(s))
+            title(s, merged(s), budget.title_shortfall)
         })
         .children(toolbar::live_chips(s, &budget))
         // Always some window to drag, outside the tabs.
@@ -265,7 +290,7 @@ fn pane_end(s: &Workspace, bar: El, divider: bool, compact: bool) -> El {
 pub fn title_strip(s: &Workspace) -> El {
     let bar = start(s)
         .key("title-strip")
-        .children(title(s, merged(s)))
+        .children(title(s, merged(s), 0.))
         .children(toolbar::floating_status(s))
         .child(el().key("title-drag").grow(1.).min_w(48.).h_full());
     pane_end(s, bar, false, false)

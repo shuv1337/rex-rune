@@ -108,7 +108,9 @@ fn over(s: &Workspace, split: bool) -> f32 {
     let merged = unified && super::title_row::merged(s);
     let divider = merged && (buttons || split);
     let track = match item_count(s) {
-        0 if unified && !s.slots.in_workspace() && s.focused_block().is_some() => Some(28.),
+        0 if unified && !s.slots.in_workspace() && s.focused_block().is_some() => {
+            Some(super::title_row::title_floor(s, merged))
+        }
         0 => None,
         1 => Some(68.),
         // Keep a visible, clickable part of the strip between the arrows.
@@ -164,6 +166,7 @@ pub(super) struct Budget {
     prompt: f32,
     download: f32,
     pub compact_actions: bool,
+    pub title_shortfall: f32,
 }
 
 pub(super) fn shortfall(s: &Workspace) -> Budget {
@@ -193,6 +196,18 @@ pub(super) fn shortfall(s: &Workspace) -> Budget {
         download,
         prompt,
         compact_actions: left > 0.,
+        // Compact actions remove two pane buttons and the divider. Retry,
+        // when present, also moves out of the title row.
+        title_shortfall: (left
+            - 2. * super::pane_header::BUTTON
+            - 7.
+            - GAP
+            - if s.unified_title && super::title_row::has_strip(s) {
+                64. + GAP
+            } else {
+                0.
+            })
+        .max(0.),
     }
 }
 
@@ -817,6 +832,13 @@ pub fn floating_status(s: &Workspace) -> Option<El> {
             } else {
                 el().radius(8.)
                     .fill(rgb(popover()))
+                    // Status-only chips have no handler of their own. Keep
+                    // presses off the terminal or slot tab underneath.
+                    .preserve_focus_on_press(true)
+                    .tab_index(-1)
+                    .pointer_buttons([rune::PointerButton::Middle])
+                    .on_press(|_: &mut Workspace| {})
+                    .on_secondary_press(|_: &mut Workspace, _, _| {})
                     .shrink()
                     .min_w(0.)
                     .box_shadow(shadow(0., 4., 14., drop_shadow(0.45)))

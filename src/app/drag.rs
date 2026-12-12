@@ -451,6 +451,10 @@ impl Workspace {
 
     /// Reordering and transfers within the lists first; past them, the canvas.
     fn destination(&self, g: &Gesture, host: usize, point: [f32; 2]) -> Option<Cue> {
+        // The switcher is above both the toolbar and the workspace.
+        if matches!(g.item, Item::Switcher(..)) {
+            return self.rail_destination(g, host, point);
+        }
         // Neither a revealed toolbar nor floating chips may pass a drop
         // through to the slot rail or canvas beneath them.
         if self.slots.in_workspace()
