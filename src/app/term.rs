@@ -1170,24 +1170,35 @@ impl RunStyle {
 }
 
 fn glyph_run(content: String, style: RunStyle, x: f32, y: f32, wide: bool, m: &Metrics) -> El {
-    let mut font = face(m, style.bold, style.italic);
-    let mut inset = m.inset;
-    if inset != 0. && !content.is_ascii() {
+    let font = face(m, style.bold, style.italic);
+    let color = rgb(style.fg);
+    if m.inset != 0. && !content.is_ascii() {
         // Rune centres fallback glyphs within the tracked advance, but leaves
         // matching advances alone. Shape at zero spacing and centre that result
         // in the terminal's one or two columns, including under a block cursor.
-        font = font.tracking(0.);
-        if wide {
-            inset *= 2.;
+        let columns = if wide { 2. } else { 1. };
+        let inset = columns * m.inset;
+        let glyph = text(content).nowrap().font(font.tracking(0.)).color(color);
+        if !style.strike {
+            return glyph.absolute(x + inset, y);
         }
+        // The untracked glyph's advance and strike height vary by face.
+        // Strike the full cell at a shared height, including the spacing.
+        let width = columns * m.cell.0;
+        let thick = line_thickness(m.px);
+        let top = ((m.cell.1 - thick) * 0.5 * m.px).round() / m.px;
+        return el()
+            .absolute(x, y)
+            .size(width, m.cell.1)
+            .child(glyph.absolute(inset, 0.))
+            .child(el().absolute(0., top).size(width, thick).fill(color));
     }
-    let color = rgb(style.fg);
     let len = content.len();
     let mut e = text(content);
     if style.strike {
         e = e.strike(0, len, Some(color));
     }
-    e.nowrap().font(font).color(color).absolute(x + inset, y)
+    e.nowrap().font(font).color(color).absolute(x + m.inset, y)
 }
 
 /// (ASCII character, bold, italic, grid style, cell width, fonts) → advances one cell.
