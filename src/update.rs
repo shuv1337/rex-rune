@@ -812,20 +812,21 @@ fn parse_channel_marker(marker_path: &Path, os_release: Option<&str>) -> Option<
 }
 
 /// Whether the environment says this binary runs from an AppImage: the AppImage runtime sets
-/// `APPIMAGE` to the image's path and `APPDIR` to where it is mounted or extracted. Both are
-/// inherited by every program started from an AppImage, so a binary outside `APPDIR` (an
-/// install.sh or package install started from an AppImage terminal) is not counted.
+/// `APPIMAGE` to the image's path and `APPDIR` to where it is mounted or extracted, and this
+/// binary must be inside `APPDIR`. Both are inherited by every program started from an
+/// AppImage, so a binary elsewhere (an install.sh or package install started from an
+/// AppImage terminal) is not counted, and neither is a stray `APPIMAGE` alone. An extracted
+/// AppImage needs neither: it carries the `channel=appimage` marker.
 pub fn in_appimage(appimage: Option<&OsStr>, appdir: Option<&OsStr>, exe: Option<&Path>) -> bool {
-    if appimage.is_none_or(OsStr::is_empty) {
+    let (Some(_), Some(dir), Some(exe)) = (
+        appimage.filter(|image| !image.is_empty()),
+        appdir.filter(|dir| !dir.is_empty()),
+        exe,
+    ) else {
         return false;
-    }
-    match appdir.filter(|dir| !dir.is_empty()) {
-        None => true,
-        Some(dir) => exe.is_some_and(|exe| {
-            let dir = fs::canonicalize(dir).unwrap_or_else(|_| PathBuf::from(dir));
-            exe.starts_with(dir)
-        }),
-    }
+    };
+    let resolve = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    resolve(exe).starts_with(resolve(Path::new(dir)))
 }
 
 /// Whether Omarchy's own files are under `root`: the pacman hook that refuses a direct system
@@ -1993,6 +1994,8 @@ mod tests {
         let appdir = temp.path().join("mount");
         fs::create_dir_all(appdir.join("usr/bin")).unwrap();
         let inside = appdir.join("usr/bin/rex-rune");
+        // On disk, so that both sides resolve alike (macOS's /var is /private/var).
+        fs::write(&inside, b"").unwrap();
         let outside = temp.path().join("home/.local/bin/rex-rune");
         let image = OsStr::new("/home/me/Applications/rex-rune.AppImage");
         let dir = appdir.as_os_str();
@@ -2004,9 +2007,13 @@ mod tests {
         // binary started from an AppImage terminal is still an install.sh binary.
         assert!(!in_appimage(Some(image), Some(dir), Some(&outside)));
         assert!(!in_appimage(Some(image), Some(dir), None));
-        // A runtime that sets only APPIMAGE is trusted.
-        assert!(in_appimage(Some(image), None, Some(&outside)));
-        assert!(in_appimage(Some(image), Some(OsStr::new("")), None));
+        // A stray APPIMAGE without APPDIR places no binary in an AppImage.
+        assert!(!in_appimage(Some(image), None, Some(&inside)));
+        assert!(!in_appimage(
+            Some(image),
+            Some(OsStr::new("")),
+            Some(&inside)
+        ));
     }
 
     #[test]

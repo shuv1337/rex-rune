@@ -139,6 +139,8 @@ def load_packager():
     spec = importlib.util.spec_from_file_location("package_release", SCRIPTS / "package-release.py")
     packager = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(packager)
+    # Loaded from this checkout before the tests point the packager at a fixture root.
+    packager.appimage_tools()
     return packager
 
 
@@ -203,7 +205,7 @@ class PackagingTests(unittest.TestCase):
             runtime = root / "runtime"
             runtime.write_bytes(runtime_bytes)
             pinned = {arch: hashlib.sha256(runtime_bytes).hexdigest()}
-            with mock.patch.dict(packager.appimage_runtime.RUNTIME_SHA256, pinned):
+            with mock.patch.dict(packager.appimage_tools().RUNTIME_SHA256, pinned):
                 self.package(root, packager, "--appimage", "--appimage-runtime", str(runtime))
                 [appimage] = (root / "dist").glob("*.AppImage")
                 first = appimage.read_bytes()
@@ -225,9 +227,15 @@ class PackagingTests(unittest.TestCase):
             self.assertEqual(subprocess.run([extracted / "AppRun", "--version"], capture_output=True, text=True,
                                             check=True, env={**os.environ, "APPDIR": "/nonexistent"}).stdout,
                              f"rex-rune {VERSION}\n")
-            apprun = (extracted / "AppRun").read_text()
-            self.assertNotIn("LD_LIBRARY_PATH", apprun)
-            self.assertIn('"$@"', apprun)
+            self.assertNotIn("LD_LIBRARY_PATH", (extracted / "AppRun").read_text())
+            # AppRun hands every argument over unchanged, empty ones and spaces included.
+            echo = extracted / "usr/bin/rex-rune"
+            echo.unlink()
+            echo.write_text('#!/bin/sh\nfor arg in "$@"; do printf "[%s]\\n" "$arg"; done\n')
+            echo.chmod(0o755)
+            argv = ["a b", "", "it's", "$HOME", "--title=x  y", "*"]
+            self.assertEqual(subprocess.run([extracted / "AppRun", *argv], capture_output=True, text=True, check=True).stdout,
+                             "".join(f"[{arg}]\n" for arg in argv))
             launcher = (extracted / "dev.shuv.rex-rune.desktop").read_text()
             self.assertEqual(launcher, (extracted / "usr/share/applications/dev.shuv.rex-rune.desktop").read_text())
             self.assertIn("Exec=rex-rune\n", launcher)
@@ -241,7 +249,8 @@ class PackagingTests(unittest.TestCase):
             self.assertEqual(os.readlink(extracted / ".DirIcon"), "dev.shuv.rex-rune.png")
             for name in ("LICENSE", "README.md", "CHANGELOG.md", "BUILD-INFO"):
                 self.assertTrue((extracted / "usr/share/doc/rex-rune" / name).is_file(), name)
-            self.assertTrue((extracted / "usr/share/doc/rex-rune/licenses").is_dir())
+            self.assertEqual((extracted / "usr/share/doc/rex-rune/licenses/AppImage-type2-runtime-LICENSE").read_bytes(),
+                             (SCRIPTS.parent / "packaging/appimage/LICENSE-type2-runtime").read_bytes())
             self.assertEqual([p for p in extracted.rglob("*.so*")], [])
             # Nothing else: no host libraries, launchers for other formats or install scripts.
             self.assertEqual(sorted(p.name for p in extracted.iterdir()),

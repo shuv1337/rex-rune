@@ -256,8 +256,8 @@ that has the helper). The headless tests never start `pkexec`.
 An AppImage is detected as the `appimage` channel (Settings → Updates says
 **AppImage**) when its `usr/share/rex-rune/channel` marker says `channel=appimage`,
 or when the AppImage runtime's `APPIMAGE` variable is set and this binary is inside
-its `APPDIR`. Both are checked before any install.sh receipt, and `APPIMAGE` is
-ignored for a binary outside `APPDIR`: programs started from an AppImage terminal
+its `APPDIR`. Both are checked before any install.sh receipt. `APPIMAGE` is ignored
+without `APPDIR` or for a binary outside it: programs started from an AppImage terminal
 inherit both variables. Update checks run as for any official build. A newer release
 gets guidance to download `rex-rune-<version>-<arch>.AppImage` from GitHub Releases,
 verify it against the signed `SHA256SUMS`, or update it in Gear Lever or another

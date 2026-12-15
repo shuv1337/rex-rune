@@ -10,16 +10,20 @@ The runtime is AppImage/type2-runtime's static build: it needs no libfuse on the
 mounts with FUSE 3 (falling back to FUSE 2), and supports --appimage-extract and
 --appimage-extract-and-run where FUSE is not available. To move the pin, change the tag
 and both digests together; the digests are the ones GitHub reports for the release's
-assets (`gh release view TAG -R AppImage/type2-runtime --json assets`).
+assets (`gh release view TAG -R AppImage/type2-runtime --json assets`), and refresh
+packaging/appimage/LICENSE-type2-runtime from that tag. The AppImage carries that license
+under usr/share/doc/rex-rune/licenses/.
 """
 
 import argparse
 import hashlib
+import http.client
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 
 
@@ -105,8 +109,10 @@ def main():
         except ValueError as error:
             # A wrong digest is not a dropped connection: never retry it.
             sys.exit(f"appimage runtime: {error}")
-        except OSError as error:
+        except (OSError, http.client.HTTPException) as error:
             print(f"appimage runtime: attempt {attempt} failed: {error}", file=sys.stderr)
+            if attempt < args.attempts:
+                time.sleep(min(2 * attempt, 10))
     sys.exit(f"appimage runtime: could not download {url(args.arch)}")
 
 

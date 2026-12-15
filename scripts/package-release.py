@@ -23,9 +23,17 @@ import tempfile
 import tomllib
 
 
-spec = importlib.util.spec_from_file_location("appimage_runtime", Path(__file__).resolve().parent / "appimage_runtime.py")
-appimage_runtime = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(appimage_runtime)
+_appimage_runtime = None
+
+
+def appimage_tools():
+    """scripts/appimage_runtime.py, loaded only when an AppImage is made."""
+    global _appimage_runtime
+    if _appimage_runtime is None:
+        spec = importlib.util.spec_from_file_location("appimage_runtime", Path(__file__).resolve().parent / "appimage_runtime.py")
+        _appimage_runtime = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(_appimage_runtime)
+    return _appimage_runtime
 
 
 PACKAGE_DETAIL = "Unofficial Rune-based client. Requires Rex Server API revision 0 through 41."
@@ -168,7 +176,7 @@ exec "$here/usr/bin/rex-rune" "$@"
 """
 
 
-def package_appimage(stage, dist, temp, version, arch, epoch, runtime):
+def package_appimage(root, stage, dist, temp, version, arch, epoch, runtime):
     """dist/rex-rune-<version>-<arch>.AppImage: the release binary and no libraries.
 
     The same payload as the packages, plus the AppDir's own launcher, desktop file and icon
@@ -179,6 +187,9 @@ def package_appimage(stage, dist, temp, version, arch, epoch, runtime):
     package_payload(appdir, stage)
     appdir.chmod(0o755)
     (appdir / "usr/share/rex-rune/channel").write_text("channel=appimage\n")
+    # The runtime at the front of the file is AppImage/type2-runtime's (MIT).
+    shutil.copy2(root / "packaging/appimage/LICENSE-type2-runtime",
+                 appdir / "usr/share/doc/rex-rune/licenses/AppImage-type2-runtime-LICENSE")
     launcher = appdir / "usr/share/applications/dev.shuv.rex-rune.desktop"
     # An AppImage manager rewrites Exec to the AppImage's path; a TryExec naming a command
     # that is not on PATH would hide the launcher it installs.
@@ -191,12 +202,12 @@ def package_appimage(stage, dist, temp, version, arch, epoch, runtime):
     (appdir / ".DirIcon").symlink_to("dev.shuv.rex-rune.png")
     (appdir / "AppRun").write_text(APPRUN)
     (appdir / "AppRun").chmod(0o755)
-    libraries = [path for path in appdir.rglob("*.so*") if path.is_file()]
+    libraries = [path for path in appdir.rglob("*.so*") if path.is_file() or path.is_symlink()]
     if libraries:
         raise SystemExit(f"The AppImage must not bundle libraries: {libraries}")
     run("desktop-file-validate", str(launcher))
     appimage = dist / f"rex-rune-{version}-{arch}.AppImage"
-    appimage_runtime.build(appdir, runtime, arch, appimage, epoch)
+    appimage_tools().build(appdir, runtime, arch, appimage, epoch)
     print(appimage)
 
 
@@ -287,7 +298,7 @@ def main():
         write_archive(stage, name)
         write_archive(bridge(Path(temp), stage, binary, version, arch), f"rex-linux-{version}-{arch}-linux-gnu")
         if args.appimage:
-            package_appimage(stage, dist, Path(temp), version, arch, epoch, runtime)
+            package_appimage(root, stage, dist, Path(temp), version, arch, epoch, runtime)
         if args.rpm or args.deb:
             tree = Path(temp) / "package"
             package_payload(tree, stage)
