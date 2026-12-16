@@ -4,8 +4,12 @@
 
 ### Changed
 
-- **A calm first launch ([AppImageHub #13738](https://github.com/AppImage/appimage.github.io/pull/13738)).** Opened for the first time on a computer with no Rex server yet, Rex Rune now shows **Connect to a Rex server** with **Add host…** and **Use this computer**, instead of a connection failure, Offline and Retry. It still connects on its own as soon as Rex starts on this computer. The usual connection messages return once you choose Use this computer or Retry, once the host has connected, or once you add or edit a host, and a launch with `--endpoint`, `REX_SERVER`, `--session` or a session link shows them as before.
+- **A calm first launch ([AppImageHub #13738](https://github.com/AppImage/appimage.github.io/pull/13738)).** Opened for the first time on a computer with no Rex server yet, Rex Rune now shows **Connect to a Rex server** with **Add host…** and **Use this computer**, instead of a connection failure, Offline and Retry. It still connects on its own as soon as Rex starts on this computer. The usual connection messages return once you choose Use this computer or Retry, once the host has connected, or once you add or edit a host, and a launch with `--endpoint`, `REX_SERVER`, `--session`, `--block` or a session link shows them as before.
 - **A new install follows the system appearance.** With no settings file yet, **Match system appearance** starts on and is saved that way. Existing settings files keep their chosen theme. On Linux, while matching the system, a desktop that states no light or dark preference (no portal answer, GSettings, GTK or KDE setting) now gets the light theme instead of the dark one; desktops that ask for dark, such as GNOME's prefer-dark, KDE dark themes or Omarchy, still get dark.
+
+### Fixed
+
+- **The Nix package no longer leaks its library path to desktop applications ([#429](https://github.com/shuv1337/rex-rune/issues/429)).** Ctrl+clicking a link and `rex open` from a Nix-installed Rex Rune now launch `xdg-open` and the browser with the user's own environment on non-NixOS systems such as Linux Mint and Ubuntu. The installed binary carries its runtime libraries in its `DT_RUNPATH` instead of a wrapper that prepends `LD_LIBRARY_PATH` and `PATH`. Thanks to [@RmStorm](https://github.com/RmStorm) for the report.
 
 ## 0.22.1 - 2026-12-16
 
