@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Changed
+
+- **A calm first launch ([AppImageHub #13738](https://github.com/AppImage/appimage.github.io/pull/13738)).** Opened for the first time on a computer with no Rex server yet, Rex Rune now shows **Connect to a Rex server** with **Add host…** and **Use this computer**, instead of a connection failure, Offline and Retry. It still connects on its own as soon as Rex starts on this computer. The usual connection messages return once you choose Use this computer or Retry, once the host has connected, or once you add or edit a host, and a launch with `--endpoint`, `REX_SERVER`, `--session` or a session link shows them as before.
+- **A new install follows the system appearance.** With no settings file yet, **Match system appearance** starts on and is saved that way. Existing settings files keep their chosen theme. On Linux, while matching the system, a desktop that states no light or dark preference (no portal answer, GSettings, GTK or KDE setting) now gets the light theme instead of the dark one; desktops that ask for dark, such as GNOME's prefer-dark, KDE dark themes or Omarchy, still get dark.
+
 ## 0.22.1 - 2026-12-16
 
 The Linux AppImages now start on minimal X11 systems and older distributions. They are built on `ubuntu:22.04`, so they need glibc 2.35 (`GLIBC_2.35`) or newer instead of 2.39, and carry fallback copies of the four allowlisted X11 libraries: `libxkbcommon.so.0`, `libxkbcommon-x11.so.0`, `libxcb-xkb.so.1` and `libXcursor.so.1`. Every release now checks each AppImage with offline `ubuntu:22.04` `xvfb-run` X11 smoke tests on both `x86_64` and `aarch64` before publishing. The other release formats are unchanged.
