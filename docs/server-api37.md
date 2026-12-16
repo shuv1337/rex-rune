@@ -125,19 +125,27 @@ REX_SERVER_BIN="$rex" REX_PROMPT_PROBE=target/debug/examples/prompt_probe \
   forward or another Unix socket), while it is connected on API 32 or newer
   with a fresh status (`tailscale_stale` false) that says `running` with
   `outbound: true`. Anything else withdraws it at once, as does that host
-  leaving or being replaced. Unix only (`platform::local::TAILNET_RELAY`).
+  leaving or being replaced, or a shared row linking to it. That socket named
+  for one launch by `--endpoint` or `REX_SERVER` and not saved (including a
+  first run without a settings file) never offers it. Unix only
+  (`platform::local::TAILNET_RELAY`).
 - **Who uses it.** Only hosts the person saved, on an `https://` or `wss://`
   endpoint whose host is a MagicDNS name (`<machine>.<tailnet>.ts.net`, whole
   labels) or a Tailscale address (`100.64.0.0/10` without `100.100.100.100`,
   `fd7a:115c:a1e0::/48` without `fd7a:115c:a1e0::53`), with no user, query,
-  fragment or path. A host added for one launch by `--endpoint` or
+  fragment or path (checked on the text as written, so `https://@host` or
+  `/foo/..` is refused before URL parsing tidies it). A host added for one
+  launch by `--endpoint` or
   `REX_SERVER` never does. Control, terminal data (resume included), uploads,
   downloads and ticket releases all dial through `transport::socket_via`.
 - **The request.** `GET /api/tailnet/dial?host=<host>&port=<port>` with
   `Host: localhost`, `Connection: Upgrade` and `Upgrade: rex.bytes.v1` (34+)
   or `rex.tailnet.tcp.v1` (32 and 33), nothing else: no cookie, token or
-  ticket, and never `tls=1`. The answer head is read within 8 KiB; a `101`
-  must name the asked protocol and `upgrade` in `Connection`, and bytes read
+  ticket, and never `tls=1`. The answer head is read within 8 KiB and must be
+  plain HTTP/1: no control character or bare line feed in the status line or
+  a header, and at most one all-digit `Content-Length`, or the attempt ends
+  without going direct. A `101` must be `HTTP/1.1`, name the asked protocol
+  and `upgrade` in `Connection`, and bytes read
   past the head go to the TLS handshake first. Rex Rune then runs TLS and the
   WebSocket handshake over the stream as it would directly, so the `Host`
   header, SNI and certificate check are the saved name's.
@@ -148,7 +156,8 @@ REX_SERVER_BIN="$rex" REX_PROMPT_PROBE=target/debug/examples/prompt_probe \
   redirect, a malformed answer, a timeout and a TLS failure end the attempt.
   Messages never repeat the server's words.
 - **Reconnects.** A saved tailnet host waiting to reconnect tries again as soon
-  as the relay is offered. A connection already made through the relay is
+  as the relay is offered, even when it was offered while the failed attempt
+  was under way. A connection already made through the relay is
   left to end on its own when the server closes it.
 
 Checked against a private `1.0.2-snapshot.3281` (API 46, negotiating 41) with

@@ -55,6 +55,12 @@ impl TailnetTarget {
         {
             return None;
         }
+        // What the URL parser would quietly drop or normalize: an empty user (`https://@host`),
+        // a backslash, or a path such as `/foo/..` that resolves to `/`.
+        let (_, rest) = endpoint.split_once("://")?;
+        if rest.contains(['@', '\\']) || rest.find('/').is_some_and(|slash| &rest[slash..] != "/") {
+            return None;
+        }
         let url = url::Url::parse(endpoint).ok()?;
         if !matches!(url.scheme(), "https" | "wss")
             || !url.username().is_empty()
@@ -249,6 +255,9 @@ pub async fn upgrade<S: AsyncRead + AsyncWrite + Unpin>(
     let head = Head::parse(&buffer[..end])?;
     let rest = buffer.split_off(end + 4);
     if head.status == 101 {
+        if head.version != "HTTP/1.1" {
+            return Err(malformed("a switch outside HTTP/1.1"));
+        }
         let connection = head.values("connection");
         let upgrade = head.values("upgrade");
         let upgraded = connection
@@ -310,6 +319,7 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// A response's status line and headers.
 #[derive(Debug)]
 struct Head {
+    version: &'static str,
     status: u16,
     headers: Vec<(String, String)>,
 }
@@ -320,15 +330,23 @@ impl Head {
         let mut lines = text.split("\r\n");
         let status_line = lines.next().unwrap_or_default();
         let mut parts = status_line.splitn(3, ' ');
-        let version = parts.next().unwrap_or_default();
+        let version = match parts.next().unwrap_or_default() {
+            "HTTP/1.1" => "HTTP/1.1",
+            "HTTP/1.0" => "HTTP/1.0",
+            _ => return Err(malformed("no status line")),
+        };
         let code = parts.next().unwrap_or_default();
-        if !matches!(version, "HTTP/1.1" | "HTTP/1.0")
-            || code.len() != 3
-            || !code.bytes().all(|b| b.is_ascii_digit())
-        {
+        if code.len() != 3 || !code.bytes().all(|b| b.is_ascii_digit()) {
             return Err(malformed("no status line"));
         }
         let status = code.parse().map_err(|_| malformed("no status line"))?;
+        // A bare line feed or another control character in the reason is not HTTP/1.1.
+        if parts
+            .next()
+            .is_some_and(|reason| reason.chars().any(|c| c.is_control() && c != '\t'))
+        {
+            return Err(malformed("a status line with a control character"));
+        }
         let mut headers = Vec::new();
         for line in lines {
             let Some((name, value)) = line.split_once(':') else {
@@ -343,7 +361,18 @@ impl Head {
             }
             headers.push((name.to_ascii_lowercase(), value.trim().to_owned()));
         }
-        Ok(Self { status, headers })
+        let head = Self {
+            version,
+            status,
+            headers,
+        };
+        // One length, all digits: two lengths, even equal ones, frame the body two ways.
+        match head.values("content-length")[..] {
+            [] => {}
+            [length] if !length.is_empty() && length.bytes().all(|b| b.is_ascii_digit()) => {}
+            _ => return Err(malformed("an unclear Content-Length")),
+        }
+        Ok(head)
     }
 
     fn values(&self, name: &str) -> Vec<&str> {

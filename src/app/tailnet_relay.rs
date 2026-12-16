@@ -5,8 +5,8 @@
 //! `REX_SERVER`, a shared-list row, an `ssh://` forward or any other Unix socket). It offers it
 //! while it is connected on API 32 or newer with a fresh Tailscale report that says running
 //! with `outbound` on. Every other state withdraws it at once, and so does that host leaving
-//! the workspace or being replaced. Only hosts the person saved dial through it: a host named
-//! for this launch alone with `--endpoint` or `REX_SERVER` never does.
+//! the workspace or being replaced. Only hosts the person saved dial through it or offer it: a
+//! host named for this launch alone with `--endpoint` or `REX_SERVER` never does.
 use super::workspace::{HostId, Workspace};
 use rex_rune::{
     connection::{
@@ -21,7 +21,7 @@ use rex_rune::{
 pub struct Relay {
     board: RelayBoard,
     owner: Option<HostId>,
-    /// The endpoint named only for this launch, if one was added.
+    /// The endpoint named only for this launch and not saved, if any.
     launch_only: Option<String>,
 }
 
@@ -84,10 +84,23 @@ pub fn offered(model: &HostModel, endpoint: &str) -> Option<TailnetRelay> {
 }
 
 impl Workspace {
+    /// The saved host on this user's own socket that may offer the relay: never one named only
+    /// for this launch, and none where the relay is not available.
+    pub(super) fn relay_home(&self) -> Option<usize> {
+        if !rex_rune::platform::local::TAILNET_RELAY {
+            return None;
+        }
+        self.home_index().filter(|&index| {
+            self.settings.hosts.get(index).is_some_and(|host| {
+                self.tailnet_relay.launch_only.as_deref() != Some(host.endpoint.as_str())
+            })
+        })
+    }
+
     /// Publish what the host on this user's own socket offers now, or withdraw it.
     pub(super) fn publish_tailnet_relay(&mut self) {
         let offer = self
-            .home_index()
+            .relay_home()
             // Mid-removal the lists may not line up; offer nothing until they do.
             .filter(|_| self.hosts.len() == self.settings.hosts.len())
             .and_then(|index| {

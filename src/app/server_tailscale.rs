@@ -332,7 +332,7 @@ fn outbound_supported(model: &HostModel) -> bool {
 fn outbound_meaning(s: &Workspace, endpoint: &str) -> &'static str {
     if endpoint.starts_with("ssh://") {
         "Programs on that server's machine can reach its saved tailnet hosts with this device's Tailscale identity, without the Tailscale app. It applies on that machine and does not carry this client's connections."
-    } else if s.home_index() == Some(s.active) {
+    } else if s.relay_home() == Some(s.active) {
         "Programs on this computer, Rex Rune included, can reach saved tailnet hosts with this device's Tailscale identity, without the Tailscale app. Rex Rune then connects to its saved tailnet hosts through it, so each must also be in this server's host list."
     } else {
         "Programs on this server's machine can reach its saved tailnet hosts with this device's Tailscale identity, without the Tailscale app."
@@ -349,13 +349,13 @@ fn outbound_row(
     endpoint: &str,
 ) -> El {
     let on = reported.outbound == Some(true);
-    let (detail, interactive) = if !outbound_supported(model) {
-        ("Needs Rex API 32 or newer on this server.", false)
-    } else if !manageable {
+    let (detail, interactive) = if !manageable {
         (
             "Whether programs on this server's machine connect out through it, as last reported.",
             false,
         )
+    } else if !outbound_supported(model) {
+        ("Needs Rex API 32 or newer on this server.", false)
     } else if !Phase::of(reported).is_on() {
         (
             "Applies while built-in Tailscale is on. Turning it on leaves this to Rex's default.",

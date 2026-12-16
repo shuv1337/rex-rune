@@ -3263,7 +3263,17 @@ async fn run_host(
     // fresh one, and its end is a disconnect like any other.
     let ssh = crate::ssh::Target::parse(&configured)?;
     let mut tunnel: Option<crate::ssh::Tunnel> = None;
+    // A saved tailnet host waiting to reconnect tries again as soon as this computer's Rex
+    // server offers a route to it, even one offered while the failed attempt was under way.
+    let mut relay = shared
+        .dial
+        .may_relay(&configured)
+        .then(|| shared.dial.watch());
     loop {
+        // Each attempt has seen what is offered now; only a later offer ends its wait.
+        if let Some(relay) = &mut relay {
+            relay.borrow_and_update();
+        }
         let result: Result<bool> = async {
             let endpoint = match &ssh {
                 Some(target) => {
@@ -4459,12 +4469,6 @@ async fn run_host(
         }
         let mut retry_now = false;
         let mut delay = None;
-        // A saved tailnet host waiting to reconnect tries again as soon as this computer's
-        // Rex server offers a route to it.
-        let mut relay = shared
-            .dial
-            .may_relay(&configured)
-            .then(|| shared.dial.watch());
         loop {
             // Settle the older, deferred work before reading newer commands or starting
             // the retry timer. Drain the channel again at the end so nothing is replayed.

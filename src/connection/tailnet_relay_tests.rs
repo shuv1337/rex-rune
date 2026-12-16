@@ -481,3 +481,74 @@ async fn a_relay_appearing_ends_a_saved_tailnet_hosts_reconnect_wait() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn a_relay_offered_while_an_attempt_fails_ends_the_wait_after_it() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = LocalServer::start(
+        Answer::Switch("rex.bytes.v1"),
+        Some(listener.local_addr().unwrap()),
+    );
+    let server = tokio::spawn(async move {
+        let mut ws = accept(&listener, "rex.control.v1").await;
+        welcome(&mut ws, 37).await;
+        let request = next(&mut ws).await;
+        reply(&mut ws, &request, 1, serde_json::to_value(boot()).unwrap()).await;
+        assert!(matches!(
+            ws.next().await,
+            Some(Ok(Message::Close(_))) | None
+        ));
+    });
+    // The first relay holds the dial until the second is offered, then says it is off, so
+    // the attempt falls back, fails and waits.
+    let dir = Temp::new("tailnet-relay-held");
+    let held = dir.0.join("rex.sock");
+    let first = UnixListener::bind(&held).unwrap();
+    let board = RelayBoard::default();
+    board.publish(Some(TailnetRelay {
+        socket_path: held,
+        api_revision: 34,
+        epoch: 1,
+    }));
+    let host = HostConnection::spawn_with_prompts(
+        ENDPOINT.into(),
+        None,
+        None,
+        None,
+        false,
+        None,
+        "test".into(),
+        None,
+        false,
+        dial_through(&board),
+    );
+    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), first.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut request = Vec::new();
+    while !request.ends_with(b"\r\n\r\n") {
+        let mut byte = [0u8; 1];
+        assert_eq!(stream.read(&mut byte).await.unwrap(), 1);
+        request.push(byte[0]);
+    }
+    board.publish(Some(local.relay(34)));
+    let offered = Instant::now();
+    stream
+        .write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n")
+        .await
+        .unwrap();
+    stream.shutdown().await.unwrap();
+    connected(&host).await;
+    assert!(
+        offered.elapsed() < Duration::from_millis(1500),
+        "the offer made during the attempt ended its wait: {:?}",
+        offered.elapsed()
+    );
+    assert_eq!(local.dials(), 1);
+    drop(host);
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}

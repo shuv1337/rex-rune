@@ -379,10 +379,11 @@ impl Workspace {
             _ => None,
         };
         // A host named only for this launch is not one the person saved: it never dials through
-        // this computer's Tailscale.
-        let launch_added = added_endpoint
-            .clone()
-            .filter(|_| explicit_endpoint.is_some());
+        // this computer's Tailscale or offers it. Without a settings file, the default host
+        // list is `REX_SERVER`'s, so the named host is not saved either.
+        let launch_added = explicit_endpoint
+            .filter(|_| added_endpoint.is_some() || !path.exists())
+            .map(str::to_owned);
         if let Some(endpoint) = added_endpoint {
             settings.hosts.push(Host {
                 label: if endpoint == local || env_endpoint == Some(endpoint.as_str()) {
@@ -1198,6 +1199,8 @@ impl Workspace {
             return;
         };
         self.sync_shared_hosts(index, tx);
+        // A shared row linked to or unlinked from this computer's socket changes who offers it.
+        self.publish_tailnet_relay();
         let Some(index) = self.host_index(id) else {
             return;
         };

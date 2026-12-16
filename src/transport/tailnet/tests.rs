@@ -102,6 +102,15 @@ fn only_saved_https_endpoints_on_tailnet_names_and_addresses_are_targets() {
         "https://studio.tail1234.ts.net#f",
         "https://studio.tail1234.ts.net/api",
         "https://studio.tail1234.ts.net:0",
+        // What the URL parser would drop or normalize to a bare name.
+        "https://@studio.tail1234.ts.net",
+        "https://:@studio.tail1234.ts.net",
+        "https://studio.tail1234.ts.net/foo/..",
+        "https://studio.tail1234.ts.net/.",
+        "https://studio.tail1234.ts.net/./",
+        "https://studio.tail1234.ts.net//",
+        "https://studio.tail1234.ts.net\\",
+        "https://studio.tail1234.ts.net\\..",
         // Hidden characters.
         " https://studio.tail1234.ts.net",
         "https://studio.tail1234.ts.net ",
@@ -244,6 +253,54 @@ async fn an_oversized_or_cut_off_answer_never_falls_back() {
         let (result, _) = answered(&answer, 4).await;
         let error = result.err().expect("refused");
         assert!(matches!(error, DialError::Failed(_)), "{error:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_switch_must_be_http_1_1() {
+    let head =
+        "HTTP/1.0 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: rex.bytes.v1\r\n\r\n";
+    let (result, _) = answered(head.as_bytes(), 1).await;
+    let error = result.err().expect("refused");
+    assert!(matches!(error, DialError::Failed(_)), "{error:?}");
+}
+
+#[tokio::test]
+async fn a_badly_framed_refusal_never_falls_back() {
+    let body = r#"{"code":"conflict"}"#;
+    let n = body.len();
+    for status in ["404 Not Found", "409 Conflict", "400 Bad Request"] {
+        let code = &status[..3];
+        for answer in [
+            // A bare line feed or a control character in the reason phrase.
+            format!("HTTP/1.1 {code} Con\nflict\r\nContent-Length: {n}\r\n\r\n{body}"),
+            format!("HTTP/1.1 {code} Conflict\nX-Smuggled: 1\r\n\r\n"),
+            format!("HTTP/1.1 {code} Con\u{7}flict\r\n\r\n"),
+            // Two lengths, equal or not, or one that is not a number.
+            format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {n}\r\nContent-Length: {n}\r\n\r\n{body}"
+            ),
+            format!("HTTP/1.1 {status}\r\nContent-Length: {n}\r\nContent-Length: 0\r\n\r\n{body}"),
+            format!("HTTP/1.1 {status}\r\nContent-Length: {n}, {n}\r\n\r\n{body}"),
+            format!("HTTP/1.1 {status}\r\nContent-Length: +{n}\r\n\r\n{body}"),
+            format!("HTTP/1.1 {status}\r\nContent-Length:\r\n\r\n{body}"),
+        ] {
+            let (result, _) = answered(answer.as_bytes(), 2).await;
+            let error = result.err().expect("refused");
+            assert!(
+                matches!(error, DialError::Failed(_)),
+                "{answer:?}: {error:?}"
+            );
+            assert!(!error.falls_back(), "{answer:?}");
+        }
+        // The same refusal framed plainly still falls back.
+        let plain = format!("HTTP/1.1 {status}\r\nContent-Length: {n}\r\n\r\n{body}");
+        let (result, _) = answered(plain.as_bytes(), 2).await;
+        assert_eq!(
+            result.err().map(|e| e.falls_back()),
+            Some(code != "400"),
+            "{plain:?}"
+        );
     }
 }
 
