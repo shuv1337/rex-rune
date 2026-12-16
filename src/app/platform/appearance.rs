@@ -8,6 +8,7 @@
 //! stays [`Desktop::Unread`] and the system's answer is used as it is.
 
 /// What the desktop said about its appearance.
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Desktop {
     /// No answer yet, or a platform that is not asked.
@@ -20,6 +21,7 @@ pub enum Desktop {
 }
 
 /// The desktop's answer as Rune gives it: dark, light or neither.
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
 pub fn desktop_from(dark: Option<bool>) -> Desktop {
     match dark {
         Some(true) => Desktop::Dark,

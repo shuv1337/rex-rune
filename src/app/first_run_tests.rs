@@ -232,12 +232,23 @@ fn add_host_opens_the_list_and_a_changed_host_list_ends_the_setup_view() {
         "it ends for good, even with the host list back as it was"
     );
 
+    // A host form over the view leaves it calm; only the saved change ends it.
     let mut ws = first_launch(&["rex-rune"], None);
     ws.perform(Intent::EditHost(0), &mut rune::Tx::default());
-    assert!(
-        !ws.first_run(),
-        "editing the host shows what is wrong with it"
-    );
+    assert!(matches!(
+        ws.panel.as_ref().map(|p| &p.kind),
+        Some(PanelKind::Form(Form::EditHost(0)))
+    ));
+    assert!(ws.first_run(), "an open form ends nothing");
+    let mut rt = runtime_at(ws, (1440., 900.));
+    assert!(has(&rt, "first-run"), "the view stays behind the form");
+    assert_eq!(failure_words(&rt), Vec::<String>::new());
+    rt.update(|s, tx| {
+        s.close_panel(tx);
+        s.settings.hosts[0].label = "Desk".into();
+        s.save();
+    });
+    assert!(!rt.state.first_run(), "a saved edit ends it");
 }
 
 #[test]
@@ -249,6 +260,8 @@ fn a_launch_that_names_a_server_shows_the_failure() {
     assert!(!env.first_run(), "REX_SERVER");
     let session = first_launch(&["rex-rune", "--session", "work"], None);
     assert!(!session.first_run(), "--session");
+    let block = first_launch(&["rex-rune", "--block", "b1"], None);
+    assert!(!block.first_run(), "--block");
 
     // A file with something chosen in it is no first launch.
     let scratch = crate::app::scratch::Folder::new("first-run-saved");

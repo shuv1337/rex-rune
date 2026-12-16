@@ -545,10 +545,14 @@ pub fn run(
         Some(path) => (Settings::load(path)?, path.clone()),
         None => Settings::load_default()?,
     };
-    // A move from rex-linux that did not finish may have left this person's settings behind:
-    // this is no first launch, and its notice should not sit under a setup view.
-    if matches!(recovery_notice, Some(StartupNotice::Error(_))) {
+    // A move from rex-linux or an update recovery that did not finish may have left this
+    // person's settings behind: this is no first launch, so its appearance default is not a
+    // new install's, and its notice never sits over the setup view (`end_first_run` below).
+    let recovery_failed = matches!(recovery_notice, Some(StartupNotice::Error(_)));
+    if recovery_failed && settings.fresh_install {
         settings.fresh_install = false;
+        settings.match_system_appearance = false;
+        settings.rebase(&["match_system_appearance"])?;
     }
     let size = options.startup_size(&settings);
     let transparent = workspace::transparent_window(&settings, options.background_opacity);
@@ -626,6 +630,9 @@ pub fn run(
             workspace.sync_presence();
             workspace.font_catalog();
             workspace.check_compositing();
+            if recovery_failed {
+                workspace.end_first_run();
+            }
             match recovery_notice {
                 Some(StartupNotice::Error(notice)) => workspace.notify(notice),
                 Some(StartupNotice::Info(notice)) => workspace.inform(notice),

@@ -9,7 +9,7 @@
 //! always did. Nothing here starts, probes or configures a server: the host's worker keeps
 //! trying as it always does, so a Rex started later is found on its own.
 use super::{
-    panel::{Form, Intent, PanelKind},
+    panel::Intent,
     theme::*,
     widgets::{Pill, app_logo, pill},
     workspace::Workspace,
@@ -39,21 +39,14 @@ impl FirstRun {
 }
 
 impl Workspace {
-    /// The setup view is on screen in place of the connection failure.
+    /// The setup view is on screen in place of the connection failure. An Add host or Edit
+    /// host form over it leaves it calm: only a saved change to the host list ends it.
     pub fn first_run(&self) -> bool {
         self.first_run.eligible
             && !self.first_run.ended
             && self.settings.only_builtin_local_host()
             && self.active == 0
             && !self.model().connected
-            && !self.panel.as_ref().is_some_and(|panel| {
-                matches!(
-                    panel.kind,
-                    PanelKind::Form(
-                        Form::AddHost | Form::Discovered(_) | Form::AddSsh(_) | Form::EditHost(_)
-                    )
-                )
-            })
     }
 
     /// Ends the setup view for this window: failures show as they always did from now on.

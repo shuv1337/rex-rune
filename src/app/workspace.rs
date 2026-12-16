@@ -369,6 +369,7 @@ impl Workspace {
         let explicit_endpoint = options.endpoint.as_deref().or(env_endpoint);
         let explicit_launch = explicit_endpoint.is_some()
             || options.session.is_some()
+            || options.block.is_some()
             || options.creates_session()
             || link_index.is_some();
         let local = default_socket_endpoint();
