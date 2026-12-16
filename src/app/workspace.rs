@@ -136,6 +136,9 @@ pub struct Workspace {
     pub keymap_generation: u64,
     /// This computer's Rex config layered over other hosts' sessions; see `home.rs`.
     pub home: super::home::Home,
+    /// The relay this computer's Rex server offers to saved tailnet hosts, while it may
+    /// connect out through its Tailscale node; see `tailnet_relay.rs`.
+    pub tailnet_relay: super::tailnet_relay::Relay,
     /// Shortcut hints derived from one effective keymap, rebuilt when its identity changes.
     shortcut_cache: std::cell::RefCell<Option<super::keycaps::Cache>>,
     pub navigation: super::navigation::History,
@@ -375,6 +378,11 @@ impl Workspace {
             _ if settings.hosts.is_empty() => Some(local.clone()),
             _ => None,
         };
+        // A host named only for this launch is not one the person saved: it never dials through
+        // this computer's Tailscale.
+        let launch_added = added_endpoint
+            .clone()
+            .filter(|_| explicit_endpoint.is_some());
         if let Some(endpoint) = added_endpoint {
             settings.hosts.push(Host {
                 label: if endpoint == local || env_endpoint == Some(endpoint.as_str()) {
@@ -469,6 +477,7 @@ impl Workspace {
             local_keymap,
             keymap_generation: 0,
             home: Default::default(),
+            tailnet_relay: super::tailnet_relay::Relay::new(launch_added.clone()),
             shortcut_cache: Default::default(),
             navigation: Default::default(),
             pending_pin: None,
@@ -669,6 +678,7 @@ impl Workspace {
             self.settings.client_label(),
             self.ssh_agent_socket(),
             host.prompts,
+            self.tailnet_relay.dial_for(&host.endpoint),
         );
         let _ = connection
             .commands
@@ -709,6 +719,7 @@ impl Workspace {
     /// Forget a host's terminals and claims; dropping its `HostState` shuts its worker down.
     pub(super) fn forget_host(&mut self, state: HostState) {
         let id = state.id;
+        self.tailnet_relay.forget(id);
         if self.downloads.dragging.is_some_and(|(host, _)| host == id) {
             self.downloads.dragging = None;
         }
@@ -1031,6 +1042,7 @@ impl Workspace {
             self.bindings.sequence.clear();
         }
         self.hosts[index].model = model;
+        self.publish_tailnet_relay();
         // Any host's keymap can change the map in effect on screen: this computer's is
         // layered over the others'.
         self.sync_merged();
