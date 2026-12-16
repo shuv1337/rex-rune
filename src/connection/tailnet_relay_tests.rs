@@ -2,7 +2,6 @@
 //! local server on a private Unix socket answers `/api/tailnet/dial` and, once switched,
 //! relays the bytes to a fake Rex over TLS that this client must verify for the saved name.
 use super::*;
-use crate::download::tests::Temp;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::io::{Read, Write};
 use tokio::{
@@ -12,6 +11,15 @@ use tokio::{
 use transport::{RelayBoard, TailnetRelay};
 
 const ENDPOINT: &str = "https://studio.tail1234.ts.net";
+
+/// A private folder short enough for a Unix socket on macOS, whose `TMPDIR` path alone
+/// nearly fills `sun_path` (104 bytes).
+fn short_dir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("rt")
+        .tempdir_in("/tmp")
+        .unwrap()
+}
 
 fn server_tls() -> Arc<rustls::ServerConfig> {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -62,7 +70,7 @@ enum Answer {
 
 /// A fake local Rex server's `/api/tailnet/dial` on a private socket.
 struct LocalServer {
-    _dir: Temp,
+    _dir: tempfile::TempDir,
     path: std::path::PathBuf,
     seen: Arc<Mutex<Vec<Seen>>>,
     task: tokio::task::JoinHandle<()>,
@@ -76,8 +84,8 @@ impl Drop for LocalServer {
 
 impl LocalServer {
     fn start(answer: Answer, upstream: Option<std::net::SocketAddr>) -> Self {
-        let dir = Temp::new("tailnet-relay");
-        let path = dir.0.join("rex.sock");
+        let dir = short_dir();
+        let path = dir.path().join("s");
         let listener = UnixListener::bind(&path).unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
@@ -501,8 +509,8 @@ async fn a_relay_offered_while_an_attempt_fails_ends_the_wait_after_it() {
     });
     // The first relay holds the dial until the second is offered, then says it is off, so
     // the attempt falls back, fails and waits.
-    let dir = Temp::new("tailnet-relay-held");
-    let held = dir.0.join("rex.sock");
+    let dir = short_dir();
+    let held = dir.path().join("s");
     let first = UnixListener::bind(&held).unwrap();
     let board = RelayBoard::default();
     board.publish(Some(TailnetRelay {

@@ -765,6 +765,7 @@ fn without_unix_sockets_nothing_is_offered_through_this_computers_server() {
     let mut ws = home_relay(41, Some(true));
     ws.publish_tailnet_relay();
     assert_eq!(ws.tailnet_relay.current(), None);
+    assert_eq!(ws.tailnet_relay.owner(), None);
     assert_eq!(ws.relay_home(), None);
     let tailnet = "https://studio.tail1234.ts.net";
     assert!(ws.tailnet_relay.dial_for(tailnet).route(tailnet).is_none());
@@ -874,7 +875,7 @@ fn only_saved_tailnet_hosts_dial_through_the_relay() {
     );
     // A host named only for this launch never has one, while saved hosts do.
     ws.tailnet_relay =
-        crate::app::tailnet_relay::Relay::new(Some("https://studio.tail1234.ts.net".into()));
+        crate::app::tailnet_relay::Relay::new(vec!["https://studio.tail1234.ts.net".into()]);
     ws.publish_tailnet_relay();
     assert!(ws.tailnet_relay.current().is_some());
     assert!(
@@ -999,6 +1000,7 @@ fn this_computers_socket_named_only_at_launch_never_offers_the_relay() {
         }
         let settings = Settings {
             hosts,
+            hosts_read: file,
             ..Settings::default()
         };
         let (mut ws, _) = offline_launch(args, settings, path, env);
@@ -1010,6 +1012,45 @@ fn this_computers_socket_named_only_at_launch_never_offers_the_relay() {
         assert_eq!(ws.tailnet_relay.current().is_some(), offers, "{case}");
         assert_eq!(ws.relay_home().is_some(), offers, "{case}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_settings_file_without_hosts_leaves_rex_server_unsaved() {
+    let local = rex_rune::platform::local::default_socket_endpoint();
+    // Without `hosts` in the file the default list is this process's REX_SERVER's.
+    if rex_rune::transport::local_endpoint() != local {
+        return;
+    }
+    for args in [
+        &["rex-rune"][..],
+        &["rex-rune", "--endpoint", "unix:///private/o.sock"],
+    ] {
+        let scratch = crate::app::scratch::Folder::new("tailnet-no-hosts");
+        let path = scratch.join("workspace.json");
+        std::fs::write(&path, "{}").unwrap();
+        let settings = Settings::load(&path).unwrap();
+        assert!(!settings.hosts_read);
+        let (mut ws, _) = offline_launch(args, settings, path, Some(&local));
+        let home = ws
+            .home_index()
+            .expect("the default list has this computer's socket");
+        ws.hosts[home].model = home_relay(41, Some(true)).hosts[0].model.clone();
+        ws.publish_tailnet_relay();
+        assert_eq!(ws.tailnet_relay.current(), None, "{args:?}");
+        assert_eq!(ws.relay_home(), None, "{args:?}");
+    }
+    let scratch = crate::app::scratch::Folder::new("tailnet-hosts");
+    let path = scratch.join("workspace.json");
+    std::fs::write(
+        &path,
+        format!(r#"{{"hosts":[{{"label":"Here","endpoint":"{local}"}}]}}"#),
+    )
+    .unwrap();
+    assert!(
+        Settings::load(&path).unwrap().hosts_read,
+        "saved hosts are read"
+    );
 }
 
 #[cfg(unix)]

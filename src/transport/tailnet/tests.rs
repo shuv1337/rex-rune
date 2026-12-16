@@ -284,6 +284,16 @@ async fn a_badly_framed_refusal_never_falls_back() {
             format!("HTTP/1.1 {status}\r\nContent-Length: {n}, {n}\r\n\r\n{body}"),
             format!("HTTP/1.1 {status}\r\nContent-Length: +{n}\r\n\r\n{body}"),
             format!("HTTP/1.1 {status}\r\nContent-Length:\r\n\r\n{body}"),
+            // Whitespace HTTP does not allow around the length.
+            format!("HTTP/1.1 {status}\r\nContent-Length: \u{a0}{n}\r\n\r\n{body}"),
+            format!("HTTP/1.1 {status}\r\nContent-Length: {n}\u{3000}\r\n\r\n{body}"),
+            // A length beside a transfer coding, in either order.
+            format!(
+                "HTTP/1.1 {status}\r\nTransfer-Encoding: chunked\r\nContent-Length: {n}\r\n\r\n{body}"
+            ),
+            format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {n}\r\nTransfer-Encoding: identity\r\n\r\n{body}"
+            ),
         ] {
             let (result, _) = answered(answer.as_bytes(), 2).await;
             let error = result.err().expect("refused");
@@ -293,8 +303,8 @@ async fn a_badly_framed_refusal_never_falls_back() {
             );
             assert!(!error.falls_back(), "{answer:?}");
         }
-        // The same refusal framed plainly still falls back.
-        let plain = format!("HTTP/1.1 {status}\r\nContent-Length: {n}\r\n\r\n{body}");
+        // The same refusal framed plainly, with HTTP's own spaces and tabs, still falls back.
+        let plain = format!("HTTP/1.1 {status}\r\nContent-Length: \t{n} \t\r\n\r\n{body}");
         let (result, _) = answered(plain.as_bytes(), 2).await;
         assert_eq!(
             result.err().map(|e| e.falls_back()),

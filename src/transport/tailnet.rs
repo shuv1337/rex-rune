@@ -359,16 +359,22 @@ impl Head {
             if value.chars().any(|c| c.is_control() && c != '\t') {
                 return Err(malformed("a header with a control character"));
             }
-            headers.push((name.to_ascii_lowercase(), value.trim().to_owned()));
+            // Only HTTP's own whitespace around a value, never other Unicode spaces.
+            let value = value.trim_matches([' ', '\t']);
+            headers.push((name.to_ascii_lowercase(), value.to_owned()));
         }
         let head = Self {
             version,
             status,
             headers,
         };
-        // One length, all digits: two lengths, even equal ones, frame the body two ways.
+        // One length, all digits: two lengths, even equal ones, or a length beside a transfer
+        // coding frame the body two ways.
         match head.values("content-length")[..] {
             [] => {}
+            [_] if !head.values("transfer-encoding").is_empty() => {
+                return Err(malformed("both a Content-Length and a Transfer-Encoding"));
+            }
             [length] if !length.is_empty() && length.bytes().all(|b| b.is_ascii_digit()) => {}
             _ => return Err(malformed("an unclear Content-Length")),
         }

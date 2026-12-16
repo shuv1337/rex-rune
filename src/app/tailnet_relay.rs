@@ -21,12 +21,12 @@ use rex_rune::{
 pub struct Relay {
     board: RelayBoard,
     owner: Option<HostId>,
-    /// The endpoint named only for this launch and not saved, if any.
-    launch_only: Option<String>,
+    /// Endpoints named only for this launch and not saved.
+    launch_only: Vec<String>,
 }
 
 impl Relay {
-    pub fn new(launch_only: Option<String>) -> Self {
+    pub fn new(launch_only: Vec<String>) -> Self {
         Self {
             launch_only,
             ..Default::default()
@@ -35,8 +35,12 @@ impl Relay {
 
     /// The dial context for a saved host's worker.
     pub fn dial_for(&self, endpoint: &str) -> DialContext {
-        self.board
-            .context(self.launch_only.as_deref() != Some(endpoint))
+        self.board.context(!self.launch_only(endpoint))
+    }
+
+    /// Whether `endpoint` was named only for this launch.
+    fn launch_only(&self, endpoint: &str) -> bool {
+        self.launch_only.iter().any(|named| named == endpoint)
     }
 
     /// Host `id` is leaving: withdraw the relay at once if it offered it.
@@ -91,9 +95,10 @@ impl Workspace {
             return None;
         }
         self.home_index().filter(|&index| {
-            self.settings.hosts.get(index).is_some_and(|host| {
-                self.tailnet_relay.launch_only.as_deref() != Some(host.endpoint.as_str())
-            })
+            self.settings
+                .hosts
+                .get(index)
+                .is_some_and(|host| !self.tailnet_relay.launch_only(&host.endpoint))
         })
     }
 

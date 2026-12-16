@@ -362,6 +362,7 @@ impl Workspace {
         let launch_background_opacity = options.background_opacity;
         // A link names a saved host or none: neither REX_SERVER nor the link adds one.
         let link = options.session_link.clone();
+        let raw_env_endpoint = env_endpoint;
         let env_endpoint = env_endpoint.filter(|_| link.is_none());
         let link_host = link.as_ref().map(|link| {
             super::session_link::resolve(link, settings.hosts.iter().map(|h| h.endpoint.as_str()))
@@ -379,11 +380,14 @@ impl Workspace {
             _ => None,
         };
         // A host named only for this launch is not one the person saved: it never dials through
-        // this computer's Tailscale or offers it. Without a settings file, the default host
-        // list is `REX_SERVER`'s, so the named host is not saved either.
-        let launch_added = explicit_endpoint
-            .filter(|_| added_endpoint.is_some() || !path.exists())
-            .map(str::to_owned);
+        // this computer's Tailscale or offers it. Without `hosts` in the settings file, the
+        // default host list is `REX_SERVER`'s, so neither it nor the named host is saved.
+        let launch_only: Vec<String> = explicit_endpoint
+            .filter(|_| added_endpoint.is_some() || !settings.hosts_read)
+            .into_iter()
+            .chain(raw_env_endpoint.filter(|_| !settings.hosts_read))
+            .map(str::to_owned)
+            .collect();
         if let Some(endpoint) = added_endpoint {
             settings.hosts.push(Host {
                 label: if endpoint == local || env_endpoint == Some(endpoint.as_str()) {
@@ -478,7 +482,7 @@ impl Workspace {
             local_keymap,
             keymap_generation: 0,
             home: Default::default(),
-            tailnet_relay: super::tailnet_relay::Relay::new(launch_added.clone()),
+            tailnet_relay: super::tailnet_relay::Relay::new(launch_only),
             shortcut_cache: Default::default(),
             navigation: Default::default(),
             pending_pin: None,
