@@ -474,6 +474,10 @@ pub struct Settings {
     /// `match_system_appearance` out keeps its manual theme.
     #[serde(skip)]
     pub fresh_install: bool,
+    /// The file named `hosts` itself, rather than leaving them to the default (which follows
+    /// `REX_SERVER`).
+    #[serde(skip)]
+    pub hosts_read: bool,
 }
 
 /// What a [`Settings`] last read or wrote, opaque outside this module.
@@ -590,6 +594,7 @@ impl Default for Settings {
             shortcut_file: shortcuts::Shortcuts::default(),
             saved_base: SettingsBaseline::default(),
             fresh_install: false,
+            hosts_read: false,
         }
     }
 }
@@ -737,6 +742,7 @@ impl Settings {
         }
         let mut settings: Self = serde_json::from_value(value.clone())
             .with_context(|| format!("Unable to read {}", path.display()))?;
+        settings.hosts_read = value.get("hosts").is_some();
         // Points already, read as such where a point is a logical pixel.
         settings.font_size_unit = FontSizeUnit::Pt;
         for host in &mut settings.hosts {
