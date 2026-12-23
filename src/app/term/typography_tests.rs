@@ -670,6 +670,7 @@ fn render_sprite_metrics(ch: char, m: Metrics) -> (Vec<u8>, u32, u32, u32) {
 fn render_sprite(ch: char, px: f32) -> (Vec<u8>, u32, u32, u32) {
     let _fonts = rune::text::with_fonts(rune_theme_opencode::FONTS, ("Inter", "ui-monospace"));
     let m = Metrics {
+        cell: (10., 20.),
         px,
         ..metrics_for(15., &font(|f| f.line_height = 20))
     };
