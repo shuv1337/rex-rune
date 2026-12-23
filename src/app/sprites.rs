@@ -716,9 +716,11 @@ impl SpriteCell {
     }
 
     /// A branch commit node: a circle centred on the cell's lines with arms to the named
-    /// edges. Arms reach the ring's centre line so filled and hollow nodes both join their
-    /// neighbouring lines without a gap. The circle is 0.9 of the cell's shortest half
-    /// dimension, as in Kitty's specification, so an arm is visible beside the circle.
+    /// edges. Arms end at the nearest whole device pixel to the ring's centre line, so
+    /// with a light stroke at least one device pixel wide they meet the ring without an
+    /// outer gap and never reach into a hollow node's interior. The circle is 0.9 of the
+    /// cell's shortest half dimension, as in Kitty's specification, so an arm is visible
+    /// beside the circle.
     fn commit(&self, mut row: El, node: Commit) -> El {
         let (w, h, light, px) = (self.w, self.h, self.light, self.px);
         let left = Self::middle(w, light);
@@ -729,16 +731,16 @@ impl SpriteCell {
         let cy = top + light / 2.;
         let radius = 0.9 * cx.min(w - cx).min(cy).min(h - cy);
         if node.up {
-            row = self.rect(row, left, 0., right, (cy - radius + light / 2.).ceil());
+            row = self.rect(row, left, 0., right, (cy - radius + light / 2.).round());
         }
         if node.right {
-            row = self.rect(row, (cx + radius - light / 2.).floor(), top, w, bottom);
+            row = self.rect(row, (cx + radius - light / 2.).round(), top, w, bottom);
         }
         if node.down {
-            row = self.rect(row, left, (cy + radius - light / 2.).floor(), right, h);
+            row = self.rect(row, left, (cy + radius - light / 2.).round(), right, h);
         }
         if node.left {
-            row = self.rect(row, 0., top, (cx - radius + light / 2.).ceil(), bottom);
+            row = self.rect(row, 0., top, (cx - radius + light / 2.).round(), bottom);
         }
         if radius <= 0. {
             return row;
