@@ -14,6 +14,8 @@ mod activity_sidebar_tests;
 mod alternate_scroll_tests;
 #[path = "bindings_integration_tests.rs"]
 mod bindings_integration_tests;
+#[path = "block_ui_tests.rs"]
+mod block_ui_tests;
 #[path = "blur_tests.rs"]
 mod blur_tests;
 #[path = "clipboard_read_tests.rs"]
@@ -1012,11 +1014,12 @@ fn with_tabs(mut ws: Workspace, active: &str) -> (Workspace, flume::Receiver<Hos
             "windows": [
                 {"window_id": "single", "label": "server", "focused_block_id": "block:a",
                  "layers": [{"kind": "tiled", "layout": {"block_id": "block:a"},
-                    "blocks": [{"block_id": "block:a"}]}]},
+                    "blocks": [{"block_id": "block:a", "creator_name": "com.superlogical.terminal"}]}]},
                 {"window_id": "split", "label": "dev", "focused_block_id": "block:b",
                  "layers": [{"kind": "tiled", "layout": {"split": {"direction": "horizontal", "ratio": 0.5,
                     "before": {"block_id": "block:b"}, "after": {"block_id": "block:c"}}},
-                    "blocks": [{"block_id": "block:b"}, {"block_id": "block:c"}]}]}
+                    "blocks": [{"block_id": "block:b", "creator_name": "com.superlogical.terminal"},
+                        {"block_id": "block:c", "creator_name": "com.superlogical.terminal"}]}]}
             ]
         }))
         .expect("a view"),

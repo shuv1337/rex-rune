@@ -199,6 +199,7 @@ pub(super) async fn declare_themes(
                     &worker.session,
                     block,
                     wanted,
+                    worker.terminal_creator,
                 ))
             })
             .collect()
@@ -212,14 +213,16 @@ pub(super) async fn declare_themes(
         } else {
             1
         };
-        for (session, block, wanted) in due.by_ref().take(limit) {
-            let request = wanted.clone().on(session.clone(), block.clone());
+        for (session, block, wanted, terminal_creator) in due.by_ref().take(limit) {
+            let args = serde_json::to_value(&wanted).context("terminal theme request")?;
+            let (method, payload) =
+                terminal_request(session, block, "set_theme", args, terminal_creator);
             pending.push(
                 Pending::send(
                     control,
                     (session, block, wanted),
-                    SetTheme::NAME,
-                    request,
+                    &method,
+                    payload,
                     input::TIMEOUT,
                 )
                 .await?,

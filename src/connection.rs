@@ -22,7 +22,9 @@ mod active_tab;
 pub mod activity;
 pub mod auto_close;
 mod batch;
+pub mod block_ui;
 use batch::{declare_themes, query_activity};
+use block_ui::{BlockUiExt, terminal_request};
 pub mod clipboard;
 pub mod directory;
 pub mod downloads;
@@ -2088,6 +2090,9 @@ struct PaneWorker {
     commands: flume::Sender<DataCommand>,
     task: tokio::task::JoinHandle<()>,
     size: Option<(u16, u16, u16, u16)>,
+    /// Made by the terminal creator, so its standard methods use that creator's full names.
+    /// Plugin terminal-UI blocks answer them through `block.method` instead.
+    terminal_creator: bool,
 }
 impl Drop for PaneWorker {
     fn drop(&mut self) {
@@ -2459,17 +2464,18 @@ fn replace_view(
             if old.revision > view.revision {
                 return;
             }
-            let previous: HashSet<_> = view_blocks(old).collect();
-            let current: HashSet<_> = view_blocks(&view).collect();
+            let previous: HashSet<_> = terminal_ui_blocks(old).collect();
+            let current: HashSet<_> = terminal_ui_blocks(&view).collect();
             let gone: Vec<_> = previous.difference(&current).cloned().collect();
-            added = current.difference(&previous).cloned().collect();
+            let previous_ports: HashSet<_> = view_blocks(old).collect();
+            let current_ports: HashSet<_> = view_blocks(&view).collect();
+            added = current_ports.difference(&previous_ports).cloned().collect();
             for block in gone {
                 // A window transferred to another session takes its blocks along: they
                 // left this view but are not closed, so keep what is known about them.
-                if m.views
-                    .iter()
-                    .any(|(other, view)| other != id && view_blocks(view).any(|b| b == block))
-                {
+                if m.views.iter().any(|(other, view)| {
+                    other != id && terminal_ui_blocks(view).any(|b| b == block)
+                }) {
                     continue;
                 }
                 // An undoable close removes the block from the view and ends its stream
@@ -2659,7 +2665,7 @@ async fn list_within(
             let blocks: Vec<String> = m
                 .views
                 .remove(&id)
-                .map(|view| view_blocks(&view).collect())
+                .map(|view| terminal_ui_blocks(&view).collect())
                 .unwrap_or_default();
             for block in &blocks {
                 m.forget_block(block);
@@ -2702,7 +2708,7 @@ fn reconcile(
                         .iter()
                         .flat_map(|w| &w.layers)
                         .flat_map(|l| &l.blocks)
-                        .any(|b| b.block_id.as_ref() == Some(id))
+                        .any(|b| b.block_id.as_ref() == Some(id) && b.is_terminal_ui())
                 })
         })
         .map(|(id, _)| id.clone())
@@ -2728,7 +2734,7 @@ fn reconcile(
                 let Some(id) = &block.block_id else {
                     continue;
                 };
-                if block.creator_name.as_deref() != Some("com.superlogical.terminal") {
+                if !block.is_terminal_ui() {
                     continue;
                 }
                 if !crate::layout::block_visible(window, layer, id) {
@@ -2819,6 +2825,7 @@ fn reconcile(
                 commands,
                 task,
                 size: seeded,
+                terminal_creator: block.is_terminal_creator(),
             },
         );
     }
@@ -2967,12 +2974,25 @@ fn next_slot_attach(m: &HostModel, state: &ControlState) -> Option<String> {
         .cloned()
 }
 
+/// Blocks made by the terminal creator. Their methods and events carry terminal-only
+/// features (activity, ports, Program Resume, clipboard copies, titles), so those features
+/// keep this narrower list while terminal rendering uses [`terminal_ui_blocks`].
 fn view_blocks(view: &session::ViewResponse) -> impl Iterator<Item = String> + '_ {
     view.windows
         .iter()
         .flat_map(|w| &w.layers)
         .flat_map(|l| &l.blocks)
         .filter(|b| b.creator_name.as_deref() == Some(activity::TERMINAL))
+        .filter_map(|b| b.block_id.clone())
+}
+
+/// Every block in the view with a terminal interface, including plugin blocks.
+fn terminal_ui_blocks(view: &session::ViewResponse) -> impl Iterator<Item = String> + '_ {
+    view.windows
+        .iter()
+        .flat_map(|w| &w.layers)
+        .flat_map(|l| &l.blocks)
+        .filter(|b| b.is_terminal_ui())
         .filter_map(|b| b.block_id.clone())
 }
 
@@ -2996,7 +3016,7 @@ fn remove_session(
         m.sessions.retain(|s| s.session_id != id);
         m.background_views.remove(id);
         if let Some(view) = m.views.remove(id) {
-            for block in view_blocks(&view) {
+            for block in terminal_ui_blocks(&view) {
                 m.forget_block(&block);
                 forgotten.push(block);
             }
@@ -3228,7 +3248,7 @@ async fn handle_event(
                         let blocks: Vec<String> = m
                             .views
                             .get(id)
-                            .map(|v| view_blocks(v).collect())
+                            .map(|v| terminal_ui_blocks(v).collect())
                             .unwrap_or_default();
                         (has_view || m.selected.as_deref() == Some(id), blocks)
                     };
@@ -3244,7 +3264,7 @@ async fn handle_event(
                                     .expect("host model")
                                     .views
                                     .get(id)
-                                    .map(|v| view_blocks(v).collect())
+                                    .map(|v| terminal_ui_blocks(v).collect())
                                     .unwrap_or_default();
                                 forget.extend(new_blocks);
                             }
@@ -3427,6 +3447,22 @@ async fn handle_event(
                         event.seq,
                         &event.payload["payload"],
                     );
+                }
+                return Ok(());
+            }
+            // A block plugin can crash and come back with a new interface and availability.
+            // The event carries no metadata, so read the view again when it names a block we
+            // show.
+            if event.payload["name"].as_str() == Some("block_availability_changed") {
+                if let Some(id) = event.session_id.as_deref()
+                    && shared
+                        .model
+                        .lock()
+                        .expect("host model")
+                        .views
+                        .contains_key(id)
+                {
+                    refresh_for_event(control, shared, state, sweep, id).await?;
                 }
                 return Ok(());
             }
@@ -5391,7 +5427,7 @@ fn has_opening_panes(
     };
     window.layers.iter().any(|layer| {
         layer.blocks.iter().any(|b| {
-            b.creator_name.as_deref() == Some("com.superlogical.terminal")
+            b.is_terminal_ui()
                 && b.block_id.as_deref().is_some_and(|id| {
                     crate::layout::block_visible(window, layer, id) && !workers.contains_key(id)
                 })
@@ -5452,7 +5488,7 @@ async fn bring_up(
         focus_generation,
         size,
     } = arrival;
-    let (epoch, client_id, window_id, claim, blocks, already_ours, lone_tiled) = {
+    let (epoch, client_id, window_id, claim, blocks, already_ours, plugin_blocks, lone_tiled) = {
         let m = shared.model.lock().expect("host model");
         // Re-check live window focus right before claiming/resizing, and never take ownership
         // in experimental workspace-slot mode.
@@ -5470,6 +5506,7 @@ async fn bring_up(
         let mut sole_tiled_unzoomed = !crate::layout::any_zoomed(window);
         let mut blocks = Vec::new();
         let mut already_ours = Vec::new();
+        let mut plugin_blocks = HashSet::new();
         for layer in &window.layers {
             for b in &layer.blocks {
                 let Some(id) = b.block_id.as_ref() else {
@@ -5482,10 +5519,11 @@ async fn bring_up(
                 if layer.kind != "tiled" {
                     sole_tiled_unzoomed = false;
                 }
-                if b.creator_name.as_deref() == Some("com.superlogical.terminal")
-                    && !workers.contains_key(id)
-                {
+                if b.is_terminal_ui() && !workers.contains_key(id) {
                     let ours = b.owner.as_deref().is_none_or(|o| o == m.client_id);
+                    if !b.is_terminal_creator() {
+                        plugin_blocks.insert(id.to_owned());
+                    }
                     blocks.push(id.clone());
                     already_ours.push(ours);
                 }
@@ -5498,6 +5536,7 @@ async fn bring_up(
             claim,
             blocks,
             already_ours,
+            plugin_blocks,
             visible_total == 1 && sole_tiled_unzoomed,
         )
     };
@@ -5526,11 +5565,14 @@ async fn bring_up(
         && let (Some((cols, rows, w, h)), [block]) = (size, blocks.as_slice())
     {
         let args = json!({"columns":cols,"rows":rows,"cell_width_px":w,"cell_height_px":h});
-        pipe.detach(
-            "com.superlogical.terminal.resize",
-            json!({"session_id":session,"block_id":block,"args":args}),
-        )
-        .await?;
+        let (method, payload) = terminal_request(
+            session,
+            block,
+            "resize",
+            args,
+            !plugin_blocks.contains(block),
+        );
+        pipe.detach(&method, payload).await?;
         sized = Some((block.clone(), (cols, rows, w, h)));
     }
     let mut themes = Vec::new();
@@ -5552,8 +5594,15 @@ async fn bring_up(
             if state.themed.get(block) == Some(theme) {
                 continue;
             }
-            let request = theme.clone().on(session.to_owned(), block.clone());
-            themes.push((block, *ours, pipe.detach(SetTheme::NAME, request).await?));
+            let args = serde_json::to_value(theme).context("terminal theme request")?;
+            let (method, payload) = terminal_request(
+                session,
+                block,
+                "set_theme",
+                args,
+                !plugin_blocks.contains(block),
+            );
+            themes.push((block, *ours, pipe.detach(&method, payload).await?));
         }
     }
     let connect = |block: &str| json!({"session_id":session,"block_id":block,"data_ref_id":"terminal","subprotocol":wire::PROTOCOL});
@@ -6109,7 +6158,7 @@ async fn handle_command(
                             .iter()
                             .flat_map(|w| &w.layers)
                             .flat_map(|l| &l.blocks)
-                            .any(|b| b.creator_name.as_deref() == Some("com.superlogical.terminal"))
+                            .any(|b| b.is_terminal_ui())
                     })
                 };
                 if terminal {
@@ -6442,7 +6491,14 @@ async fn handle_command(
                 }
                 Command::Resize(cols, rows, w, h) => {
                     worker.size = Some((cols, rows, w, h));
-                    resize(control, &session, &block, cols, rows, w, h).await?;
+                    resize(
+                        control,
+                        &session,
+                        &block,
+                        (cols, rows, w, h),
+                        worker.terminal_creator,
+                    )
+                    .await?;
                     if let Some(receipt) = receipt {
                         receipt.complete();
                     }
@@ -6475,16 +6531,18 @@ async fn handle_command(
                 // Neither is input: the block is not claimed. A refusal becomes the host's
                 // notice and a transport failure reconnects; either way it is not sent again.
                 verb @ (Command::Reset | Command::Clear) => {
-                    let method = match verb {
-                        Command::Reset => "com.superlogical.terminal.reset",
-                        _ => "com.superlogical.terminal.clear",
+                    let short = match verb {
+                        Command::Reset => "reset",
+                        _ => "clear",
                     };
-                    request(
-                        control,
-                        method,
-                        json!({"session_id":session,"block_id":block,"args":{}}),
-                    )
-                    .await?;
+                    let (method, payload) = terminal_request(
+                        &session,
+                        &block,
+                        short,
+                        json!({}),
+                        worker.terminal_creator,
+                    );
+                    request(control, &method, payload).await?;
                     if let Some(receipt) = receipt {
                         receipt.complete();
                     }
@@ -6720,7 +6778,15 @@ async fn replay_sizes(
         {
             continue;
         }
-        match resize(control, &worker.session, block, cols, rows, w, h).await {
+        match resize(
+            control,
+            &worker.session,
+            block,
+            (cols, rows, w, h),
+            worker.terminal_creator,
+        )
+        .await
+        {
             Ok(()) => {}
             Err(error)
                 if matches!(
@@ -6740,12 +6806,12 @@ async fn resize(
     control: &mut Client,
     session: &str,
     block: &str,
-    cols: u16,
-    rows: u16,
-    w: u16,
-    h: u16,
+    (cols, rows, w, h): (u16, u16, u16, u16),
+    terminal_creator: bool,
 ) -> Result<()> {
-    request(control, "com.superlogical.terminal.resize", json!({"session_id":session,"block_id":block,"args":{"columns":cols,"rows":rows,"cell_width_px":w,"cell_height_px":h}})).await?;
+    let args = json!({"columns":cols,"rows":rows,"cell_width_px":w,"cell_height_px":h});
+    let (method, payload) = terminal_request(session, block, "resize", args, terminal_creator);
+    request(control, &method, payload).await?;
     Ok(())
 }
 
