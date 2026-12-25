@@ -114,6 +114,11 @@ async fn start_forward(host: &HostConnection, port: u16) {
         host.model.lock().unwrap().ssh_problem == Some(crate::ssh::Problem::AuthFailed)
     })
     .await;
+    offer_port(host, port);
+}
+
+/// Reports a listening port in the selected session and forwards it.
+pub(super) fn offer_port(host: &HostConnection, port: u16) {
     let report = crate::ports::PortSnapshot::parse(&json!({
         "ports":[{"port":port, "address":"0.0.0.0", "protocol":"tcp"}]
     }));

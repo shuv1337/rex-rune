@@ -1015,15 +1015,16 @@ impl HostModel {
         self.retries_paused && !self.connected
     }
 
-    /// The connection status as a sentence: `status`, or that nothing happens until Retry.
+    /// The connection status as a sentence: `status`, or that nothing happens until Retry,
+    /// with the last failure if there was one.
     pub fn status_line(&self) -> String {
         if !self.awaits_retry() {
             return self.status.clone();
         }
         let hint = "Automatic retries paused. Press Retry to connect.";
-        match self.status.trim_start_matches("Disconnected · ") {
-            "" => hint.into(),
-            why => format!("{hint} Last error: {why}"),
+        match self.status.strip_prefix("Disconnected · ") {
+            Some(why) if !why.is_empty() => format!("{hint} Last error: {why}"),
+            _ => hint.into(),
         }
     }
 
@@ -3520,6 +3521,19 @@ pub enum AutoRetry {
     PausedUntilAsked,
 }
 
+/// Why a host worker's attempt ended without an error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttemptEnd {
+    /// The worker is done.
+    Quit,
+    /// Nothing was tried: the host waits until asked.
+    Held,
+    /// A person asked to connect again.
+    Reconnect,
+    /// This client stopped the server, which asks for no new connection.
+    Stopped,
+}
+
 /// What a host connection starts with.
 struct Startup {
     auto_retry: AutoRetry,
@@ -3595,8 +3609,8 @@ async fn run_host(
         if !held {
             shared.update_if(|m| std::mem::take(&mut m.retries_paused));
         }
-        let result: Result<bool> = async {
-            if held { return Ok(false); }
+        let result: Result<AttemptEnd> = async {
+            if held { return Ok(AttemptEnd::Held); }
             let endpoint = match &ssh {
                 Some(target) => {
                     shared.status("Connecting over SSH…", false);
@@ -3625,11 +3639,14 @@ async fn run_host(
                         tokio::select! {
                             result = &mut opening => break result?,
                             command = commands.recv_async(), if forwards.has_jobs() => {
-                                let Ok(command) = command else { return Ok(true) };
-                                if matches!(command, HostCommand::Shutdown) { return Ok(true); }
-                                if !forwards.handle(&command) {
-                                    deferred_commands.push_back(command);
+                                let Ok(command) = command else { return Ok(AttemptEnd::Quit) };
+                                if matches!(command, HostCommand::Shutdown) { return Ok(AttemptEnd::Quit); }
+                                if forwards.handle(&command) { continue; }
+                                if let HostCommand::PauseRetries(pause) = command {
+                                    paused = pause && ssh.is_some();
+                                    continue;
                                 }
+                                deferred_commands.push_back(command);
                             }
                         }
                     };
@@ -3827,6 +3844,26 @@ async fn run_host(
             state.prune(&shared.model.lock().expect("host model"));
             shared.update(|m| m.ssh_problem = None);
             shared.status("Connected", true);
+            // A paused host gets one attempt per request, and Retry pressed again while this
+            // one was connecting asked for it. The rest keeps its order.
+            if ssh.is_some() {
+                let queued: Vec<_> = deferred_commands.drain(..).chain(commands.try_iter()).collect();
+                for command in queued {
+                    if forwards.handle(&command) { continue; }
+                    match command {
+                        HostCommand::Shutdown => {
+                            let _ = control.close().await;
+                            return Ok(AttemptEnd::Quit);
+                        }
+                        HostCommand::PauseRetries(pause) => paused = pause,
+                        HostCommand::Reconnect if paused => {}
+                        command => deferred_commands.push_back(command),
+                    }
+                }
+                if paused {
+                    deferred_commands.retain(|command| !matches!(command, HostCommand::Reconnect));
+                }
+            }
             reconcile(&endpoint, shared, &sender, &mut workers, &state, false);
             replay_sizes(&mut control, shared, &mut workers).await?;
             reconcile(&endpoint, shared, &sender, &mut workers, &state, false);
@@ -4252,10 +4289,15 @@ async fn run_host(
                     } => {
                         // Closing is best effort: the Shutdown is spent, so a server already
                         // gone must not send the worker into a reconnect.
-                        let Ok(mut command) = command else { let _ = control.close().await; return Ok(true); };
-                        if matches!(command, HostCommand::Shutdown) { let _ = control.close().await; return Ok(true); }
+                        let Ok(mut command) = command else { let _ = control.close().await; return Ok(AttemptEnd::Quit); };
+                        if matches!(command, HostCommand::Shutdown) { let _ = control.close().await; return Ok(AttemptEnd::Quit); }
                         if forwards.handle(&command) { continue; }
-                        if matches!(command, HostCommand::Reconnect) { return Ok(false); }
+                        // Never behind an input fence, which a later Reconnect passes.
+                        if let HostCommand::PauseRetries(pause) = command {
+                            paused = pause && ssh.is_some();
+                            continue;
+                        }
+                        if matches!(command, HostCommand::Reconnect) { return Ok(AttemptEnd::Reconnect); }
                         if let HostCommand::Prompts(enabled) = command {
                             prompts_enabled = enabled;
                             state.prompts_enabled = enabled;
@@ -4441,10 +4483,6 @@ async fn run_host(
                             ssh_auth_sock = socket;
                             continue;
                         }
-                        if let HostCommand::PauseRetries(pause) = command {
-                            paused = pause && ssh.is_some();
-                            continue;
-                        }
                         if let HostCommand::StopServer { epoch } = command {
                             if epoch != shared.model.lock().expect("host model").connection_epoch {
                                 shared.update(|m| m.notice = Some("Stop not sent: the connection changed. Review Stop server again.".into()));
@@ -4468,7 +4506,7 @@ async fn run_host(
                                     });
                                     // The API replies before shutdown and asks the caller to close.
                                     let _ = control.close().await;
-                                    return Ok(false);
+                                    return Ok(AttemptEnd::Stopped);
                                 }
                                 Err(error) => {
                                     let api = error.downcast_ref::<rexrs::Error>().and_then(|e| e.api());
@@ -4744,6 +4782,12 @@ async fn run_host(
                                 &mut deferred_commands,
                                 &commands,
                             );
+                            // The scan can stop at a pause, which must not wait behind a fence.
+                            if let Some(&HostCommand::PauseRetries(pause)) = deferred_commands.back() {
+                                forwards.handle(&HostCommand::PauseRetries(pause));
+                                paused = pause && ssh.is_some();
+                                deferred_commands.pop_back();
+                            }
                         }
                         let navigation = match &command { HostCommand::Navigate { id, .. } => Some(*id), _ => None };
                         let outcome = handle_command(
@@ -4801,17 +4845,16 @@ async fn run_host(
             }
         }.await;
         tunnel = None;
-        // A paused host gets one attempt per request: Retry pressed again while that attempt
-        // was still connecting asked for this one, not for another after it fails.
-        let mut during_attempt =
-            if paused && !held && !shared.model.lock().expect("host model").connected {
-                deferred_commands.len() + commands.len()
-            } else {
-                0
-            };
+        // The same for an attempt that failed before it connected: what is queued by now was
+        // asked for while it ran.
+        let mut during_attempt = if !held && !shared.model.lock().expect("host model").connected {
+            deferred_commands.len() + commands.len()
+        } else {
+            0
+        };
         tailscale::connection_lost(shared);
         pairing::connection_lost(shared);
-        if matches!(result, Ok(true)) {
+        if matches!(result, Ok(AttemptEnd::Quit)) {
             deferred_commands.clear();
             shared.update(|m| {
                 m.prompt_events.clear();
@@ -4826,11 +4869,12 @@ async fn run_host(
                 .as_ref()
                 .err()
                 .and_then(crate::ssh::Problem::from_error);
-            m.retries_paused = paused && (held || result.is_err());
+            m.retries_paused = paused && !matches!(result, Ok(AttemptEnd::Reconnect));
         });
         shared.status(
             match &result {
-                _ if held => String::new(),
+                Ok(AttemptEnd::Held) => String::new(),
+                Ok(AttemptEnd::Stopped) if paused => String::new(),
                 Err(e) => format!("Disconnected · {e:#}"),
                 _ => "Reconnecting…".into(),
             },
@@ -4846,7 +4890,7 @@ async fn run_host(
             retain_visible_workers(shared, &mut workers, &HashSet::new());
         }
         // A paused host asked to reconnect while it was connected makes its one attempt now.
-        let mut retry_now = paused && !held && result.is_ok();
+        let mut retry_now = paused && matches!(result, Ok(AttemptEnd::Reconnect));
         let mut delay = None;
         loop {
             // Settle the older, deferred work before reading newer commands or starting

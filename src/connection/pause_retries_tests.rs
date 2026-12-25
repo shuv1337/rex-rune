@@ -1,6 +1,6 @@
 //! Paused automatic retries for `ssh://` hosts (#506): how often `ssh` runs, counted through a
 //! fake one, since each run can prompt a hardware key.
-use super::ssh_agent_tests::{accept_unix, spawn_with_fake_ssh, wait_for};
+use super::ssh_agent_tests::{accept_unix, offer_port, spawn_with_fake_ssh, wait_for};
 use super::*;
 use tokio::net::UnixListener;
 
@@ -69,6 +69,98 @@ const REFUSED: &str = "sleep 0.3
 echo 'tester@touch-key: Permission denied (publickey).' >&2
 exit 255";
 
+/// A Rex server behind the fake `ssh -L`, for one connection at a time.
+struct Server {
+    dir: tempfile::TempDir,
+    /// Ends the live connection.
+    drops: Arc<tokio::sync::Notify>,
+    /// The methods asked for after bootstrap. Only `server.stop` is answered.
+    asked: Arc<Mutex<Vec<String>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Server {
+    fn start() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(dir.path().join("rex.sock")).unwrap();
+        let drops = Arc::new(tokio::sync::Notify::new());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (dropped, seen) = (drops.clone(), asked.clone());
+        let task = tokio::spawn(async move {
+            loop {
+                let mut ws = accept_unix(&listener).await;
+                let _hello = ws.next().await;
+                ws.send(Message::Text(
+                    json!({
+                        "type": "welcome", "protocol": "rex.control.v1", "api_revision": 13,
+                        "limits": {"max_message_bytes": 65536},
+                        "client": {"id": "client:touch", "reconnect_token": "tok"}
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                // Read until told to drop, or until the client leaves.
+                loop {
+                    let message = tokio::select! {
+                        () = dropped.notified() => break,
+                        message = ws.next() => message,
+                    };
+                    let Some(Ok(message)) = message else { break };
+                    let Ok(text) = message.to_text() else {
+                        continue;
+                    };
+                    let Ok(request) = serde_json::from_str::<Value>(text) else {
+                        continue;
+                    };
+                    let method = request["method"].as_str().unwrap_or_default().to_owned();
+                    let payload = match method.as_str() {
+                        "session.bootstrap" => serde_json::to_value(boot()).unwrap(),
+                        "server.stop" => json!({}),
+                        _ => {
+                            seen.lock().unwrap().push(method);
+                            continue;
+                        }
+                    };
+                    let reply = json!({
+                        "type": "response", "id": request["id"], "seq": 1, "payload": payload
+                    });
+                    ws.send(Message::Text(reply.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        Self {
+            dir,
+            drops,
+            asked,
+            task,
+        }
+    }
+
+    /// What the fake `ssh` does to reach this server, half a second after it is asked. A
+    /// managed port forward only stays open.
+    fn tunnel(&self) -> String {
+        format!(
+            r#"case "$forward" in
+127.0.0.1) exec sleep 30 ;;
+?*) ln -sf '{}' "$forward"; exec cat ;;
+esac
+sleep 0.5
+printf 'sock /run/rex/server.sock\n'"#,
+            self.dir.path().join("rex.sock").display()
+        )
+    }
+}
+
 #[tokio::test]
 async fn a_paused_ssh_host_tries_once_per_request_and_retries_again_once_resumed() {
     let f = Fixture::new(AutoRetry::Paused, REFUSED);
@@ -126,52 +218,8 @@ async fn pausing_between_automatic_retries_stops_them() {
 
 #[tokio::test]
 async fn a_paused_host_waits_at_launch_and_after_its_connection_drops() {
-    let dir = tempfile::tempdir().unwrap();
-    let server_sock = dir.path().join("rex.sock");
-    let listener = UnixListener::bind(&server_sock).unwrap();
-    let drops = Arc::new(tokio::sync::Notify::new());
-    let dropped = drops.clone();
-    let server = tokio::spawn(async move {
-        loop {
-            let mut ws = accept_unix(&listener).await;
-            let _hello = ws.next().await;
-            for reply in [
-                json!({
-                    "type": "welcome", "protocol": "rex.control.v1", "api_revision": 13,
-                    "limits": {"max_message_bytes": 65536},
-                    "client": {"id": "client:touch", "reconnect_token": "tok"}
-                }),
-                json!({"type": "response", "id": Value::Null, "seq": 1, "payload": boot()}),
-            ] {
-                let mut reply = reply;
-                if reply["type"] == "response" {
-                    let request = ws.next().await.unwrap().unwrap();
-                    let request: Value = serde_json::from_str(request.to_text().unwrap()).unwrap();
-                    reply["id"] = request["id"].clone();
-                }
-                ws.send(Message::Text(reply.to_string().into()))
-                    .await
-                    .unwrap();
-            }
-            // Read until told to drop, or until the client leaves.
-            tokio::select! {
-                () = dropped.notified() => {}
-                () = async { while let Some(Ok(_)) = ws.next().await {} } => {}
-            }
-        }
-    });
-    let f = Fixture::new(
-        AutoRetry::PausedUntilAsked,
-        &format!(
-            r#"if [ -n "$forward" ]; then
-  ln -sf '{}' "$forward"
-  exec cat
-fi
-printf 'sock /run/rex/server.sock\n'"#,
-            server_sock.display()
-        ),
-    );
-    let lookups = |host: &Fixture| host.attempts();
+    let server = Server::start();
+    let f = Fixture::new(AutoRetry::PausedUntilAsked, &server.tunnel());
 
     // Not the host in front at launch: nothing runs until it is asked for.
     f.until(HostModel::awaits_retry).await;
@@ -182,12 +230,12 @@ printf 'sock /run/rex/server.sock\n'"#,
     );
     f.send(HostCommand::Reconnect);
     connected(&f.host).await;
-    let once = lookups(&f);
+    let once = f.attempts();
     assert!(once > 0);
     assert!(!f.host.model.lock().unwrap().awaits_retry());
 
     // A dropped connection waits for Retry.
-    drops.notify_one();
+    server.drops.notify_one();
     f.until(HostModel::awaits_retry).await;
     f.stays_at(once).await;
 
@@ -201,11 +249,10 @@ printf 'sock /run/rex/server.sock\n'"#,
     f.send(HostCommand::Reconnect);
     f.until(|m| m.connected && m.connection_epoch == epoch + 1)
         .await;
-    assert_eq!(lookups(&f), once * 3);
-    drops.notify_one();
+    assert_eq!(f.attempts(), once * 3);
+    server.drops.notify_one();
     f.until(HostModel::awaits_retry).await;
     f.stays_at(once * 3).await;
-    server.abort();
 }
 
 #[tokio::test]
@@ -273,4 +320,121 @@ async fn a_dropped_port_forward_waits_for_retry_while_paused() {
     let result = tokio::time::timeout(LIMIT, forward(program).run(stopped, report));
     assert_eq!(result.await.unwrap(), Some("Automatic retries paused"));
     assert_eq!(count(), 2);
+}
+
+#[test]
+fn only_a_failure_is_told_as_the_last_error() {
+    let hint = "Automatic retries paused. Press Retry to connect.";
+    let line = |status: &str| {
+        HostModel {
+            retries_paused: true,
+            status: status.into(),
+            ..Default::default()
+        }
+        .status_line()
+    };
+    for status in ["", "Reconnecting…", "Disconnected · "] {
+        assert_eq!(line(status), hint, "{status:?}");
+    }
+    assert_eq!(
+        line("Disconnected · ssh touch: timed out"),
+        format!("{hint} Last error: ssh touch: timed out")
+    );
+}
+
+#[tokio::test]
+async fn retry_pressed_again_during_an_attempt_that_connects_adds_none() {
+    // A port forward makes the worker read commands while `ssh` still runs.
+    for (forwarding, pause_first) in [(false, false), (true, false), (false, true)] {
+        let case = format!("forwarding {forwarding}, pausing first {pause_first}");
+        let server = Server::start();
+        let start = if pause_first {
+            AutoRetry::On
+        } else {
+            AutoRetry::PausedUntilAsked
+        };
+        let f = Fixture::new(start, &server.tunnel());
+        if !pause_first {
+            f.until(HostModel::awaits_retry).await;
+        }
+        if forwarding {
+            offer_port(&f.host, 4321);
+        }
+        if pause_first {
+            f.send(HostCommand::Reconnect);
+            f.send(HostCommand::PauseRetries(true));
+        } else {
+            f.send(HostCommand::Reconnect);
+        }
+        wait_for(LIMIT, || f.attempts() == 1).await;
+        f.send(HostCommand::Reconnect);
+        f.send(HostCommand::Reconnect);
+        connected(&f.host).await;
+        assert_eq!(
+            f.host.model.lock().unwrap().port_forwards.len(),
+            usize::from(forwarding),
+            "{case}"
+        );
+        let once = f.attempts();
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        {
+            let model = f.host.model.lock().unwrap();
+            assert!(model.connected, "{case}");
+            assert_eq!(model.connection_epoch, 1, "{case}");
+        }
+        assert_eq!(f.attempts(), once, "{case}");
+
+        // Asked for on the live connection, it still reconnects.
+        f.send(HostCommand::Reconnect);
+        f.until(|m| m.connected && m.connection_epoch == 2).await;
+        assert_eq!(f.attempts(), once * 2, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn stopping_the_server_leaves_a_paused_host_waiting() {
+    let server = Server::start();
+    let f = Fixture::new(AutoRetry::Paused, &server.tunnel());
+    connected(&f.host).await;
+    let once = f.attempts();
+    f.send(HostCommand::StopServer { epoch: 1 });
+    f.until(HostModel::awaits_retry).await;
+    {
+        let model = f.host.model.lock().unwrap();
+        assert_eq!(model.server_stop_result.as_deref(), Some(STOP_ACCEPTED));
+        assert_eq!(
+            model.status_line(),
+            "Automatic retries paused. Press Retry to connect."
+        );
+    }
+    f.stays_at(once).await;
+    f.send(HostCommand::Reconnect);
+    connected(&f.host).await;
+    assert_eq!(f.attempts(), once * 2);
+}
+
+#[tokio::test]
+async fn a_pause_never_waits_behind_a_running_action() {
+    let server = Server::start();
+    let f = Fixture::new(AutoRetry::On, &server.tunnel());
+    connected(&f.host).await;
+    f.send(HostCommand::Action {
+        generation: 1,
+        request: Box::new(rexrs::api::client::Action::new("test.hold")),
+        window: ActionWindow::Session,
+    });
+    let asked = server.asked.clone();
+    wait_for(LIMIT, || {
+        asked.lock().unwrap().iter().any(|m| m == "client.action")
+    })
+    .await;
+    f.send(HostCommand::PauseRetries(true));
+    f.send(HostCommand::Reconnect);
+
+    // The host was paused by then, so the request is its one attempt, and it stays paused.
+    f.until(|m| m.connected && m.connection_epoch == 2).await;
+    let twice = f.attempts();
+    server.drops.notify_one();
+    f.until(HostModel::awaits_retry).await;
+    f.stays_at(twice).await;
 }

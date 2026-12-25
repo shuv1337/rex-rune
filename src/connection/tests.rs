@@ -53,6 +53,7 @@ mod server_controls_tests;
 mod server_info_tests;
 #[path = "session_close_tests.rs"]
 mod session_close_tests;
+#[cfg(unix)]
 #[path = "ssh_agent_tests.rs"]
 mod ssh_agent_tests;
 #[path = "status_sweep_tests.rs"]

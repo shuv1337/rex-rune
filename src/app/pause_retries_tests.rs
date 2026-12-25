@@ -309,6 +309,49 @@ fn a_shared_host_keeps_the_choice_on_this_client() {
     );
 }
 
+#[test]
+fn a_shared_add_pauses_the_unlinked_host_it_joins() {
+    let (mut ws, rx) = fixture();
+    let source = ws.settings.hosts[0].endpoint.clone();
+    ws.settings.hosts[1].endpoint = "https://other.example".into();
+    let shared = capture_host(&mut ws, 0);
+    ws.shared_hosts.source_override = Some(source);
+    ws.hosts[0].model.connected = true;
+    ws.hosts[0].model.shared =
+        rex_rune::connection::hosts::SharedHostState::Loaded(Default::default());
+    let mut tx = rune::Tx::default();
+    ws.perform(Intent::AddHostManually, &mut tx);
+    {
+        let panel = ws.panel.as_mut().unwrap();
+        panel.inputs[0] = rune::TextEdit::new("touch");
+        panel.inputs[1] = rune::TextEdit::new(SSH);
+        panel.save_shared = true;
+        panel.pause_retries = true;
+    }
+    ws.submit(&mut tx);
+    let Ok(HostCommand::PutSharedHost { id, epoch, .. }) = shared.try_recv() else {
+        panic!("the host goes to the shared list");
+    };
+
+    // A host with that endpoint was saved here before the server answered.
+    ws.settings.hosts[1].endpoint = SSH.into();
+    let record = serde_json::json!({"id": "host:touch", "label": "touch", "endpoints": [SSH]});
+    let result = rex_rune::connection::hosts::WriteResult {
+        id,
+        epoch,
+        kind: rex_rune::connection::hosts::WriteKind::Put,
+        outcome: rex_rune::connection::hosts::WriteOutcome::Put {
+            host: SharedHost::from_value(&record).unwrap(),
+            hash: "h".into(),
+        },
+    };
+    ws.apply_shared_writes(vec![result], &mut tx);
+    assert_eq!(ws.settings.hosts.len(), 2);
+    assert!(ws.is_shared_managed(1));
+    assert!(ws.settings.hosts[1].pauses_retries());
+    assert_eq!(pauses(&rx), [true]);
+}
+
 /// `REX_TEST_SNAP_DIR=… cargo test pause_retries_draw`, by itself.
 #[test]
 fn pause_retries_draw() {

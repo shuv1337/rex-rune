@@ -484,6 +484,9 @@ impl Workspace {
                         {
                             self.settings.hosts[existing].label = record.label;
                             self.settings.hosts[existing].shared = Some(link);
+                            if pause_retries {
+                                self.set_pause_retries(existing, true);
+                            }
                             if !self.slots.in_workspace() {
                                 self.active = existing;
                             }

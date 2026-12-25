@@ -4682,8 +4682,10 @@ impl Workspace {
                         } else {
                             // A new endpoint gets a new connection, which starts with the
                             // choice; otherwise the running one is told.
-                            if self.settings.hosts[host].endpoint != values[1] {
-                                self.settings.hosts[host].pause_retries = pause_retries;
+                            if let Some(saved) = self.settings.hosts.get_mut(host)
+                                && saved.endpoint != values[1]
+                            {
+                                saved.pause_retries = pause_retries;
                             }
                             self.edit_host(host, values[0].clone(), values[1].clone(), shell);
                             self.set_pause_retries(host, pause_retries);
