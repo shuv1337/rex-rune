@@ -729,6 +729,10 @@ fractional high-resolution ticks are recovered. Sidebar, Settings and popup scro
 keep Rune's own wheel step. **Copy on
 selection** and **Primary selection** work as described in [Terminal, search,
 selection and clipboard](terminal.md#selection-and-local-history); both default off.
+**Shift+middle-click paste** (`terminal.shift_middle_click_paste`, off by default and
+saved only when on) appears under Primary selection while that is on, and lets
+Shift+middle-click paste the primary selection into a program that tracks the
+mouse. Turning Primary selection off disables it but keeps the choice.
 **Clipboard read access** (Settings → Terminal → Permissions,
 `terminal.clipboard_read`, default `"ask"` and omitted from `workspace.json` at
 the default; other values `"allow"` and `"deny"`, with unknown values falling
