@@ -153,6 +153,7 @@ pub struct Workspace {
     /// Rune's wheel precision lock is window-scoped.
     pub(super) last_ticked_wheel: Option<(f64, f32)>,
     pub panel: Option<Panel>,
+    pub clipboard_read: super::clipboard_read::State,
     pub(super) ports_watch: Option<super::ports::Watch>,
     pub(super) program_resume_watch: Option<super::program_resume::Watch>,
     pub(super) pairing_watch: Option<(HostId, u64)>,
@@ -529,6 +530,7 @@ impl Workspace {
             terminals: HashMap::new(),
             last_ticked_wheel: None,
             panel: None,
+            clipboard_read: Default::default(),
             ports_watch: None,
             program_resume_watch: None,
             pairing_watch: None,
@@ -816,6 +818,7 @@ impl Workspace {
         self.shared_hosts.last_reconciled.remove(&id);
         self.shared_hosts.last_host_id.remove(&id);
         self.forget_host_prompts(id);
+        self.forget_host_clipboard_read(id);
         self.sync_presence();
     }
 
@@ -1297,6 +1300,7 @@ impl Workspace {
         }
         self.reconcile_copy_mode();
         self.reconcile_focus_history(index, tx);
+        self.reconcile_clipboard_read(tx);
         if let Some(request) = auto_close {
             self.finish_auto_close(index, request);
         }
@@ -1744,6 +1748,9 @@ impl Workspace {
         if !focused {
             if self.panel.as_ref().is_some_and(Panel::is_context_menu) {
                 self.cancel_panel_quiet();
+            }
+            if self.is_clipboard_read_open() {
+                self.dismiss_clipboard_read(None);
             }
             self.cancel_layer_drag();
             self.cancel_slot_drag();
@@ -3947,6 +3954,17 @@ impl Workspace {
             term.end_selection();
         }
         let previous = self.take_panel();
+        if let Some(Panel {
+            kind: PanelKind::ClipboardRead(pending),
+            ..
+        }) = &previous
+        {
+            let now = self.clipboard_read_now(std::time::Instant::now());
+            self.clipboard_read.record_cooldown(
+                (pending.capture.host_id, pending.capture.block.clone()),
+                now,
+            );
+        }
         let target = previous.as_ref().and_then(|p| p.target.clone());
         // Forms and confirmations opened from Settings go back to it; the Add host list
         // does too, and its own forms go back to the list.
@@ -4090,6 +4108,10 @@ impl Workspace {
             self.cancel_open_prompt(None);
             return;
         }
+        if self.is_clipboard_read_open() {
+            self.deny_clipboard_read(None);
+            return;
+        }
         if self.leave_folder_field() {
             return;
         }
@@ -4108,6 +4130,10 @@ impl Workspace {
     pub fn cancel_panel(&mut self, tx: &mut Tx) {
         if self.is_prompt_open() {
             self.cancel_open_prompt(Some(tx));
+            return;
+        }
+        if self.is_clipboard_read_open() {
+            self.deny_clipboard_read(Some(tx));
             return;
         }
         if self.leave_folder_field() {

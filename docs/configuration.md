@@ -130,7 +130,8 @@ these pages:
   count, tab fill, close confirmation, download folder and notice corner.
 - **Terminal**: font picker, style, size, Advanced font settings and ordered
   fallbacks, pane padding, theme, cursor, selection, sequence hints, each host's
-  default shell, new tab working directory and generated titles.
+  default shell, new tab working directory, generated titles and clipboard read
+  permissions.
 - **Shortcuts**, **Integrations** (Rex's skill and hooks for coding agents on this
   machine), **Notifications** (activity in tabs, desktop notifications, optional
   sounds and which program changes notify), **Remote Hosts** (saved hosts,
@@ -727,7 +728,13 @@ receives it. Fractional remainders stay within one destination, and whole notche
 fractional high-resolution ticks are recovered. Sidebar, Settings and popup scrolling
 keep Rune's own wheel step. **Copy on
 selection** and **Primary selection** work as described in [Terminal, search,
-selection and clipboard](terminal.md#selection-and-local-history); both default off. Selection
+selection and clipboard](terminal.md#selection-and-local-history); both default off.
+**Clipboard read access** (Settings → Terminal → Permissions,
+`terminal.clipboard_read`, default `"ask"` and omitted from `workspace.json` at
+the default; other values `"allow"` and `"deny"`, with unknown values falling
+back to `"ask"`) controls whether live programs in the focused, owned terminal
+pane may read the clipboard over OSC 52 ([Clipboard
+(OSC 52)](terminal.md#clipboard-osc-52)). Selection
 foreground/background each offer Theme, Cell foreground and Cell background; equal
 cell-derived colours use the cell's other colour for legibility. Rounded corners
 are opt-in, preserving existing square selections. **Show key sequence hints**
