@@ -325,7 +325,7 @@ fn a_frame_that_changes_nothing_of_the_shadow_sends_nothing() {
     let before = desk.shared.lock().unwrap().requests;
     for _ in 0..100 {
         assert!(shadow.sync(&FLOATS));
-        assert!(!shadow.wants_commit(&FLOATS));
+        assert!(!shadow.wants_frame(&FLOATS));
     }
     desk.host.roundtrip().unwrap();
     assert_eq!(desk.shared.lock().unwrap().requests, before);
@@ -365,8 +365,8 @@ fn a_focus_change_repaints_into_a_released_image_and_a_resize_moves_two_sides() 
     let mut shadow = desk.shadow(None);
     desk.present(&mut shadow, &FLOATS);
     let blurred = Facts { spec: ShadowSpec { active: false, ..SPEC }, ..FLOATS };
-    assert!(shadow.wants_commit(&blurred));
-    assert!(!shadow.wants_commit(&blurred), "one frame is asked for, not one a turn");
+    assert!(shadow.wants_frame(&blurred));
+    assert!(!shadow.wants_frame(&blurred), "one frame is asked for, not one a turn");
     let (_, sent) = desk.present(&mut shadow, &blurred);
     assert_eq!(attached(&sent).len(), 4);
     assert!(!sent.iter().any(|s| matches!(s, Sent::Position { .. } | Sent::Destination { .. })), "nothing moved");
@@ -396,13 +396,21 @@ fn a_compositor_that_keeps_every_image_is_owed_the_next() {
     for width in 400..404 {
         assert!(desk.present(&mut shadow, &of(width)).0);
     }
-    let (synced, sent) = desk.present(&mut shadow, &of(404));
-    assert!(!synced);
-    assert_eq!(sent, [Sent::Commit { surface: desk.window() }]);
-    assert_eq!(shadow.state(), State::Mapped(of(403).spec), "what is on screen");
+    // Each frame that comes while it does is followed by another being asked for, once.
+    for _ in 0..3 {
+        assert!(shadow.pending(&of(404)));
+        assert!(shadow.wants_frame(&of(404)));
+        assert!(!shadow.wants_frame(&of(404)));
+        let (synced, sent) = desk.present(&mut shadow, &of(404));
+        assert!(!synced);
+        assert_eq!(sent, [Sent::Commit { surface: desk.window() }]);
+        assert_eq!(shadow.state(), State::Mapped(of(403).spec), "what is on screen");
+    }
     desk.release();
+    assert!(shadow.wants_frame(&of(404)));
     assert!(desk.present(&mut shadow, &of(404)).0);
     assert_eq!(shadow.state(), State::Mapped(of(404).spec));
+    assert!(!shadow.pending(&of(404)) && !shadow.wants_frame(&of(404)), "nothing is owed any more");
     drop(shadow);
     desk.end();
 }
@@ -414,7 +422,7 @@ fn a_compositor_that_draws_decorations_keeps_its_own_shadow() {
     let Some(desk) = Desk::new(&kwin) else { return };
     let mut shadow = desk.shadow(None);
     assert_eq!(shadow.state(), State::Unsupported);
-    assert!(!shadow.wants_commit(&FLOATS));
+    assert!(!shadow.wants_frame(&FLOATS));
     let (_, sent) = desk.present(&mut shadow, &FLOATS);
     assert_eq!(sent, [Sent::Commit { surface: desk.window() }]);
     drop(shadow);
@@ -459,6 +467,68 @@ fn a_compositor_without_subsurfaces_or_shm_is_left_alone_for_good() {
 }
 
 #[test]
+fn a_strip_that_cannot_be_finished_is_given_back_in_order() {
+    let Some(desk) = Desk::new(&MUTTER) else { return };
+    let shadow = desk.shadow(None);
+    assert!(shadow.try_side(|g, surface, parent| g.attach_subsurface(surface, parent), |g| g.create_region()));
+    assert!(!shadow.try_side(|_, _, _| None, |_| panic!("no region for a strip with no place")));
+    assert!(!shadow.try_side(|g, surface, parent| g.attach_subsurface(surface, parent), |_| None));
+    desk.host.roundtrip().unwrap();
+    assert_eq!(desk.live(), ["wl_surface"], "only the window's");
+    drop(shadow);
+    // Which also says that no surface went before its role.
+    desk.end();
+}
+
+#[test]
+fn a_display_that_dies_under_a_strip_is_sent_no_destroys() {
+    use crate::platform::layer_shell::SharedGlobals;
+    for made in ["surface", "subsurface"] {
+        let Some(desk) = Desk::new(&MUTTER) else { return };
+        let shadow = desk.shadow(None);
+        let display = desk.host.display().id().as_ptr() as usize;
+        assert!(!shadow.try_side(
+            |globals, surface, parent| {
+                if made == "surface" {
+                    SharedGlobals::mark_display_dead(display);
+                }
+                globals.attach_subsurface(surface, parent)
+            },
+            |globals| {
+                SharedGlobals::mark_display_dead(display);
+                globals.create_region()
+            },
+        ));
+        drop(shadow);
+        desk.host.roundtrip().unwrap();
+        let left: &[&str] = if made == "surface" { &["wl_surface"; 2] } else { &["wl_subsurface", "wl_surface", "wl_surface"] };
+        assert_eq!(desk.live(), left, "dead with the {made} made");
+        assert!(!desk.shared.lock().unwrap().sent.iter().any(|s| matches!(s, Sent::Gone { .. })));
+        desk.end();
+    }
+}
+
+#[test]
+fn a_window_too_large_to_paint_is_sent_nothing() {
+    for globals in [&MUTTER[..], &MUTTER[..3]] {
+        for spec in [
+            ShadowSpec { size: (i32::MAX, i32::MAX), ..SPEC },
+            ShadowSpec { scale: 1.0e9, ..SPEC },
+        ] {
+            let Some(desk) = Desk::new(globals) else { return };
+            let mut shadow = desk.shadow(None);
+            let (synced, sent) = desk.present(&mut shadow, &Facts { spec, ..FLOATS });
+            assert!(synced, "nothing is owed");
+            assert_eq!(attached(&sent), []);
+            assert_eq!(desk.shared.lock().unwrap().pools, 0);
+            assert_eq!(desk.live(), ["wl_surface"]);
+            drop(shadow);
+            desk.end();
+        }
+    }
+}
+
+#[test]
 fn a_dead_display_is_never_called_again() {
     // Marked dead by winit's teardown, the socket still open.
     let Some(desk) = Desk::new(&MUTTER) else { return };
@@ -466,6 +536,7 @@ fn a_dead_display_is_never_called_again() {
     desk.present(&mut shadow, &FLOATS);
     let before = desk.shared.lock().unwrap().requests;
     crate::platform::layer_shell::SharedGlobals::mark_display_dead(desk.host.display().id().as_ptr() as usize);
+    assert!(!shadow.pending(&Facts { maximized: true, ..FLOATS }));
     assert!(shadow.sync(&Facts { maximized: true, ..FLOATS }));
     drop(shadow);
     desk.host.roundtrip().unwrap();

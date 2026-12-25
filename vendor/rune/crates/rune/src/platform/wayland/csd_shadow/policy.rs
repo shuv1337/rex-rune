@@ -33,8 +33,9 @@ impl Facts {
     /// The shadow this window should have.
     pub(crate) fn shadow(&self) -> Option<ShadowSpec> {
         let floats = !self.maximized && !self.full_screen && !self.tiled;
-        let ShadowSpec { size, scale, .. } = self.spec;
-        let drawable = size.0 > 0 && size.1 > 0 && scale.is_finite() && scale > 0.0;
+        let ShadowSpec { size, scale, radius, .. } = self.spec;
+        // Not a number is never equal to itself, and would be painted anew every frame.
+        let drawable = size.0 > 0 && size.1 > 0 && scale.is_finite() && scale > 0.0 && radius.is_finite();
         (self.own_frame && self.visible && floats && drawable).then_some(self.spec)
     }
 }
@@ -121,7 +122,7 @@ mod tests {
     const FLOATS: Facts =
         Facts { own_frame: true, visible: true, maximized: false, full_screen: false, tiled: false, spec: SPEC };
 
-    fn off() -> [Facts; 8] {
+    fn off() -> [Facts; 11] {
         [
             Facts { own_frame: false, ..FLOATS },
             Facts { visible: false, ..FLOATS },
@@ -131,6 +132,9 @@ mod tests {
             Facts { spec: ShadowSpec { size: (0, 600), ..SPEC }, ..FLOATS },
             Facts { spec: ShadowSpec { size: (800, 0), ..SPEC }, ..FLOATS },
             Facts { spec: ShadowSpec { scale: 0.0, ..SPEC }, ..FLOATS },
+            Facts { spec: ShadowSpec { scale: f32::INFINITY, ..SPEC }, ..FLOATS },
+            Facts { spec: ShadowSpec { radius: f32::NAN, ..SPEC }, ..FLOATS },
+            Facts { spec: ShadowSpec { radius: f32::INFINITY, ..SPEC }, ..FLOATS },
         ]
     }
 
@@ -138,7 +142,7 @@ mod tests {
     fn only_a_visible_floating_window_with_its_own_frame_has_a_shadow() {
         assert_eq!(FLOATS.shadow(), Some(SPEC));
         for facts in off() {
-            assert_eq!(facts.shadow(), None, "{facts:?}");
+            assert!(facts.shadow().is_none(), "{facts:?}");
         }
     }
 

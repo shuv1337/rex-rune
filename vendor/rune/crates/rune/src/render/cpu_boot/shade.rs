@@ -13,7 +13,9 @@ pub(super) use image::image;
 pub(super) use image_sample::{
     ImageRow, PreparedImage, is_span_opaque, swizzle_opaque_rgba_to_bgra,
 };
-pub(super) use shadow::{SHADOW_INSIDE, ShadowRow, inset_shadow_row, shadow_cov, shadow_row};
+#[cfg(all(feature = "cpu-boot", unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+pub(super) use shadow::ShadowRow;
+pub(super) use shadow::{SHADOW_INSIDE, inset_shadow_row, shadow_cov, shadow_row};
 
 use crate::render::instance::shader_consts;
 use crate::render::{CONTINUOUS_K, Instance, Kind};

@@ -460,8 +460,9 @@ without default features.
   arithmetic (`src/render/cpu_boot/window_shadow.rs`, so it needs `cpu-boot`), and `wire.rs`
   sends it. `src/window/host/csd_shadow.rs` syncs it before each present
   (`host/render/submit.rs`, `linux/cpu_frame.rs`), so it changes with the window's own
-  commit, and at a turn's end (`host/any_host/turn.rs`) asks for a frame when only the
-  shadow changed. The gate is the registry, not `Cx::decoration_mode()`, which reads
+  commit, and at a turn's end (`host/any_host/turn.rs`), when only the shadow changed, asks
+  for a frame, or commits the surface itself for a window the CPU draws. While the
+  compositor holds every shadow buffer both try again a frame later. The gate is the registry, not `Cx::decoration_mode()`, which reads
   `Client` for every borderless window; `RUNE_WAYLAND_CSD_SHADOW=0|1` overrides it.
   `Cx::set_window_corner_radius(radius, continuous)` gives the outline, carried in
   `TitlebarSet` and read back with `Runtime::window_corner_radius()`. The globals and

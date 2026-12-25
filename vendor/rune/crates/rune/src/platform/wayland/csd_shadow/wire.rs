@@ -12,6 +12,7 @@ use std::sync::Arc;
 use wayland_backend::client::ObjectId;
 use wayland_client::Proxy;
 use wayland_client::protocol::wl_buffer::WlBuffer;
+use wayland_client::protocol::wl_region::WlRegion;
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_subsurface::WlSubsurface;
 use wayland_client::protocol::wl_surface::WlSurface;
@@ -19,7 +20,7 @@ use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 
 use super::policy::{self, Facts, ShadowSpec, State, Step};
-use super::raster::{self, BYTES, Strip};
+use super::raster::{self, Sheet, Strip};
 use crate::platform::layer_shell::{BufferHeld, SharedGlobals};
 
 /// How many shadows may wait for the compositor to let go of them. It holds one or two; one that
@@ -36,8 +37,8 @@ pub(crate) struct SurfaceShadow {
     /// Where the sides are placed, as last sent.
     placed: Option<[Strip; 4]>,
     images: Vec<Image>,
-    /// The change a frame was last asked for, so that a frame that brings none isn't asked for
-    /// again.
+    /// The change a frame was last asked for, so that one frame is asked for and not one a turn.
+    /// None again once a frame came for it, whether or not it could be made.
     asked: Option<Step>,
 }
 
@@ -50,17 +51,37 @@ struct Side {
 
 impl Side {
     fn new(globals: &SharedGlobals, parent: &WlSurface) -> Option<Side> {
+        Self::made_of(globals, parent, |surface| globals.attach_subsurface(surface, parent), || globals.create_region())
+    }
+
+    /// `new`, given what makes its subsurface and its input region. Either may fail, and the
+    /// display may die between any two of them: what there is by then is given back.
+    fn made_of(
+        globals: &SharedGlobals,
+        parent: &WlSurface,
+        subsurface: impl FnOnce(&WlSurface) -> Option<WlSubsurface>,
+        region: impl FnOnce() -> Option<WlRegion>,
+    ) -> Option<Side> {
         let surface = globals.create_shadow_surface()?;
-        let Some((subsurface, input)) = globals.attach_subsurface(&surface, parent).zip(globals.create_region()) else {
-            surface.destroy();
+        let Some(subsurface) = subsurface(&surface) else {
+            if globals.is_dead() {
+                std::mem::forget(surface);
+            } else {
+                surface.destroy();
+            }
             return None;
         };
-        subsurface.place_below(parent);
+        let mut side = Side { surface, subsurface, viewport: None };
+        let Some(input) = region() else {
+            side.release(globals.is_dead());
+            return None;
+        };
+        side.subsurface.place_below(parent);
         // An empty region: the pointer goes through to whatever is behind the shadow.
-        surface.set_input_region(Some(&input));
+        side.surface.set_input_region(Some(&input));
         input.destroy();
-        let viewport = globals.create_shadow_viewport(&surface);
-        Some(Side { surface, subsurface, viewport })
+        side.viewport = globals.create_shadow_viewport(&side.surface);
+        Some(side)
     }
 
     fn release(self, dead: bool) {
@@ -82,22 +103,20 @@ struct Image {
     pool: WlShmPool,
     buffers: [WlBuffer; 4],
     held: [BufferHeld; 4],
-    sizes: [(i32, i32); 4],
+    sheet: Sheet,
 }
 
 impl Image {
-    fn new(globals: &SharedGlobals, sizes: [(i32, i32); 4], bytes: &[u8]) -> Option<Image> {
-        let len = i32::try_from(bytes.len()).ok()?;
+    /// `bytes` are `sheet`'s, all of them.
+    fn new(globals: &SharedGlobals, sheet: Sheet, bytes: &[u8]) -> Option<Image> {
         let fd = crate::platform::wayland::drag_source::icon::shm::create_shm_fd(bytes)?;
-        let pool = globals.create_shadow_pool(fd.as_fd(), len)?;
+        let pool = globals.create_shadow_pool(fd.as_fd(), sheet.bytes)?;
         let held: [BufferHeld; 4] = Default::default();
-        let mut offset = 0;
         let buffers = std::array::from_fn(|side| {
-            let at = offset;
-            offset += length(sizes[side]) as i32;
-            globals.create_shadow_buffer(&pool, at, sizes[side], held[side].clone())
+            let plane = sheet.planes[side];
+            globals.create_shadow_buffer(&pool, plane.offset, plane.size, plane.stride, held[side].clone())
         });
-        Some(Image { file: File::from(fd), pool, buffers, held, sizes })
+        Some(Image { file: File::from(fd), pool, buffers, held, sheet })
     }
 
     fn held(&self) -> bool {
@@ -114,10 +133,6 @@ impl Image {
         }
         self.pool.destroy();
     }
-}
-
-fn length(size: (i32, i32)) -> usize {
-    size.0 as usize * size.1 as usize * BYTES
 }
 
 impl SurfaceShadow {
@@ -155,9 +170,27 @@ impl SurfaceShadow {
         self.state
     }
 
-    /// Whether the window needs a commit of its surface for its shadow to follow `facts`. True
-    /// once for each change.
-    pub(crate) fn wants_commit(&mut self, facts: &Facts) -> bool {
+    /// `Side::made_of` for this window, true when it made one, which it gives back.
+    #[cfg(test)]
+    pub(super) fn try_side(
+        &self,
+        subsurface: impl FnOnce(&SharedGlobals, &WlSurface, &WlSurface) -> Option<WlSubsurface>,
+        region: impl FnOnce(&SharedGlobals) -> Option<WlRegion>,
+    ) -> bool {
+        let (globals, parent) = (&*self.globals, self.parent.as_ref().unwrap());
+        Side::made_of(globals, parent, |surface| subsurface(globals, surface, parent), || region(globals))
+            .map(|side| side.release(globals.is_dead()))
+            .is_some()
+    }
+
+    /// Whether the shadow on screen isn't yet the one `facts` ask for.
+    pub(crate) fn pending(&self, facts: &Facts) -> bool {
+        self.state.step(facts) != Step::Keep && !self.globals.is_dead()
+    }
+
+    /// Whether to ask for a frame so that the shadow follows `facts`. True once for each change
+    /// until [`Self::sync`] runs, and then again if that couldn't make it.
+    pub(crate) fn wants_frame(&mut self, facts: &Facts) -> bool {
         let step = self.state.step(facts);
         if step == Step::Keep {
             self.asked = None;
@@ -170,6 +203,7 @@ impl SurfaceShadow {
     /// painted or sent for a window like the last one. False when the compositor holds every
     /// image, and the shadow is owed to a later frame.
     pub(crate) fn sync(&mut self, facts: &Facts) -> bool {
+        self.asked = None;
         let step = self.state.step(facts);
         if step == Step::Keep {
             return true;
@@ -195,7 +229,7 @@ impl SurfaceShadow {
     }
 
     /// Paints and attaches `spec`. `Some(false)` when no image is free, None when the compositor
-    /// or the system lacks something.
+    /// or the system lacks something, or the window is past any size there are pixels for.
     fn map(&mut self, spec: &ShadowSpec) -> Option<bool> {
         if self.sides.is_none() {
             self.sides = Some(self.make_sides()?);
@@ -204,19 +238,19 @@ impl SurfaceShadow {
         let sides = self.sides.as_ref()?;
         let strips = raster::strips(spec.size);
         // Without a viewport a buffer covers whole units: whole pixels of the next scale up.
-        let whole = if sides[0].viewport.is_some() {
+        let whole = if sides.iter().all(|side| side.viewport.is_some()) {
             None
         } else if sides[0].surface.version() >= 3 {
             Some(spec.scale.ceil().max(1.0) as i32)
         } else {
             Some(1)
         };
-        let sizes = strips.map(|strip| strip.pixels(whole.map_or(spec.scale, |n| n as f32)));
+        let sheet = Sheet::new(&strips, whole.map_or(spec.scale, |n| n as f32), whole)?;
 
         self.globals.drain_shadow_events();
         // One of another size will not do again.
         for at in (0..self.images.len()).rev() {
-            if !self.images[at].held() && self.images[at].sizes != sizes {
+            if !self.images[at].held() && self.images[at].sheet != sheet {
                 self.images.swap_remove(at).release(false);
             }
         }
@@ -225,12 +259,9 @@ impl SurfaceShadow {
             return Some(false);
         }
 
-        let mut bytes = vec![0; sizes.iter().copied().map(length).sum()];
-        let mut rest = bytes.as_mut_slice();
-        for (strip, size) in strips.iter().zip(sizes) {
-            let (own, after) = rest.split_at_mut(length(size));
-            raster::paint(spec, strip, size, own);
-            rest = after;
+        let mut bytes = vec![0; usize::try_from(sheet.bytes).ok()?];
+        for (strip, plane) in strips.iter().zip(sheet.planes) {
+            raster::paint(spec, strip, plane.size, &mut bytes[plane.offset as usize..]);
         }
         let image = match free {
             Some(at) => {
@@ -238,7 +269,7 @@ impl SurfaceShadow {
                 &self.images[at]
             }
             None => {
-                self.images.push(Image::new(&self.globals, sizes, &bytes)?);
+                self.images.push(Image::new(&self.globals, sheet, &bytes)?);
                 self.images.last()?
             }
         };
@@ -258,7 +289,8 @@ impl SurfaceShadow {
             side.surface.attach(Some(&image.buffers[n]), 0, 0);
             image.held[n].set();
             if side.surface.version() >= 4 {
-                side.surface.damage_buffer(0, 0, sizes[n].0, sizes[n].1);
+                let (width, height) = sheet.planes[n].size;
+                side.surface.damage_buffer(0, 0, width, height);
             } else {
                 side.surface.damage(0, 0, i32::MAX, i32::MAX);
             }

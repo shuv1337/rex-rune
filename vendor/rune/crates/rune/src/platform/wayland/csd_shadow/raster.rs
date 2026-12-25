@@ -56,11 +56,52 @@ pub(crate) fn strips(size: (i32, i32)) -> [Strip; 4] {
     ]
 }
 
+/// The most one shadow's pixels may take: several times those of an 8K window at twice the scale.
+const MAX_BYTES: i32 = 64 << 20;
+
+/// One strip's place in the memory the four share.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Plane {
+    pub(crate) size: (i32, i32),
+    pub(crate) stride: i32,
+    pub(crate) offset: i32,
+}
+
+/// Where the four strips' pixels are, one after another, and how many bytes they are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Sheet {
+    pub(crate) planes: [Plane; 4],
+    pub(crate) bytes: i32,
+}
+
+impl Sheet {
+    /// `strips` at `scale` device pixels a unit. `whole` is the `wl_surface` buffer scale they
+    /// are shown at in place of a viewport, which every size has to be a multiple of. None for a
+    /// strip with nothing in it, and for more than Wayland's integers or [`MAX_BYTES`] hold.
+    pub(crate) fn new(strips: &[Strip; 4], scale: f32, whole: Option<i32>) -> Option<Self> {
+        let mut planes = [Plane::default(); 4];
+        let mut bytes = 0i32;
+        for (plane, strip) in planes.iter_mut().zip(strips) {
+            if strip.width <= 0 || strip.height <= 0 {
+                return None;
+            }
+            let size = strip.pixels(scale);
+            if whole.is_some_and(|n| n <= 0 || size.0 % n != 0 || size.1 % n != 0) {
+                return None;
+            }
+            let stride = size.0.checked_mul(BYTES as i32)?;
+            *plane = Plane { size, stride, offset: bytes };
+            bytes = stride.checked_mul(size.1).and_then(|len| bytes.checked_add(len)).filter(|&all| all <= MAX_BYTES)?;
+        }
+        Some(Self { planes, bytes })
+    }
+}
+
 /// Fills `out` with `strip`'s premultiplied ARGB8888 pixels, `pixels` of them, rows unpadded.
 pub(crate) fn paint(spec: &ShadowSpec, strip: &Strip, pixels: (i32, i32), out: &mut [u8]) {
     let (columns, rows) = (pixels.0.max(0) as usize, pixels.1.max(0) as usize);
-    let stride = columns * BYTES;
-    if stride == 0 || out.len() < stride * rows {
+    let Some(stride) = columns.checked_mul(BYTES).filter(|&stride| stride > 0) else { return };
+    if stride.checked_mul(rows).is_none_or(|len| out.len() < len) {
         return;
     }
     let size = (spec.size.0 as f32, spec.size.1 as f32);
@@ -285,10 +326,72 @@ mod tests {
     }
 
     #[test]
+    fn a_window_of_one_unit_has_a_shadow_and_one_of_none_has_no_sheet() {
+        assert_eq!(Sheet::new(&strips((0, 0)), 1.0, None), None);
+        assert_eq!(Sheet::new(&strips((1, 0)), 1.0, None), None, "nothing left or right of it");
+        for scale in SCALES {
+            let sheet = Sheet::new(&strips((1, 1)), scale, None).unwrap();
+            assert_eq!(sheet.planes[2].size.1, 1.0f32.max((scale).round()) as i32);
+        }
+        for base in [SQUARE, ROUNDED] {
+            let (width, height, screen) = screen(&ShadowSpec { size: (1, 1), ..base });
+            let margin = MARGIN as usize;
+            assert_eq!((width, height), (2 * margin + 1, 2 * margin + 1));
+            assert_eq!(screen[margin * width + margin], 0, "the window itself");
+            assert!(alpha(screen[(margin + 1) * width + margin]) > 0);
+        }
+        // Nobody asks for it, and it paints nothing it shouldn't.
+        let none = ShadowSpec { size: (0, 0), ..ROUNDED };
+        for strip in strips(none.size) {
+            let mut bytes = vec![0; 44 * 88 * BYTES];
+            paint(&none, &strip, (strip.width, strip.height), &mut bytes);
+        }
+    }
+
+    #[test]
+    fn a_sheet_lays_its_strips_end_to_end() {
+        for scale in SCALES {
+            let sheet = Sheet::new(&strips((7680, 4320)), scale, None).expect("an 8K window");
+            let mut end = 0;
+            for plane in sheet.planes {
+                assert_eq!((plane.offset, plane.stride), (end, plane.size.0 * 4));
+                end += plane.stride * plane.size.1;
+            }
+            assert_eq!(sheet.bytes, end);
+        }
+        let doubled = Sheet::new(&strips(SQUARE.size), 2.0, Some(2)).unwrap();
+        assert!(doubled.planes.iter().all(|p| p.size.0 % 2 == 0 && p.size.1 % 2 == 0));
+        assert_eq!(Sheet::new(&strips((321, 201)), 1.0, Some(2)), None, "no whole number of units");
+        assert_eq!(Sheet::new(&strips(SQUARE.size), 1.0, Some(0)), None);
+    }
+
+    #[test]
+    fn a_window_or_a_scale_past_all_reason_has_no_sheet() {
+        let huge = [
+            ((i32::MAX, i32::MAX), 1.0),
+            ((i32::MAX, 1), 1.0),
+            ((1, i32::MAX), 1.0),
+            ((i32::MAX, i32::MAX), f32::MAX),
+            ((320, 200), 1.0e9),
+            ((320, 200), f32::MAX),
+            // The stride fits an i32 and the strip's length doesn't.
+            ((100_000, 200), 1000.0),
+            // Each strip fits and the four don't.
+            ((60_000, 60_000), 1.5),
+        ];
+        for (size, scale) in huge {
+            assert_eq!(Sheet::new(&strips(size), scale, None), None, "{size:?} at {scale}");
+            assert_eq!(Sheet::new(&strips(size), scale.ceil(), Some(scale.ceil() as i32)), None);
+        }
+    }
+
+    #[test]
     fn a_buffer_too_small_is_left_alone() {
         let strip = strips(SQUARE.size)[0];
         let mut bytes = [7; 8];
         paint(&SQUARE, &strip, strip.pixels(1.0), &mut bytes);
+        assert_eq!(bytes, [7; 8]);
+        paint(&SQUARE, &strip, (i32::MAX, i32::MAX), &mut bytes);
         assert_eq!(bytes, [7; 8]);
     }
 }

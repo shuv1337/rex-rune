@@ -371,8 +371,14 @@ impl CpuFrameBackend for LinuxCpuFrame {
         let put = Put::from_plan(upload, owed);
         let presents = owed || !plan.is_empty();
         #[cfg(feature = "cpu-boot")]
-        if presents && host.wayland && host.options.has_wayland_csd_shadow() {
-            crate::window::host::csd_shadow::sync_frame(l, host.app.rt(), visible);
+        if host.wayland && host.options.has_wayland_csd_shadow() {
+            // A frame with nothing to send may still be the one a shadow waited for.
+            let sync = if presents {
+                crate::window::host::csd_shadow::sync_frame
+            } else {
+                crate::window::host::csd_shadow::sync_resting
+            };
+            sync(l, host.app.rt(), visible);
         }
         let Some(cpu) = l.native.mode.cpu() else { return false };
         let _present = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Present);

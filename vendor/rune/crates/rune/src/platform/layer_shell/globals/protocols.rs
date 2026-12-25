@@ -582,17 +582,18 @@ impl SharedGlobals {
         Some(shm.create_pool(fd, len, &inner.queue.handle(), ()))
     }
 
-    /// A premultiplied ARGB buffer of `size` at `offset` in `pool`. `held` turns false once the
-    /// compositor releases it.
+    /// A premultiplied ARGB buffer of `size` at `offset` in `pool`, each row `stride` bytes.
+    /// `held` turns false once the compositor releases it.
     pub(crate) fn create_shadow_buffer(
         &self,
         pool: &wayland_client::protocol::wl_shm_pool::WlShmPool,
         offset: i32,
         size: (i32, i32),
+        stride: i32,
         held: super::state::BufferHeld,
     ) -> wayland_client::protocol::wl_buffer::WlBuffer {
         let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        pool.create_buffer(offset, size.0, size.1, size.0 * 4, wayland_client::protocol::wl_shm::Format::Argb8888, &inner.queue.handle(), held)
+        pool.create_buffer(offset, size.0, size.1, stride, wayland_client::protocol::wl_shm::Format::Argb8888, &inner.queue.handle(), held)
     }
 
     /// Takes in what the compositor sent the shadow's objects: buffers it let go of.

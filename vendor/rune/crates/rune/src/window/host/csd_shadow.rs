@@ -39,9 +39,29 @@ pub(in crate::window) fn sync_frame(win: &mut Win, rt: &RuntimeCore, visible: bo
     let facts = facts(win, rt, visible);
     let Some(shadow) = win.native.wayland_shadow.as_mut() else { return };
     if !shadow.sync(&facts) {
-        // The compositor holds every image: again with its next frame, which its own frame
-        // callback paces.
-        win.request_redraw();
+        // The compositor holds every image: again with the window's next frame, which the
+        // callback of this one paces, and in full, as nothing else of it need have changed.
+        ask_for_frame(win);
+    }
+}
+
+fn ask_for_frame(win: &mut Win) {
+    win.timer_frame.no_longer_quiet();
+    win.loop_frame.touched();
+    win.request_redraw();
+}
+
+/// Brings the shadow of a window the CPU draws up to date with no frame to go with it: the
+/// surface is committed as it is. While the compositor holds every image the window looks again
+/// after a refresh interval, as nothing it sent has a frame callback to wait for.
+#[cfg(target_os = "linux")]
+pub(in crate::window) fn sync_resting(win: &mut Win, rt: &RuntimeCore, visible: bool) {
+    let facts = facts(win, rt, visible);
+    let Some(shadow) = win.native.wayland_shadow.as_mut().filter(|shadow| shadow.pending(&facts)) else { return };
+    if shadow.sync(&facts) {
+        win.native.mode.commit_surface();
+    } else if win.backoff.deadline().is_none() {
+        crate::window::cpu_first::frame_host::backoff_to_refresh(win);
     }
 }
 
@@ -62,18 +82,14 @@ impl Host {
             return;
         }
         let visible = shown && !win.minimized();
-        let facts = facts(win, self.app.rt(), visible);
-        let Some(shadow) = win.native.wayland_shadow.as_mut() else { return };
-        if !shadow.wants_commit(&facts) {
-            return;
-        }
         #[cfg(target_os = "linux")]
-        if win.native.mode.cpu_draws() && shadow.sync(&facts) {
-            win.native.mode.commit_surface();
+        if win.native.mode.cpu_draws() {
+            sync_resting(win, self.app.rt(), visible);
             return;
         }
-        win.timer_frame.no_longer_quiet();
-        win.loop_frame.touched();
-        win.request_redraw();
+        let facts = facts(win, self.app.rt(), visible);
+        if win.native.wayland_shadow.as_mut().is_some_and(|shadow| shadow.wants_frame(&facts)) {
+            ask_for_frame(win);
+        }
     }
 }
