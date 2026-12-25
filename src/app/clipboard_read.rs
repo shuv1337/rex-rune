@@ -125,6 +125,7 @@ struct InFlightReply {
 enum ClipboardReadOutcome {
     Text(String),
     TooLarge,
+    #[cfg_attr(test, allow(dead_code))]
     Error(String),
 }
 

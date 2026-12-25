@@ -44,6 +44,7 @@ fn send_reply(host: &HostConnection, block: &str, auth: ClipboardReplyAuth, payl
 }
 
 type OnWriteHook = Arc<dyn Fn(usize) + Send + Sync>;
+type TriggerCell = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
 struct MockReplyServer {
     endpoint: String,
@@ -347,7 +348,7 @@ async fn clipboard_reply_aborts_remaining_chunks_on_mid_reply_revocation() {
         MidRevoke::RestoreGeneration,
         MidRevoke::ModelReplaced,
     ] {
-        let trigger: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>> = Arc::new(Mutex::new(None));
+        let trigger: TriggerCell = Arc::new(Mutex::new(None));
         let trigger_hook = Arc::clone(&trigger);
         let hook: OnWriteHook = Arc::new(move |nth| {
             if nth == 1
