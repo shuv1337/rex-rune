@@ -34,6 +34,9 @@ mod navigation_tests;
 #[cfg(unix)]
 #[path = "pairing_tests.rs"]
 mod pairing_tests;
+#[cfg(unix)]
+#[path = "pause_retries_tests.rs"]
+mod pause_retries_tests;
 #[path = "perform_tests.rs"]
 mod perform_tests;
 #[path = "ports_tests.rs"]
@@ -50,7 +53,6 @@ mod server_controls_tests;
 mod server_info_tests;
 #[path = "session_close_tests.rs"]
 mod session_close_tests;
-#[cfg(unix)]
 #[path = "ssh_agent_tests.rs"]
 mod ssh_agent_tests;
 #[path = "status_sweep_tests.rs"]

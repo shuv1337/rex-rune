@@ -872,6 +872,9 @@ pub struct HostModel {
     pub foreground_window: Option<String>,
     pub connected: bool,
     pub status: String,
+    /// The worker is not connected and stays that way until asked (`AutoRetry`). `status`
+    /// keeps the last failure, and is empty when nothing was tried yet.
+    pub retries_paused: bool,
     pub notice: Option<String>,
     pub client_id: String,
     pub keymap: Option<Arc<keymap::Snapshot>>,
@@ -1007,6 +1010,23 @@ pub struct HostModel {
     pub program_resume_unsupported: bool,
 }
 impl HostModel {
+    /// Whether the host is offline and waits for a person's Retry (#506).
+    pub fn awaits_retry(&self) -> bool {
+        self.retries_paused && !self.connected
+    }
+
+    /// The connection status as a sentence: `status`, or that nothing happens until Retry.
+    pub fn status_line(&self) -> String {
+        if !self.awaits_retry() {
+            return self.status.clone();
+        }
+        let hint = "Automatic retries paused. Press Retry to connect.";
+        match self.status.trim_start_matches("Disconnected · ") {
+            "" => hint.into(),
+            why => format!("{hint} Last error: {why}"),
+        }
+    }
+
     /// Record a block's owner (none when nobody owns it), in its session's view and its pane.
     fn set_owner(&mut self, block: &str, owner: Option<&str>) {
         for view in self.views.values_mut() {
@@ -1650,6 +1670,9 @@ pub enum HostCommand {
         wake_auth_retry: bool,
     },
     Reconnect,
+    /// Pause or resume automatic retries of an `ssh://` host (#506); other hosts ignore it.
+    /// Pausing keeps a live connection. Resuming connects at once if the host is waiting.
+    PauseRetries(bool),
     /// The terminal theme to declare from now on, also while disconnected; none declares
     /// nothing (Follow server).
     Theme(Option<SetTheme>),
@@ -2225,6 +2248,7 @@ impl HostConnection {
             ssh_auth_sock,
             false,
             transport::DialContext::direct(),
+            AutoRetry::On,
         )
     }
 
@@ -2241,10 +2265,12 @@ impl HostConnection {
         prompts_enabled: bool,
         // How the host's connections are dialed; `DialContext::direct()` never uses a relay.
         dial: transport::DialContext,
+        auto_retry: AutoRetry,
     ) -> Self {
         Self::spawn_internal(
             endpoint,
             Startup {
+                auto_retry,
                 preferred,
                 create,
                 block,
@@ -2278,6 +2304,7 @@ impl HostConnection {
         Self::spawn_internal(
             endpoint,
             Startup {
+                auto_retry: AutoRetry::On,
                 preferred,
                 create,
                 block,
@@ -3481,8 +3508,21 @@ async fn handle_event(
     Ok(())
 }
 
+/// Whether a host worker connects to an `ssh://` host again on its own (#506). Every other
+/// endpoint always does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AutoRetry {
+    #[default]
+    On,
+    /// Connect once now, then only when asked.
+    Paused,
+    /// Do not connect until asked.
+    PausedUntilAsked,
+}
+
 /// What a host connection starts with.
 struct Startup {
+    auto_retry: AutoRetry,
     label: String,
     preferred: Option<String>,
     create: Option<NewSession>,
@@ -3508,6 +3548,7 @@ async fn run_host(
 ) -> Result<()> {
     let mut forwards = forwards::ForwardManager::new(&configured, &startup, shared);
     let Startup {
+        auto_retry,
         mut preferred,
         mut create,
         block: mut initial_block,
@@ -3536,6 +3577,9 @@ async fn run_host(
     // fresh one, and its end is a disconnect like any other.
     let ssh = crate::ssh::Target::parse(&configured)?;
     let mut tunnel: Option<crate::ssh::Tunnel> = None;
+    // Only an ssh:// host can wait for a person: each attempt there may prompt a hardware key.
+    let mut paused = ssh.is_some() && auto_retry != AutoRetry::On;
+    let mut hold = ssh.is_some() && auto_retry == AutoRetry::PausedUntilAsked;
     // A saved tailnet host waiting to reconnect tries again as soon as this computer's Rex
     // server offers a route to it, even one offered while the failed attempt was under way.
     let mut relay = shared
@@ -3547,7 +3591,12 @@ async fn run_host(
         if let Some(relay) = &mut relay {
             relay.borrow_and_update();
         }
+        let held = std::mem::take(&mut hold);
+        if !held {
+            shared.update_if(|m| std::mem::take(&mut m.retries_paused));
+        }
         let result: Result<bool> = async {
+            if held { return Ok(false); }
             let endpoint = match &ssh {
                 Some(target) => {
                     shared.status("Connecting over SSH…", false);
@@ -4392,6 +4441,10 @@ async fn run_host(
                             ssh_auth_sock = socket;
                             continue;
                         }
+                        if let HostCommand::PauseRetries(pause) = command {
+                            paused = pause && ssh.is_some();
+                            continue;
+                        }
                         if let HostCommand::StopServer { epoch } = command {
                             if epoch != shared.model.lock().expect("host model").connection_epoch {
                                 shared.update(|m| m.notice = Some("Stop not sent: the connection changed. Review Stop server again.".into()));
@@ -4748,6 +4801,14 @@ async fn run_host(
             }
         }.await;
         tunnel = None;
+        // A paused host gets one attempt per request: Retry pressed again while that attempt
+        // was still connecting asked for this one, not for another after it fails.
+        let mut during_attempt =
+            if paused && !held && !shared.model.lock().expect("host model").connected {
+                deferred_commands.len() + commands.len()
+            } else {
+                0
+            };
         tailscale::connection_lost(shared);
         pairing::connection_lost(shared);
         if matches!(result, Ok(true)) {
@@ -4765,9 +4826,11 @@ async fn run_host(
                 .as_ref()
                 .err()
                 .and_then(crate::ssh::Problem::from_error);
+            m.retries_paused = paused && (held || result.is_err());
         });
         shared.status(
-            match result {
+            match &result {
+                _ if held => String::new(),
                 Err(e) => format!("Disconnected · {e:#}"),
                 _ => "Reconnecting…".into(),
             },
@@ -4782,7 +4845,8 @@ async fn run_host(
         {
             retain_visible_workers(shared, &mut workers, &HashSet::new());
         }
-        let mut retry_now = false;
+        // A paused host asked to reconnect while it was connected makes its one attempt now.
+        let mut retry_now = paused && !held && result.is_ok();
         let mut delay = None;
         loop {
             // Settle the older, deferred work before reading newer commands or starting
@@ -4795,14 +4859,15 @@ async fn run_host(
                 };
                 (command, false)
             } else {
-                let delay = delay.get_or_insert_with(|| {
+                if !paused && delay.is_none() {
                     retry += 1;
-                    Box::pin(tokio::time::sleep(Duration::from_secs(
+                    delay = Some(Box::pin(tokio::time::sleep(Duration::from_secs(
                         (1_u64 << retry.min(3)).min(8),
-                    )))
-                });
+                    ))));
+                }
                 tokio::select! {
-                    _ = delay => {
+                    // No timer runs while paused: only a command ends the wait.
+                    Some(()) = async { delay.as_mut()?.await; Some(()) } => {
                         retry_now = true;
                         continue;
                     }
@@ -4825,12 +4890,25 @@ async fn run_host(
                     }
                 }
             };
+            let asked_during_attempt = during_attempt > 0;
+            during_attempt = during_attempt.saturating_sub(1);
             if forwards.handle(&command) {
                 continue;
             }
             match command {
                 HostCommand::Shutdown => return Ok(()),
+                HostCommand::Reconnect if paused && asked_during_attempt => {}
                 HostCommand::Reconnect => retry_now = true,
+                HostCommand::PauseRetries(pause) => {
+                    let pause = pause && ssh.is_some();
+                    if pause != paused {
+                        paused = pause;
+                        delay = None;
+                        retry = 0;
+                        retry_now = !pause;
+                        shared.update(|m| m.retries_paused = pause);
+                    }
+                }
                 HostCommand::Select(id) | HostCommand::RestoreSelected(id) => {
                     // Shown now, attached on reconnect: a later wake must not bring back the
                     // selection this replaced.
@@ -4854,6 +4932,7 @@ async fn run_host(
                     ssh_auth_sock = socket;
                     if in_backoff
                         && wake_auth_retry
+                        && !paused
                         && ssh.is_some()
                         && shared.model.lock().expect("host model").ssh_problem
                             == Some(crate::ssh::Problem::AuthFailed)
@@ -6654,6 +6733,7 @@ async fn handle_command(
         | HostCommand::PromptReply { .. }
         | HostCommand::Reconnect
         | HostCommand::SshAgent { .. }
+        | HostCommand::PauseRetries(_)
         | HostCommand::Shutdown
         | HostCommand::StopServer { .. }
         | HostCommand::ReloadConfig { .. }
