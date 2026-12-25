@@ -8,14 +8,17 @@ use super::{
     workspace::{HostId, Workspace},
 };
 use rex_rune::{
-    connection::{ClipboardPayload, Command, Model, perform::sanitize_text},
+    connection::{ClipboardPayload, ClipboardReplyAuth, Command, Model, perform::sanitize_text},
     settings::terminal::ClipboardReadAccess,
     terminal::osc52::{self, Osc52Query, Osc52Selector},
 };
 use rune::{El, Tx, col, row, text};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -43,6 +46,7 @@ pub struct ClipboardReadCapture {
     pub control_epoch: u64,
     pub stream_epoch: u64,
     pub restore_generation: u64,
+    pub focus_generation: u64,
 }
 
 /// State held inside `PanelKind::ClipboardRead` while asking the user under `Ask`.
@@ -111,11 +115,29 @@ impl TokenBucket {
 #[cfg(test)]
 type DeferredRead = Box<dyn FnOnce(&mut Workspace)>;
 
-/// Per-workspace clipboard-read cooldowns and `Allow`-mode token buckets.
+struct InFlightReply {
+    host_id: HostId,
+    session: String,
+    block: String,
+    authorized: Arc<AtomicBool>,
+}
+
+enum ClipboardReadOutcome {
+    Text(String),
+    TooLarge,
+    Error(String),
+}
+
+/// Per-workspace clipboard-read cooldowns, `Allow`-mode token buckets, and revocable
+/// authorization tokens for replies queued on host workers.
 #[derive(Default)]
 pub struct State {
     cooldowns: HashMap<(HostId, String), Instant>,
     buckets: HashMap<(HostId, String), TokenBucket>,
+    in_flight: Vec<InFlightReply>,
+    /// Set briefly by `allow_clipboard_read` so `take_panel` does not record a deny cooldown
+    /// for an explicitly approved read.
+    suppress_cooldown: bool,
     #[cfg(test)]
     pub test_now: Option<Instant>,
     #[cfg(test)]
@@ -133,6 +155,10 @@ impl State {
         self.cooldowns.insert(key, now + DENY_COOLDOWN);
     }
 
+    pub(super) fn take_suppress_cooldown(&mut self) -> bool {
+        std::mem::take(&mut self.suppress_cooldown)
+    }
+
     fn in_cooldown(&self, key: &(HostId, String), now: Instant) -> bool {
         self.cooldowns.get(key).is_some_and(|&until| now < until)
     }
@@ -145,7 +171,43 @@ impl State {
         bucket.take(now)
     }
 
+    fn issue_reply_token(
+        &mut self,
+        host_id: HostId,
+        session: String,
+        block: String,
+    ) -> Arc<AtomicBool> {
+        self.in_flight
+            .retain(|entry| Arc::strong_count(&entry.authorized) > 1);
+        let authorized = Arc::new(AtomicBool::new(true));
+        self.in_flight.push(InFlightReply {
+            host_id,
+            session,
+            block,
+            authorized: Arc::clone(&authorized),
+        });
+        authorized
+    }
+
+    fn revoke_all_replies(&mut self) {
+        for entry in self.in_flight.drain(..) {
+            entry.authorized.store(false, Ordering::Release);
+        }
+    }
+
+    fn revoke_host_replies(&mut self, host_id: HostId) {
+        self.in_flight.retain(|entry| {
+            if entry.host_id == host_id {
+                entry.authorized.store(false, Ordering::Release);
+                false
+            } else {
+                Arc::strong_count(&entry.authorized) > 1
+            }
+        });
+    }
+
     fn forget_host(&mut self, host_id: HostId) {
+        self.revoke_host_replies(host_id);
         self.cooldowns.retain(|(id, _), _| *id != host_id);
         self.buckets.retain(|(id, _), _| *id != host_id);
     }
@@ -182,13 +244,58 @@ impl Workspace {
     }
 
     pub(super) fn forget_host_clipboard_read(&mut self, host_id: HostId) {
-        self.clipboard_read.forget_host(host_id);
         if matches!(
             self.panel.as_ref().map(|p| &p.kind),
             Some(PanelKind::ClipboardRead(pending)) if pending.capture.host_id == host_id
         ) {
             self.dismiss_clipboard_read(None);
         }
+        self.clipboard_read.forget_host(host_id);
+    }
+
+    pub(super) fn revoke_in_flight_clipboard_replies(&mut self) {
+        self.clipboard_read.revoke_all_replies();
+    }
+
+    fn reconcile_in_flight_clipboard_replies(&mut self) {
+        if self.clipboard_read.in_flight.is_empty() {
+            return;
+        }
+        if !self.window_focused
+            || self.settings.terminal.clipboard_read == ClipboardReadAccess::Deny
+        {
+            self.clipboard_read.revoke_all_replies();
+            return;
+        }
+        let active_host = self.hosts.get(self.active).map(|h| h.id);
+        let active_session = self
+            .hosts
+            .get(self.active)
+            .and_then(|h| h.model.selected.as_deref());
+        let active_block = self.hosts.get(self.active).and_then(|h| h.model.focused());
+        let active_connected = self
+            .hosts
+            .get(self.active)
+            .is_some_and(|h| h.model.connected && h.model.visible && !h.model.clipboard_background);
+        self.clipboard_read.in_flight.retain(|entry| {
+            if Arc::strong_count(&entry.authorized) <= 1 {
+                return false;
+            }
+            let key = (entry.host_id, entry.block.clone());
+            let still_live_pane = active_connected
+                && active_host == Some(entry.host_id)
+                && active_session == Some(entry.session.as_str())
+                && active_block == Some(entry.block.as_str())
+                && self
+                    .terminals
+                    .get(&key)
+                    .is_some_and(|term| term.status().live);
+            if !still_live_pane {
+                entry.authorized.store(false, Ordering::Release);
+                return false;
+            }
+            true
+        });
     }
 
     #[cfg(test)]
@@ -277,6 +384,7 @@ impl Workspace {
             control_epoch,
             stream_epoch,
             restore_generation,
+            focus_generation: self.focus_generation,
         })
     }
 
@@ -293,7 +401,24 @@ impl Workspace {
             && current.control_epoch == captured.control_epoch
             && current.stream_epoch == captured.stream_epoch
             && current.restore_generation == captured.restore_generation
+            && current.focus_generation == captured.focus_generation
             && captured.terminal.ptr_eq(&current.terminal)
+    }
+
+    fn build_reply_auth(&mut self, capture: &ClipboardReadCapture) -> ClipboardReplyAuth {
+        let authorized = self.clipboard_read.issue_reply_token(
+            capture.host_id,
+            capture.session.clone(),
+            capture.block.clone(),
+        );
+        ClipboardReplyAuth {
+            control_epoch: capture.control_epoch,
+            stream_epoch: capture.stream_epoch,
+            restore_generation: capture.restore_generation,
+            terminal: capture.terminal.clone(),
+            focus_generation: capture.focus_generation,
+            authorized,
+        }
     }
 
     fn clipboard_read_attribution(
@@ -412,41 +537,37 @@ impl Workspace {
         }) else {
             return;
         };
-        let now = self.clipboard_read_now(Instant::now());
         let key = (pending.capture.host_id, pending.capture.block.clone());
-        self.clipboard_read.record_cooldown(key.clone(), now);
 
         let send_empty = self.settings.terminal.clipboard_read != ClipboardReadAccess::Deny
             && (pending.query.selector != Osc52Selector::Primary || self.primary_selection())
             && self.capture_still_eligible(&pending.capture, true);
 
+        // `take_panel` centrally records the 10 s cooldown.
         self.close_clipboard_read_panel(tx);
 
-        if send_empty && let Some(term) = self.terminals.get(&key) {
+        if send_empty && self.terminals.contains_key(&key) {
+            let auth = self.build_reply_auth(&pending.capture);
             let empty = osc52::format_reply(pending.query.selector, "", pending.query.terminator);
-            let _ = term.connection.commands.try_send(Command::ClipboardReply {
-                control_epoch: pending.capture.control_epoch,
-                payload: ClipboardPayload::new(empty),
-            });
+            if let Some(term) = self.terminals.get(&key) {
+                let _ = term.connection.commands.try_send(Command::ClipboardReply {
+                    auth,
+                    payload: ClipboardPayload::new(empty),
+                });
+            }
         }
     }
 
     /// Auto-dismiss on blur, pane close, tab/session/host switch, policy change to Deny,
-    /// or 30 s timeout. Records the 10 s cooldown and performs zero PTY writes.
+    /// or 30 s timeout. Records the 10 s cooldown (via `take_panel`) and performs zero PTY writes.
     pub fn dismiss_clipboard_read(&mut self, tx: Option<&mut Tx>) {
-        let Some(pending) = self.panel.as_ref().and_then(|p| match &p.kind {
-            PanelKind::ClipboardRead(pending) => Some(pending.clone()),
-            _ => None,
-        }) else {
+        if !self.is_clipboard_read_open() {
             return;
-        };
-        let now = self.clipboard_read_now(Instant::now());
-        self.clipboard_read
-            .record_cooldown((pending.capture.host_id, pending.capture.block), now);
+        }
         self.close_clipboard_read_panel(tx);
     }
 
-    /// Interactive Allow (Allow button after the 300 ms submit guard).
+    /// Interactive Allow (Allow button after the 300 ms submit guard, before the 30 s timeout).
     pub fn allow_clipboard_read(&mut self, tx: &mut Tx) {
         let Some(pending) = self.panel.as_ref().and_then(|p| match &p.kind {
             PanelKind::ClipboardRead(pending) => Some(pending.clone()),
@@ -455,12 +576,19 @@ impl Workspace {
             return;
         };
         let now = self.clipboard_read_now(Instant::now());
+        if pending.expired(now) {
+            self.dismiss_clipboard_read(Some(tx));
+            return;
+        }
         if !pending.allow_ready(now) {
             return;
         }
         let still_ok = self.settings.terminal.clipboard_read != ClipboardReadAccess::Deny
             && (pending.query.selector != Osc52Selector::Primary || self.primary_selection())
             && self.capture_still_eligible(&pending.capture, true);
+        if still_ok {
+            self.clipboard_read.suppress_cooldown = true;
+        }
         self.close_clipboard_read_panel(Some(tx));
         if !still_ok {
             return;
@@ -488,10 +616,12 @@ impl Workspace {
         let _ = self.poll_clipboard_read(now, tx);
     }
 
-    /// Polls submit-guard settle, 30 s timeout, and ongoing eligibility for any open prompt.
+    /// Polls submit-guard settle, 30 s timeout, and ongoing eligibility for any open prompt
+    /// and revokes any in-flight replies whose pane/focus/policy context changed.
     pub fn poll_clipboard_read(&mut self, now: Instant, tx: &mut Tx) -> bool {
         let now = self.clipboard_read_now(now);
         self.clipboard_read.prune_cooldowns(now);
+        self.reconcile_in_flight_clipboard_replies();
         let Some(pending) = self.panel.as_ref().and_then(|p| match &p.kind {
             PanelKind::ClipboardRead(pending) => Some(pending.clone()),
             _ => None,
@@ -540,32 +670,55 @@ impl Workspace {
                         .deferred_primary
                         .push(Box::new(move |s| {
                             let text = super::select_copy::memory::get();
-                            s.deliver_clipboard_read(&capture, query, Ok(text));
+                            let outcome = if text.len() > MAX_CLIPBOARD_READ_BYTES {
+                                ClipboardReadOutcome::TooLarge
+                            } else {
+                                ClipboardReadOutcome::Text(text)
+                            };
+                            s.deliver_clipboard_read(&capture, query, outcome);
                         }));
                 } else {
                     let text = super::select_copy::memory::get();
-                    self.deliver_clipboard_read(&capture, query, Ok(text));
+                    let outcome = if text.len() > MAX_CLIPBOARD_READ_BYTES {
+                        ClipboardReadOutcome::TooLarge
+                    } else {
+                        ClipboardReadOutcome::Text(text)
+                    };
+                    self.deliver_clipboard_read(&capture, query, outcome);
                 }
             }
             #[cfg(not(test))]
             {
                 let handle = self.handle.clone();
                 super::platform::selection::read(move |result| {
-                    handle.update(move |s, _| s.deliver_clipboard_read(&capture, query, result));
+                    let outcome = match result {
+                        Ok(text) if text.len() > MAX_CLIPBOARD_READ_BYTES => {
+                            ClipboardReadOutcome::TooLarge
+                        }
+                        Ok(text) => ClipboardReadOutcome::Text(text),
+                        Err(error) => ClipboardReadOutcome::Error(error),
+                    };
+                    handle.update(move |s, _| s.deliver_clipboard_read(&capture, query, outcome));
                 });
             }
             return;
         }
         tx.read_clipboard(move |s: &mut Workspace, content, _| {
-            let text = content.text().to_owned();
+            // Check 1 MiB limit on the borrowed slice BEFORE cloning or base64-encoding.
+            let borrowed = content.text();
+            let outcome = if borrowed.len() > MAX_CLIPBOARD_READ_BYTES {
+                ClipboardReadOutcome::TooLarge
+            } else {
+                ClipboardReadOutcome::Text(borrowed.to_owned())
+            };
             #[cfg(test)]
             if s.clipboard_read.defer_clipboard {
                 s.clipboard_read.deferred_clipboard.push(Box::new(move |s| {
-                    s.deliver_clipboard_read(&capture, query, Ok(text));
+                    s.deliver_clipboard_read(&capture, query, outcome);
                 }));
                 return;
             }
-            s.deliver_clipboard_read(&capture, query, Ok(text));
+            s.deliver_clipboard_read(&capture, query, outcome);
         });
     }
 
@@ -573,7 +726,7 @@ impl Workspace {
         &mut self,
         capture: &ClipboardReadCapture,
         query: Osc52Query,
-        result: Result<String, String>,
+        outcome: ClipboardReadOutcome,
     ) {
         if self.settings.terminal.clipboard_read == ClipboardReadAccess::Deny {
             return;
@@ -584,9 +737,13 @@ impl Workspace {
         if !self.capture_still_eligible(capture, false) {
             return;
         }
-        let text = match result {
-            Ok(text) => text,
-            Err(error) => {
+        let text = match outcome {
+            ClipboardReadOutcome::Text(text) => text,
+            ClipboardReadOutcome::TooLarge => {
+                self.notify("Clipboard read refused: clipboard text exceeds the 1 MiB limit.");
+                return;
+            }
+            ClipboardReadOutcome::Error(error) => {
                 self.notify(format!(
                     "The primary selection isn't available on this desktop: {error}"
                 ));
@@ -598,14 +755,17 @@ impl Workspace {
             return;
         }
         let key = (capture.host_id, capture.block.clone());
-        let Some(term) = self.terminals.get(&key) else {
+        if !self.terminals.contains_key(&key) {
             return;
-        };
+        }
+        let auth = self.build_reply_auth(capture);
         let reply = osc52::format_reply(query.selector, &text, query.terminator);
-        let _ = term.connection.commands.try_send(Command::ClipboardReply {
-            control_epoch: capture.control_epoch,
-            payload: ClipboardPayload::new(reply),
-        });
+        if let Some(term) = self.terminals.get(&key) {
+            let _ = term.connection.commands.try_send(Command::ClipboardReply {
+                auth,
+                payload: ClipboardPayload::new(reply),
+            });
+        }
     }
 }
 

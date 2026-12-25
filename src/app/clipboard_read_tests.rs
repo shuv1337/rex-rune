@@ -213,19 +213,24 @@ impl Rig {
     }
 
     fn take_replies(&self) -> Vec<(String, u64, String)> {
+        self.take_reply_commands()
+            .into_iter()
+            .map(|(block, auth, payload)| (block, auth.control_epoch, payload))
+            .collect()
+    }
+
+    fn take_reply_commands(
+        &self,
+    ) -> Vec<(String, rex_rune::connection::ClipboardReplyAuth, String)> {
         let mut replies = Vec::new();
         while let Ok(cmd) = self.pty.try_recv() {
             if let HostCommand::Terminal {
                 block,
-                command:
-                    Command::ClipboardReply {
-                        control_epoch,
-                        payload,
-                    },
+                command: Command::ClipboardReply { auth, payload },
                 ..
             } = cmd
             {
-                replies.push((block, control_epoch, payload.as_str().to_owned()));
+                replies.push((block, auth, payload.as_str().to_owned()));
             }
         }
         replies
@@ -893,4 +898,134 @@ fn settings_terminal_permissions_control_persists_and_is_searchable() {
         "Search Settings should find Clipboard read access: {:?}",
         rig.rt.state.settings_nav.hits()
     );
+}
+
+#[test]
+fn allow_handler_rejects_expired_prompt_and_records_cooldown_without_reading_clipboard() {
+    let mut rig = Rig::new(ClipboardReadAccess::Ask);
+    rig.emit_query("block:a", Osc52Selector::Clipboard, Osc52Terminator::Bel);
+    assert!(rig.rt.state.is_clipboard_read_open());
+
+    // Advance past the 30 s timeout WITHOUT polling a frame first, then invoke Allow directly.
+    rig.now += PROMPT_TIMEOUT;
+    rig.rt.state.clipboard_read.test_now = Some(rig.now);
+    rig.rt.update(|s, tx| s.allow_clipboard_read(tx));
+    rig.rt.frame(1. / 60.);
+
+    assert!(!rig.rt.state.is_clipboard_read_open());
+    assert!(
+        rig.take_replies().is_empty(),
+        "expired Allow click must not read clipboard or write to PTY"
+    );
+
+    // 10 s cooldown must also be active after expired Allow dismissal.
+    rig.emit_query("block:a", Osc52Selector::Clipboard, Osc52Terminator::Bel);
+    assert!(
+        !rig.rt.state.is_clipboard_read_open(),
+        "cooldown must suppress immediate re-prompt after expired dismissal"
+    );
+}
+
+#[test]
+fn direct_close_panel_and_settings_replacement_record_cooldown_with_zero_writes() {
+    // 1. Replacing ClipboardRead with Intent::Settings records 10 s cooldown and sends zero writes.
+    {
+        let mut rig = Rig::new(ClipboardReadAccess::Ask);
+        rig.emit_query("block:a", Osc52Selector::Clipboard, Osc52Terminator::Bel);
+        assert!(rig.rt.state.is_clipboard_read_open());
+
+        rig.rt.update(|s, tx| s.perform(Intent::Settings, tx));
+        rig.rt.frame(1. / 60.);
+        assert!(!rig.rt.state.is_clipboard_read_open());
+        assert!(rig.take_replies().is_empty());
+
+        // Close Settings and emit a fresh query immediately -> suppressed by 10 s cooldown.
+        rig.rt.update(|s, tx| s.close_panel(tx));
+        rig.rt.frame(1. / 60.);
+        rig.emit_query("block:a", Osc52Selector::Clipboard, Osc52Terminator::Bel);
+        assert!(
+            !rig.rt.state.is_clipboard_read_open(),
+            "Intent::Settings replacement must record 10 s cooldown"
+        );
+        assert!(rig.take_replies().is_empty());
+
+        rig.advance(DENY_COOLDOWN);
+        rig.emit_query("block:a", Osc52Selector::Clipboard, Osc52Terminator::Bel);
+        assert!(rig.rt.state.is_clipboard_read_open());
+    }
+
+    // 2. Direct close_panel also records 10 s cooldown and sends zero writes.
+    {
+        let mut rig = Rig::new(ClipboardReadAccess::Ask);
+        rig.emit_query("block:a", Osc52Selector::Clipboard, Osc52Terminator::Bel);
+        assert!(rig.rt.state.is_clipboard_read_open());
+
+        rig.rt.update(|s, tx| s.close_panel(tx));
+        rig.rt.frame(1. / 60.);
+        assert!(!rig.rt.state.is_clipboard_read_open());
+        assert!(rig.take_replies().is_empty());
+
+        rig.emit_query("block:a", Osc52Selector::Clipboard, Osc52Terminator::Bel);
+        assert!(
+            !rig.rt.state.is_clipboard_read_open(),
+            "direct close_panel must record 10 s cooldown"
+        );
+        assert!(rig.take_replies().is_empty());
+    }
+}
+
+#[test]
+fn in_flight_clipboard_reply_token_is_revoked_on_deny_blur_and_context_change() {
+    use std::sync::atomic::Ordering;
+
+    // 1. Policy changed to Deny revokes queued reply token immediately.
+    {
+        let mut rig = Rig::new(ClipboardReadAccess::Allow);
+        rig.emit_query("block:a", Osc52Selector::Clipboard, Osc52Terminator::Bel);
+        let replies = rig.take_reply_commands();
+        assert_eq!(replies.len(), 1);
+        let auth = &replies[0].1;
+        assert!(auth.authorized.load(Ordering::Acquire));
+
+        rig.rt
+            .update(|s, tx| s.set_clipboard_read_access(ClipboardReadAccess::Deny, tx));
+        assert!(
+            !auth.authorized.load(Ordering::Acquire),
+            "changing policy to Deny must revoke in-flight reply tokens immediately"
+        );
+    }
+
+    // 2. Window blur revokes queued reply token immediately.
+    {
+        let mut rig = Rig::new(ClipboardReadAccess::Allow);
+        rig.emit_query("block:a", Osc52Selector::Clipboard, Osc52Terminator::Bel);
+        let replies = rig.take_reply_commands();
+        assert_eq!(replies.len(), 1);
+        let auth = &replies[0].1;
+        assert!(auth.authorized.load(Ordering::Acquire));
+
+        rig.rt.window_focus(false);
+        rig.rt.frame(1. / 60.);
+        assert!(
+            !auth.authorized.load(Ordering::Acquire),
+            "window blur must revoke in-flight reply tokens immediately"
+        );
+    }
+
+    // 3. Session switch revokes queued reply token on reconcile/poll.
+    {
+        let mut rig = Rig::new(ClipboardReadAccess::Allow);
+        rig.emit_query("block:a", Osc52Selector::Clipboard, Osc52Terminator::Bel);
+        let replies = rig.take_reply_commands();
+        assert_eq!(replies.len(), 1);
+        let auth = &replies[0].1;
+        assert!(auth.authorized.load(Ordering::Acquire));
+
+        rig.rt.state.hosts[0].model.selected = Some("s2".into());
+        rig.rt.frame(1. / 60.);
+        assert!(
+            !auth.authorized.load(Ordering::Acquire),
+            "session switch must revoke in-flight reply tokens"
+        );
+    }
 }

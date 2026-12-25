@@ -761,6 +761,7 @@ impl Workspace {
             self.save();
         }
         if mode == ClipboardReadAccess::Deny {
+            self.revoke_in_flight_clipboard_replies();
             self.dismiss_clipboard_read(Some(tx));
         }
     }

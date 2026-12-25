@@ -1746,6 +1746,7 @@ impl Workspace {
             self.pane_follow.forget();
         }
         if !focused {
+            self.revoke_in_flight_clipboard_replies();
             if self.panel.as_ref().is_some_and(Panel::is_context_menu) {
                 self.cancel_panel_quiet();
             }
@@ -3954,17 +3955,6 @@ impl Workspace {
             term.end_selection();
         }
         let previous = self.take_panel();
-        if let Some(Panel {
-            kind: PanelKind::ClipboardRead(pending),
-            ..
-        }) = &previous
-        {
-            let now = self.clipboard_read_now(std::time::Instant::now());
-            self.clipboard_read.record_cooldown(
-                (pending.capture.host_id, pending.capture.block.clone()),
-                now,
-            );
-        }
         let target = previous.as_ref().and_then(|p| p.target.clone());
         // Forms and confirmations opened from Settings go back to it; the Add host list
         // does too, and its own forms go back to the list.
@@ -4077,6 +4067,18 @@ impl Workspace {
 
     pub(super) fn take_panel(&mut self) -> Option<Panel> {
         let panel = self.panel.take();
+        if let Some(Panel {
+            kind: PanelKind::ClipboardRead(pending),
+            ..
+        }) = &panel
+            && !self.clipboard_read.take_suppress_cooldown()
+        {
+            let now = self.clipboard_read_now(std::time::Instant::now());
+            self.clipboard_read.record_cooldown(
+                (pending.capture.host_id, pending.capture.block.clone()),
+                now,
+            );
+        }
         if let Some(PanelKind::PairingSheet(sheet)) = panel.as_ref().map(|p| &p.kind) {
             self.forget_pairing_link(sheet.host, sheet.epoch);
         }

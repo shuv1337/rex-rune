@@ -429,6 +429,31 @@ pub mod perform;
 pub mod prompt;
 pub mod relay;
 
+/// Minimum chunk payload size required to send an OSC 52 clipboard reply.
+/// Prevents tiny advertised `max_message_bytes` values from turning a 1 MiB reply
+/// into hundreds of thousands of sequential writes that stall the host worker.
+const MIN_CLIPBOARD_REPLY_CHUNK_BYTES: usize = 1024;
+/// Maximum number of `com.superlogical.terminal.write` chunks permitted per reply.
+const MAX_CLIPBOARD_REPLY_CHUNKS: usize = 256;
+
+/// Authorization and pane-identity proof attached to [`Command::ClipboardReply`].
+/// Re-verified on the host worker immediately before EVERY chunk write so a queued
+/// or multi-chunk reply aborts cleanly on revocation, blur, reconnect, snapshot
+/// restore, pane replacement, or ownership loss.
+#[derive(Clone)]
+pub struct ClipboardReplyAuth {
+    pub control_epoch: u64,
+    pub stream_epoch: u64,
+    pub restore_generation: u64,
+    /// Must match the worker's live pane `Arc<Mutex<Model>>` by pointer identity.
+    pub terminal: std::sync::Weak<Mutex<Model>>,
+    /// Must match `HostModel::window_focus` (focused + same focus generation).
+    pub focus_generation: u64,
+    /// Revoked immediately by the UI (`store(false, Release)`) on policy change to Deny,
+    /// window blur, pane close, or host/session switch.
+    pub authorized: Arc<std::sync::atomic::AtomicBool>,
+}
+
 /// Reply payload for an OSC 52 clipboard read query.
 /// Do not derive `Debug`: clipboard contents may be sensitive.
 #[derive(Clone, PartialEq, Eq)]
@@ -479,9 +504,9 @@ pub enum Command {
     /// `terminal.clear`: the screen and scrollback cleared, the current line kept.
     Clear,
     /// Reply to a live OSC 52 clipboard read query via `com.superlogical.terminal.write`.
-    /// Scoped to `control_epoch`, never claims ownership, never retried, and never logged.
+    /// Scoped to `auth`, never claims ownership, never retried, and never logged.
     ClipboardReply {
-        control_epoch: u64,
+        auth: ClipboardReplyAuth,
         payload: ClipboardPayload,
     },
 }
@@ -6466,29 +6491,40 @@ async fn handle_command(
                     // The history the view may have been scrolled into is gone.
                     let _ = worker.commands.send(DataCommand::Bottom);
                 }
-                Command::ClipboardReply {
-                    control_epoch,
-                    payload,
-                } => {
-                    let eligible = {
+                Command::ClipboardReply { auth, payload } => {
+                    let still_authorized = || {
+                        if !auth.authorized.load(Ordering::Acquire) {
+                            return false;
+                        }
                         let m = shared.model.lock().expect("host model");
+                        if !m.window_focus.matches(auth.focus_generation) {
+                            return false;
+                        }
                         m.connected
-                            && m.connection_epoch == control_epoch
+                            && m.connection_epoch == auth.control_epoch
                             && m.visible
                             && !m.clipboard_background
                             && m.selected.as_deref() == Some(session.as_str())
                             && m.focused() == Some(block.as_str())
                             && m.block_on_screen(&session, &block)
                             && m.terminals.get(&block).is_some_and(|connection| {
+                                let Some(expected) = auth.terminal.upgrade() else {
+                                    return false;
+                                };
+                                if !Arc::ptr_eq(&expected, &connection.model) {
+                                    return false;
+                                }
                                 let pane = connection.model.lock().expect("terminal model");
                                 pane.connected
                                     && pane.control_connected
-                                    && pane.control_epoch == control_epoch
+                                    && pane.control_epoch == auth.control_epoch
+                                    && pane.stream_epoch == auth.stream_epoch
+                                    && pane.restore_generation == auth.restore_generation
                                     && pane.owner
                                     && !pane.closed_on_server
                             })
                     };
-                    if !eligible || payload.as_str().is_empty() {
+                    if payload.as_str().is_empty() || !still_authorized() {
                         return Ok(CommandEffect::None);
                     }
                     let chunk_limit = control
@@ -6496,7 +6532,7 @@ async fn handle_command(
                         .limits
                         .max_message_bytes
                         .saturating_sub(512);
-                    if chunk_limit == 0 {
+                    if chunk_limit < MIN_CLIPBOARD_REPLY_CHUNK_BYTES {
                         shared.update(|m| {
                             m.notice = Some(
                                 "Clipboard reply refused: server message limit is too small."
@@ -6505,7 +6541,19 @@ async fn handle_command(
                         });
                         return Ok(CommandEffect::None);
                     }
-                    for chunk in utf8_chunks(payload.as_str(), chunk_limit) {
+                    let chunks = utf8_chunks(payload.as_str(), chunk_limit);
+                    if chunks.len() > MAX_CLIPBOARD_REPLY_CHUNKS {
+                        shared.update(|m| {
+                            m.notice = Some(
+                                "Clipboard reply refused: reply exceeds server chunk limit.".into(),
+                            );
+                        });
+                        return Ok(CommandEffect::None);
+                    }
+                    for chunk in chunks {
+                        if !still_authorized() {
+                            return Ok(CommandEffect::None);
+                        }
                         request(
                             control,
                             "com.superlogical.terminal.write",
@@ -6911,7 +6959,8 @@ async fn run_data(
                                 due = true;
                             } else if !value {
                                 pending_osc52 = None;
-                                shared.update(|m| m.clipboard_read = None);
+                                // Clear without bumping revision or waking the UI thread.
+                                shared.model.lock().expect("terminal model").clipboard_read = None;
                                 if let Some(terminal) = &stream.terminal {
                                     selection.stop(terminal)?;
                                 }
