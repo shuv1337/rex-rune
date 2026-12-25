@@ -495,6 +495,7 @@ PY
 "#,
         );
         let (_agent_tx, agent_rx) = watch::channel(None);
+        let (_paused_tx, paused_rx) = watch::channel(false);
         let (stop_tx, stop_rx) = oneshot::channel();
         let (active_tx, active_rx) = oneshot::channel();
         let active_tx = Arc::new(Mutex::new(Some(active_tx)));
@@ -506,6 +507,7 @@ PY
             target: Target::parse("ssh://fixture").unwrap().unwrap(),
             program: fake_ssh,
             agent: agent_rx,
+            paused: paused_rx,
             remote: 9425,
         };
         let task = tokio::spawn(async move {
