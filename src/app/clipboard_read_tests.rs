@@ -1035,6 +1035,10 @@ fn in_flight_clipboard_reply_token_is_revoked_on_deny_blur_and_context_change() 
             "open panel",
             Box::new(|s, tx| s.perform(Intent::Settings, tx)),
         ),
+        (
+            "new tab (HostCommand::NewTerminal)",
+            Box::new(|s, _| s.open_new_tab(0, "s1", Some("block:a"), None)),
+        ),
     ];
     for (name, trigger) in transitions {
         let mut rig = Rig::new(ClipboardReadAccess::Allow);
@@ -1050,6 +1054,35 @@ fn in_flight_clipboard_reply_token_is_revoked_on_deny_blur_and_context_change() 
         assert!(
             !auth.authorized.load(Ordering::Acquire),
             "{name} must revoke in-flight reply synchronously before any next frame/poll"
+        );
+    }
+
+    // 4. Passive add_host_as(..., show = false) must NOT revoke a valid reply on the unchanged active pane.
+    {
+        let mut rig = Rig::new(ClipboardReadAccess::Allow);
+        rig.emit_query("block:a", Osc52Selector::Clipboard, Osc52Terminator::Bel);
+        let replies = rig.take_reply_commands();
+        assert_eq!(replies.len(), 1);
+        let auth = &replies[0].1;
+        assert!(auth.authorized.load(Ordering::Acquire));
+
+        let mut tx = rune::Tx::default();
+        rig.rt.state.add_host_as(
+            Host {
+                label: "passive-box".into(),
+                endpoint: "unix:///nonexistent/rex-clip-passive.sock".into(),
+                remote_control: false,
+                prompts: true,
+                collapsed: false,
+                shell: None,
+                shared: None,
+            },
+            false,
+            &mut tx,
+        );
+        assert!(
+            auth.authorized.load(Ordering::Acquire),
+            "passive add_host_as(show = false) must keep active pane's valid reply token authorized"
         );
     }
 }

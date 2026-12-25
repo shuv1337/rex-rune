@@ -258,7 +258,7 @@ impl Workspace {
         self.clipboard_read.revoke_all_replies();
     }
 
-    fn reconcile_in_flight_clipboard_replies(&mut self) {
+    pub(super) fn reconcile_in_flight_clipboard_replies(&mut self) {
         if self.clipboard_read.in_flight.is_empty() {
             return;
         }

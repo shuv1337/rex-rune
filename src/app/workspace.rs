@@ -2438,6 +2438,7 @@ impl Workspace {
                 | HostCommand::ReverseFocusHistory { .. }
                 | HostCommand::Close { .. }
                 | HostCommand::Reconnect
+                | HostCommand::NewTerminal { .. }
         ) || matches!(
             &command,
             HostCommand::Request { method, .. }
@@ -2446,6 +2447,7 @@ impl Workspace {
                         method.as_str(),
                         "session.new_window"
                             | "session.new_split"
+                            | "session.new_layer"
                             | "session.zoom_block"
                             | "session.move_block"
                     )
@@ -2695,7 +2697,7 @@ impl Workspace {
     /// on, so it ends here rather than at the next key: switching away and back must not bring
     /// back a mode nobody entered again.
     pub fn update_visibility(&mut self) {
-        self.revoke_in_flight_clipboard_replies();
+        self.reconcile_in_flight_clipboard_replies();
         self.sync_presence();
         self.cancel_rearrange();
         self.revalidate_key_modes();
