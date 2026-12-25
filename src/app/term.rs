@@ -64,6 +64,14 @@ pub enum ScrollTarget {
     Local,
 }
 
+/// A middle press this client keeps for a paste of the primary selection.
+#[derive(Clone, Copy)]
+pub struct PrimaryPress {
+    pub at: (f32, f32),
+    /// Shift was held, with the setting that lets it paste over a program tracking the mouse.
+    pub over_tracking: bool,
+}
+
 pub struct Term {
     pub connection: Connection,
     pub frame: Option<Arc<Frame>>,
@@ -84,8 +92,8 @@ pub struct Term {
     last_selection_input: Option<rex_rune::terminal::selection::Input>,
     copy_wanted: Option<u64>,
     cursor_style: CursorShape,
-    /// Local middle click origin; movement cancels primary paste.
-    pub primary_press: Option<(f32, f32)>,
+    /// The middle-click that may paste the primary selection; movement cancels it.
+    pub primary_press: Option<PrimaryPress>,
     restore_generation: u64,
     pub preedit: String,
     pub notice: Option<String>,

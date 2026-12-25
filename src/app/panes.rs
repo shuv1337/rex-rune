@@ -12,7 +12,7 @@ use super::{
     panel::{Form, Intent, PanelKind},
     slots::{SlotCtx, SlotDrag, SlotState},
     tab_icons,
-    term::{self, CursorLook, GridLook, Metrics, MouseGesture},
+    term::{self, CursorLook, GridLook, Metrics, MouseGesture, PrimaryPress},
     theme::*,
     widgets::{Pill, glyph, pill},
     workspace::{DividerDrag, Workspace},
@@ -782,14 +782,19 @@ fn pane_card(
                     }
                     let primary = super::platform::keys::primary(tx.mods());
                     let options = s.link_options(k2.0, primary);
+                    let shift_pastes = s.shift_middle_click_paste();
                     let Some(t) = s.terminals.get_mut(&k2) else {
                         return;
                     };
                     let mods = tx.mods();
                     let at = t.cell_at(d.x, d.y, cell);
                     if d.phase == Phase::Down {
-                        t.primary_press =
-                            (button == "middle" && !t.tracking()).then_some((d.x, d.y));
+                        let over_tracking = mods.shift && shift_pastes;
+                        t.primary_press = (button == "middle" && (!t.tracking() || over_tracking))
+                            .then_some(PrimaryPress {
+                                at: (d.x, d.y),
+                                over_tracking,
+                            });
                         if !focused {
                             let _ = t.connection.commands.focus();
                         }
@@ -845,16 +850,15 @@ fn pane_card(
                         return;
                     }
                     if button != "left" {
-                        if let Some((x, y)) = t.primary_press
+                        if let Some(PrimaryPress { at: (x, y), .. }) = t.primary_press
                             && (d.x - x).hypot(d.y - y) > 3.
                         {
                             t.primary_press = None;
                         }
-                        if d.phase == Phase::Up {
-                            let paste = t.primary_press.take().is_some() && !t.tracking();
-                            if paste {
-                                s.paste_primary(&k2.1);
-                            }
+                        if d.phase == Phase::Up
+                            && let Some(press) = t.primary_press.take()
+                        {
+                            s.paste_primary(&k2.1, press.over_tracking);
                         }
                         return;
                     }
