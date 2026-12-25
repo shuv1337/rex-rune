@@ -1646,16 +1646,97 @@ fn a_shift_middle_drag_or_lost_focus_over_a_mouse_program_never_pastes() {
         "dragging back is not a click"
     );
 
-    pane.rt.button_down(a.0, a.1, rune::PointerButton::Middle);
-    pane.rt.update(|s, _| s.window_focus(false));
-    pane.rt.button_up(a.0, a.1, rune::PointerButton::Middle);
+    std::fs::remove_file(&pane.rt.state.settings_path).ok();
+
+    // Rune ends a held gesture itself, with a cancelled release, on Escape and on a window
+    // that loses the focus. Neither is a click, and the button's own release is not one either.
+    for escape in [true, false] {
+        let mut pane = tracked_pane(b"\x1b[?1002h\x1b[?1006hmenu", true, true);
+        hold_shift(&mut pane, true);
+        pane.rt.button_down(a.0, a.1, rune::PointerButton::Middle);
+        pane.rt.frame(1. / 60.);
+        assert!(primary_press(&pane), "escape {escape}: the press is held");
+        if escape {
+            pane.rt.key(KeyEvent {
+                key: Key::Escape,
+                mods: Mods {
+                    shift: true,
+                    ..Mods::default()
+                },
+            });
+        } else {
+            pane.rt.window_focus(false);
+        }
+        pane.rt.frame(1. / 60.);
+        assert!(!primary_press(&pane), "escape {escape}: the press is over");
+        pane.rt.button_up(a.0, a.1, rune::PointerButton::Middle);
+        pane.rt.frame(1. / 60.);
+        let sent = other_commands(&pane.sent);
+        assert!(
+            !sent
+                .iter()
+                .any(|c| c.contains("paste") || c.contains("mouse")),
+            "escape {escape}: {sent:?}"
+        );
+        std::fs::remove_file(&pane.rt.state.settings_path).ok();
+    }
+}
+
+/// Whether the pane still holds a middle press that may paste.
+fn primary_press(pane: &Pane) -> bool {
+    let key = pane.rt.state.term_key("block:a");
+    pane.rt.state.terminals[&key].primary_press.is_some()
+}
+
+#[test]
+fn releasing_shift_before_the_button_reports_no_motion_to_a_mouse_program() {
+    // Mode 1003 hears every motion: the click stays this client's until the button is up.
+    for dragged in [false, true] {
+        let mut pane = tracked_pane(b"\x1b[?1003h\x1b[?1006hmenu", true, true);
+        hold_shift(&mut pane, true);
+        // Two points apart, on each side of the edge between two cells.
+        let (edge, y) = pane.at(3.);
+        pane.rt
+            .button_down(edge - 1., y, rune::PointerButton::Middle);
+        pane.rt.frame(1. / 60.);
+        hold_shift(&mut pane, false);
+        if dragged {
+            let far = pane.at(12.5);
+            pane.rt.pointer_move(far.0, far.1);
+            pane.rt.frame(1. / 60.);
+        }
+        pane.rt.pointer_move(edge + 1., y);
+        pane.rt.frame(1. / 60.);
+        pane.rt.button_up(edge + 1., y, rune::PointerButton::Middle);
+        pane.rt.frame(1. / 60.);
+        let expected: &[&str] = if dragged {
+            &[]
+        } else {
+            &["block:a paste primary sentinel"]
+        };
+        assert_eq!(other_commands(&pane.sent), expected, "dragged {dragged}");
+
+        // The program hears the pointer again once the button is up.
+        let next = pane.at(6.5);
+        pane.rt.pointer_move(next.0, next.1);
+        pane.rt.frame(1. / 60.);
+        assert_eq!(other_commands(&pane.sent), ["block:a mouse \"motion\""]);
+        std::fs::remove_file(&pane.rt.state.settings_path).ok();
+    }
+}
+
+#[test]
+fn a_shift_middle_paste_needs_its_setting_still_on_at_the_release() {
+    let mut pane = tracked_pane(b"\x1b[?1000h\x1b[?1006hmenu", true, true);
+    hold_shift(&mut pane, true);
+    let (x, y) = pane.at(2.5);
+    pane.rt.button_down(x, y, rune::PointerButton::Middle);
     pane.rt.frame(1. / 60.);
-    assert!(
-        !other_commands(&pane.sent)
-            .iter()
-            .any(|c| c.contains("paste") || c.contains("mouse")),
-        "a press the window lost pastes nothing"
-    );
+    pane.rt
+        .update(|s, _| s.settings.terminal.shift_middle_click_paste = false);
+    pane.rt.button_up(x, y, rune::PointerButton::Middle);
+    pane.rt.frame(1. / 60.);
+    assert!(other_commands(&pane.sent).is_empty());
     std::fs::remove_file(&pane.rt.state.settings_path).ok();
 }
 

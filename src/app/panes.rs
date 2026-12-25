@@ -794,6 +794,7 @@ fn pane_card(
                             .then_some(PrimaryPress {
                                 at: (d.x, d.y),
                                 over_tracking,
+                                dragged: false,
                             });
                         if !focused {
                             let _ = t.connection.commands.focus();
@@ -850,13 +851,16 @@ fn pane_card(
                         return;
                     }
                     if button != "left" {
-                        if let Some(PrimaryPress { at: (x, y), .. }) = t.primary_press
-                            && (d.x - x).hypot(d.y - y) > 3.
+                        if let Some(press) = &mut t.primary_press
+                            && (d.x - press.at.0).hypot(d.y - press.at.1) > 3.
                         {
-                            t.primary_press = None;
+                            press.dragged = true;
                         }
+                        // Escape and a lost focus end the gesture with a cancelled Up.
                         if d.phase == Phase::Up
                             && let Some(press) = t.primary_press.take()
+                            && !press.dragged
+                            && !d.cancelled()
                         {
                             s.paste_primary(&k2.1, press.over_tracking);
                         }
@@ -916,6 +920,7 @@ fn pane_card(
                         || tx.mods().shift
                         || !focused
                         || t.mouse.is_some()
+                        || t.primary_press.is_some()
                         || !t.tracking()
                         || !t.status().live
                     {

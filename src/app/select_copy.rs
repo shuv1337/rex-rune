@@ -77,10 +77,11 @@ impl Workspace {
             return;
         }
         let asked = self.term_key(block);
+        let shift_pastes = over_tracking && self.shift_middle_click_paste();
         let Some(term) = self
             .terminals
             .get(&asked)
-            .filter(|t| t.status().live && (over_tracking || !t.tracking()))
+            .filter(|t| t.status().live && (shift_pastes || !t.tracking()))
         else {
             return;
         };
@@ -110,9 +111,10 @@ impl Workspace {
             {
                 return;
             }
+            let shift_pastes = over_tracking && s.shift_middle_click_paste();
             if let Some(term) = s.terminals.get_mut(&asked)
                 && term.status().live
-                && (over_tracking || !term.tracking())
+                && (shift_pastes || !term.tracking())
                 && term.try_send(Command::Paste(text))
             {
                 s.typed_into_terminal();

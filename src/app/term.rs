@@ -70,6 +70,9 @@ pub struct PrimaryPress {
     pub at: (f32, f32),
     /// Shift was held, with the setting that lets it paste over a program tracking the mouse.
     pub over_tracking: bool,
+    /// The pointer moved too far for a click. The press is still held, so the program hears no
+    /// motion until the button is up.
+    pub dragged: bool,
 }
 
 pub struct Term {
@@ -92,7 +95,7 @@ pub struct Term {
     last_selection_input: Option<rex_rune::terminal::selection::Input>,
     copy_wanted: Option<u64>,
     cursor_style: CursorShape,
-    /// The middle-click that may paste the primary selection; movement cancels it.
+    /// The middle press that may paste the primary selection, until its button is up.
     pub primary_press: Option<PrimaryPress>,
     restore_generation: u64,
     pub preedit: String,
