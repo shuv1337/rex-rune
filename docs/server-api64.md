@@ -83,6 +83,9 @@ These never apply to a plugin block, whatever its `ui` says:
 
 Copy, Paste, Select all, Clear, Reset, Reconnect, Zoom, Split, Rename, Copy pane
 ID and Close work on plugin blocks. Copy copies this client's own selection.
+Reconnect is disabled while the block has an `availability`. A new terminal opened
+from a plugin block, or from one that is down, starts in the server's default
+directory: the source block is not asked for one.
 
 **Known limit.** A copy a plugin makes itself (`clipboard_written` or
 `selection_copied` from another creator) does not reach this computer's

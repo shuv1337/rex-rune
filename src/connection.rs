@@ -2439,8 +2439,24 @@ async fn request(control: &mut Client, method: &str, mut payload: Value) -> Resu
 }
 
 /// Read on the server, not this machine or an OSC 7 cache. Bound the optional read so a
-/// missing/unsupported process query cannot hold up creation indefinitely.
-async fn shell_dir_of(control: &mut Client, session: &str, block: &str) -> Option<String> {
+/// missing/unsupported process query cannot hold up creation indefinitely. A plugin block has
+/// no shell to ask about, and Rex holds or refuses a call to a block that is down. A block the
+/// view does not have yet, such as one just created, is still asked.
+async fn shell_dir_of(
+    control: &mut Client,
+    shared: &Shared,
+    session: &str,
+    block: &str,
+) -> Option<String> {
+    let has_shell = shared
+        .model
+        .lock()
+        .expect("host model")
+        .view_block(session, block)
+        .is_none_or(|b| b.is_terminal_creator() && b.takes_calls());
+    if !has_shell {
+        return None;
+    }
     let method = format!("{}.process", activity::TERMINAL);
     let args = json!({"session_id":session,"block_id":block,"args":{}});
     let reply = tokio::time::timeout(Duration::from_secs(1), control.call_raw(&method, args));
@@ -6494,7 +6510,7 @@ async fn handle_command(
                 .as_str()
                 .context("new terminal session")?
                 .to_owned();
-            if let Some(dir) = shell_dir_of(control, &session, &cwd_from).await {
+            if let Some(dir) = shell_dir_of(control, shared, &session, &cwd_from).await {
                 crate::layout::with_cwd(&mut payload["layout"], &dir);
             }
             let chosen = tab_choice(shared, &method, &payload);

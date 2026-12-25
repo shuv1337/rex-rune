@@ -287,13 +287,16 @@ async fn verify_wire_changes(endpoint: &str, revision: u32) -> Result<()> {
     .await?;
     // A terminal is deliberately the wrong creator. At 40 the status request reaches
     // that check, without creating an audio block or ever opening an audio stream. Later
-    // servers check the creator before the revision, so older revisions get either answer.
+    // servers (above 41) check the creator before the revision, so there older revisions
+    // may get either answer.
     if server_max >= 40 {
         let result = control
             .call(rexrs::api::audio::Status::new().on(&sid, &block))
             .await;
-        let expected = if revision < 40 {
-            &["revision_too_low", "conflict"][..]
+        let expected: &[&str] = if revision < 40 && server_max > 41 {
+            &["revision_too_low", "conflict"]
+        } else if revision < 40 {
+            &["revision_too_low"]
         } else {
             &["conflict"]
         };

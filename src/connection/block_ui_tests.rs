@@ -1001,3 +1001,44 @@ async fn a_clipboard_reply_is_never_written_to_a_plugin() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_new_terminal_asks_only_a_real_reachable_shell_for_its_directory() {
+    let real = layer_block(REAL, activity::TERMINAL, &["terminal"]);
+    let plugin = layer_block(PLUGIN, FILES, &["terminal"]);
+    for (source, asked) in [
+        (real.clone(), 1),
+        (plugin.clone(), 0),
+        (down(real.clone(), "starting"), 0),
+        (down(real, "unavailable"), 0),
+        (down(plugin, "starting"), 0),
+    ] {
+        let block = source.block_id.clone().unwrap();
+        let case = format!("{source:?}");
+        let mut server = BlockServer::start(64, view_with(vec![source], 1), |_, _| None).await;
+        let host = server.spawn();
+        connected(&host).await;
+        // The status queries of a new connection ask for the process too.
+        until(&host, |m| m.views.contains_key(SESSION)).await;
+        server.seen(&host).await;
+        server.seen(&host).await;
+        host.commands
+            .send(HostCommand::NewTerminal {
+                method: "session.new_split".into(),
+                payload: json!({"session_id":SESSION,"anchor_id":block,"direction":"horizontal",
+                    "side":"after","focus":true,"layout":crate::layout::shell_layout(None, None)}),
+                cwd_from: block.clone(),
+            })
+            .unwrap();
+        let seen = server
+            .seen_until(|method, _| method == "session.new_split")
+            .await;
+        let lookups = seen
+            .iter()
+            .filter(|(method, payload)| {
+                method == "com.superlogical.terminal.process" && payload["block_id"] == block
+            })
+            .count();
+        assert_eq!(lookups, asked, "{case}: {seen:?}");
+    }
+}

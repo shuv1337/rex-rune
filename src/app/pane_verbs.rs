@@ -7,7 +7,7 @@ use super::{
     term::Term,
     workspace::Workspace,
 };
-use rex_rune::connection::Command;
+use rex_rune::connection::{Command, block_ui::BlockUiExt};
 use rexrs::api::session::Window;
 use rune::Tx;
 
@@ -45,7 +45,8 @@ impl Workspace {
     /// Whether a pane menu row can run now: Copy needs a selection, Select all something to
     /// select, Paste, Clear and Reset a live terminal, and Zoom a tab with more than this one
     /// pane (or a zoomed pane to restore), as the header's button does. Download, Insert path,
-    /// Go to directory and Program resume need one of Rex's own terminals. Every other row
+    /// Go to directory and Program resume need one of Rex's own terminals. Reconnect waits
+    /// while the block is starting or unavailable, as it comes back by itself. Every other row
     /// always can.
     pub fn pane_verb_available(&self, target: &PaneTarget, action: PaneAction) -> bool {
         let term = self.pane_term(target);
@@ -66,6 +67,11 @@ impl Workspace {
             PaneAction::Download | PaneAction::InsertPath | PaneAction::GoToDirectory => {
                 self.is_terminal_pane(target)
             }
+            PaneAction::Reconnect => self
+                .hosts
+                .get(target.host)
+                .and_then(|h| h.model.view_block(&target.session, &target.block))
+                .is_none_or(BlockUiExt::takes_calls),
             _ => true,
         }
     }

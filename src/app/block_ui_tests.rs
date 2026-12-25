@@ -367,3 +367,35 @@ fn a_plugin_pane_never_echoes_locally() {
     ws.set_local_echo(LocalEcho::Always);
     assert_eq!(ws.terminals[&key].local_echo_mode(), LocalEcho::Always);
 }
+
+#[test]
+fn reconnect_is_offered_only_while_the_block_takes_calls() {
+    let (mut ws, _host, _sent) = plugin_pane();
+    let target = ws.target("block:a").unwrap();
+    for creator in [PLUGIN, rex_rune::connection::activity::TERMINAL] {
+        for (state, offered) in [
+            (None, true),
+            (Some("starting"), false),
+            (Some("unavailable"), false),
+            (Some("a_later_state"), false),
+        ] {
+            set_block(
+                &mut ws,
+                Some(creator),
+                &["terminal"],
+                state.map(|state| availability(state, "why", None)),
+            );
+            assert_eq!(
+                ws.pane_verb_available(&target, PaneAction::Reconnect),
+                offered,
+                "{creator} {state:?}"
+            );
+            let row = ws
+                .commands()
+                .into_iter()
+                .find(|c| c.id == "pane.reconnect")
+                .unwrap();
+            assert_eq!(row.entry.enabled, offered, "{creator} {state:?}");
+        }
+    }
+}
