@@ -14,6 +14,10 @@
 
 - **niri rules for Background opacity and blur ([#493](https://github.com/shuv1337/rex-rune/issues/493)).** The configuration guide documents niri 26.04 window rules for a solid colour behind the focused window, blur that stays on when Background blur is off, and wallpaper-only blur (`xray`), and marks niri 26.04 as checked. Thanks to [@JimiSmith](https://github.com/JimiSmith) for the notes and testing.
 
+### Changed
+
+- **Window state moved out of `workspace.json` ([#491](https://github.com/shuv1337/rex-rune/issues/491)).** The last host and session, folded hosts, the sidebar's width and whether it is open, the window size and the open multi-server workspace are now kept in `$XDG_STATE_HOME/rex-rune/state.json` (default `~/.local/state/rex-rune/state.json`; beside the file with `--config`), so a `workspace.json` kept in a dotfiles repository no longer changes when you switch sessions, fold a host, move the sidebar or resize the window. Existing values carry over: they are read from `workspace.json` until `state.json` exists, and leave it the next time a preference is saved. A host named only with `--endpoint` or `REX_SERVER` is now added to `workspace.json` when a preference is saved, not as soon as a session is shown. See [Window state](docs/configuration.md#window-state). Thanks to [@HypeSafety](https://github.com/HypeSafety) for the report.
+
 ### Fixed
 
 - **A host added and a list reordered in one save keep their places.** When a saved list (hosts, pinned tabs or workspaces) gained an item and was reordered before the next save, the new item could be written next to the wrong neighbour. Thanks to [@dousherve](https://github.com/dousherve) for the contribution.

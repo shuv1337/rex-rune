@@ -4,6 +4,7 @@ pub mod recent_paths;
 pub mod recorded;
 pub mod shortcuts;
 pub mod ssh;
+pub mod state;
 pub mod terminal;
 pub mod typography;
 pub mod workspaces;
@@ -35,7 +36,8 @@ pub struct Host {
     /// Whether a prompt-capable app may show this host's Lua questions.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub prompts: bool,
-    #[serde(default)]
+    /// Folded in the sidebar. Kept in `state.json`; read here from an older file only.
+    #[serde(default, skip_serializing)]
     pub collapsed: bool,
     /// The shell new terminals on this host start (`zsh`, `/bin/zsh`); none uses the server
     /// user's login shell.
@@ -373,13 +375,19 @@ pub struct Settings {
     pub local_rex_config: bool,
     /// None follows the current hostname rather than persisting a snapshot of it.
     pub client_label: Option<String>,
+    /// This and the other `skip_serializing` fields are window state: [`state`] keeps them in
+    /// `state.json`, and they are read here only from a file an older version wrote.
+    #[serde(skip_serializing)]
     pub last_host: Option<String>,
+    #[serde(skip_serializing)]
     pub sessions: HashMap<String, String>,
+    #[serde(skip_serializing)]
     pub sidebar_width: f32,
     /// The sidebar was open when the app last saved, so it opens again at launch.
+    #[serde(skip_serializing)]
     pub sidebar_open: bool,
     /// The last non-maximized window size in window points, independent of interface zoom.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing)]
     pub window_size: Option<[f32; 2]>,
     pub interface: interface::InterfaceConfig,
     pub vertical_tabs: bool,
@@ -450,11 +458,7 @@ pub struct Settings {
     )]
     pub workspaces: Vec<workspaces::SavedWorkspace>,
     /// The workspace open when this window last saved, opened again at launch.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "workspaces::lenient_id"
-    )]
+    #[serde(default, skip_serializing, deserialize_with = "workspaces::lenient_id")]
     pub last_workspace: Option<String>,
     /// Recently pasted paths on this computer, newest first per saved host endpoint.
     #[serde(skip_serializing_if = "HashMap::is_empty")]
@@ -469,6 +473,13 @@ pub struct Settings {
     /// so [`Self::save_merged`] writes only the fields that changed here since then.
     #[serde(skip)]
     pub saved_base: SettingsBaseline,
+    /// What this process last read from or wrote to `state.json`.
+    #[serde(skip)]
+    pub state_base: SettingsBaseline,
+    /// The settings file held window state that `state.json` did not have at launch, so it
+    /// has to be written there before the settings file loses it.
+    #[serde(skip)]
+    pub migrated_legacy_state: bool,
     /// This launch found no settings file: nothing has been chosen on this computer yet.
     /// Only a fresh install follows the system's appearance by default; a file that leaves
     /// `match_system_appearance` out keeps its manual theme.
@@ -593,6 +604,8 @@ impl Default for Settings {
             recorded_shortcuts: recorded::Recorded::default(),
             shortcut_file: shortcuts::Shortcuts::default(),
             saved_base: SettingsBaseline::default(),
+            state_base: SettingsBaseline::default(),
+            migrated_legacy_state: false,
             fresh_install: false,
             hosts_read: false,
         }
@@ -668,12 +681,21 @@ impl Settings {
         self.pinned_tabs = kept;
     }
 
+    /// The settings file at `path`, with its window state from [`Self::state_path_for`].
     pub fn load(path: &Path) -> Result<Self> {
-        Self::load_for(path, crate::platform::PIXELS_ARE_NOT_POINTS)
+        Self::load_with_state(path, &Self::state_path_for(path))
     }
-    /// [`Self::load`] where a logical pixel is a point (`pixels_differ` false) or is not.
-    fn load_for(path: &Path, pixels_differ: bool) -> Result<Self> {
+    pub fn load_with_state(path: &Path, state_path: &Path) -> Result<Self> {
+        Self::load_for(path, state_path, crate::platform::PIXELS_ARE_NOT_POINTS)
+    }
+    /// [`Self::load_with_state`] where a logical pixel is a point (`pixels_differ` false) or
+    /// is not.
+    fn load_for(path: &Path, state_path: &Path, pixels_differ: bool) -> Result<Self> {
         let (mut settings, unmigrated) = Self::load_unbased(path, pixels_differ)?;
+        let legacy = unmigrated
+            .as_ref()
+            .is_some_and(|file| state::holds_moved(&file.object));
+        settings.read_state(state_path, legacy)?;
         let mut base = settings.to_object()?;
         let Some(Unmigrated {
             object,
@@ -710,7 +732,7 @@ impl Settings {
         settings.saved_base = SettingsBaseline(Some(base));
         // A converted size is written now, so it holds if nothing else is saved; when this
         // fails (a read-only file still loads), the next save writes it.
-        if converted && let Err(error) = settings.save_merged(path) {
+        if converted && let Err(error) = settings.save_merged_with_state(path, state_path) {
             eprintln!("Could not save the terminal font size in points: {error:#}");
         }
         Ok(settings)
@@ -789,7 +811,6 @@ impl Settings {
             &mut settings.last_workspace,
             &endpoints,
         );
-        settings.sidebar_width = settings.sidebar_width.clamp(200., 360.);
         settings.ui_scale = normalize_ui_scale(settings.ui_scale);
         // Import before the first save loses nivox's unknown keybindings field.
         let imported = shortcuts::import_nivox(&value, &shortcuts::Shortcuts::path(path));
@@ -802,10 +823,12 @@ impl Settings {
         }
         Ok((settings, unmigrated))
     }
-    /// A full, untracked write of every field, replacing whatever the file holds, for
-    /// fixtures and standalone files. It does not advance the baseline [`Self::save_merged`]
-    /// diffs against.
+    /// A full, untracked write of every field, replacing whatever the file and its window
+    /// state hold, for fixtures and standalone files. It does not advance the baselines
+    /// [`Self::save_merged`] diffs against.
     pub fn save(&self, path: &Path) -> Result<()> {
+        let state = serde_json::to_vec_pretty(&self.restore_state())?;
+        write_locked(&Self::state_path_for(path), || Ok(state))?;
         let bytes = serde_json::to_vec_pretty(self)?;
         write_locked(path, || Ok(bytes))
     }
@@ -814,7 +837,14 @@ impl Settings {
     /// holds now, so another window's changes to other fields (or keys this version doesn't
     /// know) survive, then advances the baseline. With no baseline, or a file that is missing
     /// or not a JSON object, it writes every field; a file that can't be read is an error.
+    /// Changed window state is written first, to [`Self::state_path_for`].
     pub fn save_merged(&mut self, path: &Path) -> Result<()> {
+        self.save_merged_with_state(path, &Self::state_path_for(path))
+    }
+
+    /// The settings file's half of [`Self::save_merged_with_state`], the one caller: it drops
+    /// the window state an older version left in the file.
+    fn save_preferences_merged(&mut self, path: &Path) -> Result<()> {
         let next = self.to_object()?;
         write_locked(path, || {
             let disk = read_object(path)?;
@@ -845,6 +875,14 @@ impl Settings {
             }
         }
         Ok(())
+    }
+
+    /// Whether the saved workspaces differ from what this process last read or wrote.
+    pub fn workspaces_changed(&self) -> bool {
+        match (&self.saved_base.0, self.to_object()) {
+            (Some(base), Ok(now)) => base.get("workspaces") != now.get("workspaces"),
+            _ => true,
+        }
     }
 
     /// Through text, as the file has it: `to_value` widens an `f32` 1.2 to 1.2000000476837158.
@@ -919,7 +957,7 @@ fn disk_endpoints(disk: &Map<String, Value>) -> HashSet<String> {
 }
 
 fn normalize_disk_workspaces(disk: &mut Map<String, Value>) {
-    if !disk.contains_key("workspaces") && !disk.contains_key("last_workspace") {
+    if !disk.contains_key("workspaces") {
         return;
     }
     let endpoints = disk_endpoints(disk);
@@ -1019,10 +1057,7 @@ fn merge_settings(
     // the file's copy byte-identical.
     let next_endpoints = disk_endpoints(next);
     let endpoints_changed = disk_endpoints(base) != next_endpoints;
-    let workspaces_touched = endpoints_changed
-        || ["workspaces", "last_workspace"]
-            .iter()
-            .any(|key| base.get(*key) != next.get(*key));
+    let workspaces_touched = endpoints_changed || base.get("workspaces") != next.get("workspaces");
     let pins_touched = endpoints_changed || base.get("pinned_tabs") != next.get("pinned_tabs");
     let (mut base, mut next) = (base.clone(), next.clone());
     for (key, identity) in KEYED_LISTS {
@@ -1093,6 +1128,7 @@ fn merge_settings(
     {
         disk.remove("recent_paths");
     }
+    state::strip_moved(disk);
     Ok(())
 }
 
@@ -1789,7 +1825,7 @@ mod tests {
     #[test]
     fn host_prompts_default_to_true_and_only_opt_out_is_saved() {
         let original = serde_json::json!({
-            "label": "test", "endpoint": "https://rex.example", "collapsed": false
+            "label": "test", "endpoint": "https://rex.example"
         });
         let mut host: Host = serde_json::from_value(original.clone()).unwrap();
         assert!(host.prompts);
@@ -1950,6 +1986,15 @@ mod tests {
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
     }
 
+    /// The window state saved for the settings file at `path`.
+    fn state_on_disk(path: &Path) -> Value {
+        on_disk(&Settings::state_path_for(path))
+    }
+
+    fn load_for(path: &Path, pixels_differ: bool) -> Result<Settings> {
+        Settings::load_for(path, &Settings::state_path_for(path), pixels_differ)
+    }
+
     #[test]
     fn prompt_cancel_cooldown_defaults_on_and_round_trips() {
         let mut settings: Settings = serde_json::from_str("{}").unwrap();
@@ -2066,8 +2111,10 @@ mod tests {
 
         let saved = on_disk(&path);
         assert_eq!(saved["chrome_theme"], "s2-dark");
-        assert_eq!(saved["sessions"]["unix:///run/rex.sock"], "work");
-        assert_eq!(saved["window_size"], json!([1200., 800.]));
+        assert!(saved.get("sessions").is_none() && saved.get("window_size").is_none());
+        let state = state_on_disk(&path);
+        assert_eq!(state["sessions"]["unix:///run/rex.sock"], "work");
+        assert_eq!(state["window_size"], json!([1200., 800.]));
         assert_eq!(Settings::load(&path).unwrap().chrome_theme.id(), "s2-dark");
 
         a.chrome_theme = ChromeTheme::Midnight;
@@ -2143,12 +2190,12 @@ mod tests {
         let path = dir.path().join("workspace.json");
         let mut fresh = Settings::load(&path).unwrap();
         // Another window, launched before this one first saved, wrote the file without it.
-        std::fs::write(&path, br#"{"window_size": [800.0, 600.0]}"#).unwrap();
+        std::fs::write(&path, br#"{"notice_position": "bottom_right"}"#).unwrap();
         fresh.sidebar_open = true;
         fresh.save_merged(&path).unwrap();
         let saved = on_disk(&path);
         assert_eq!(saved["match_system_appearance"], true);
-        assert_eq!(saved["window_size"], json!([800., 600.]));
+        assert_eq!(saved["notice_position"], "bottom_right");
         assert!(Settings::load(&path).unwrap().match_system_appearance);
     }
 
@@ -2320,7 +2367,7 @@ mod tests {
         fresh.save(&path).unwrap();
         assert_eq!(on_disk(&path)[FONT_SIZE_UNIT], "pt");
         for pixels_differ in [true, false] {
-            let back = Settings::load_for(&path, pixels_differ).unwrap();
+            let back = load_for(&path, pixels_differ).unwrap();
             assert_eq!(back.font_size, crate::platform::DEFAULT_FONT_SIZE);
         }
     }
@@ -2342,7 +2389,7 @@ mod tests {
             (64., 48.),
         ] {
             std::fs::write(&path, json!({"font_size": px, "kept": 1}).to_string()).unwrap();
-            let loaded = Settings::load_for(&path, true).unwrap();
+            let loaded = load_for(&path, true).unwrap();
             assert_eq!(loaded.font_size, pt, "{px} px");
             // Launching and quitting at once still leaves the file in points.
             let saved = on_disk(&path);
@@ -2351,7 +2398,7 @@ mod tests {
             assert_eq!(saved["kept"], 1);
             let written = std::fs::read(&path).unwrap();
             for _ in 0..2 {
-                assert_eq!(Settings::load_for(&path, true).unwrap().font_size, pt);
+                assert_eq!(load_for(&path, true).unwrap().font_size, pt);
             }
             assert_eq!(std::fs::read(&path).unwrap(), written, "converted once");
         }
@@ -2365,7 +2412,7 @@ mod tests {
             let raw = json!({"font_size": pt, FONT_SIZE_UNIT: "pt"}).to_string();
             std::fs::write(&path, &raw).unwrap();
             for pixels_differ in [true, false] {
-                let loaded = Settings::load_for(&path, pixels_differ).unwrap();
+                let loaded = load_for(&path, pixels_differ).unwrap();
                 assert_eq!(loaded.font_size, expected);
                 assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
             }
@@ -2378,7 +2425,7 @@ mod tests {
         let path = dir.path().join("workspace.json");
         let raw = r#"{"sidebar_open":true}"#;
         std::fs::write(&path, raw).unwrap();
-        let mut loaded = Settings::load_for(&path, true).unwrap();
+        let mut loaded = load_for(&path, true).unwrap();
         assert_eq!(loaded.font_size, crate::platform::DEFAULT_FONT_SIZE);
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
@@ -2396,7 +2443,7 @@ mod tests {
         );
         assert_eq!(saved["ui_scale"], 1.2);
         assert_eq!(
-            Settings::load_for(&path, true).unwrap().font_size,
+            load_for(&path, true).unwrap().font_size,
             crate::platform::DEFAULT_FONT_SIZE
         );
     }
@@ -2407,7 +2454,7 @@ mod tests {
         let path = dir.path().join("workspace.json");
         let raw = r#"{"font_size":15}"#;
         std::fs::write(&path, raw).unwrap();
-        let mut loaded = Settings::load_for(&path, false).unwrap();
+        let mut loaded = load_for(&path, false).unwrap();
         assert_eq!(loaded.font_size, 15.);
         assert_eq!(loaded.font_size_unit, FontSizeUnit::Pt);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
@@ -2418,10 +2465,7 @@ mod tests {
         // So the same file read where points are not pixels is not shrunk.
         assert_eq!(saved[FONT_SIZE_UNIT], "pt");
         for pixels_differ in [false, true] {
-            assert_eq!(
-                Settings::load_for(&path, pixels_differ).unwrap().font_size,
-                15.
-            );
+            assert_eq!(load_for(&path, pixels_differ).unwrap().font_size, 15.);
         }
     }
 
@@ -2430,11 +2474,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("workspace.json");
         std::fs::write(&path, br#"{"font_size":15,"font_size_unit":"px"}"#).unwrap();
-        assert_eq!(Settings::load_for(&path, true).unwrap().font_size, 11.5);
+        assert_eq!(load_for(&path, true).unwrap().font_size, 11.5);
         let saved = on_disk(&path);
         assert_eq!(saved["font_size"], 11.5);
         assert_eq!(saved[FONT_SIZE_UNIT], "pt");
-        assert_eq!(Settings::load_for(&path, true).unwrap().font_size, 11.5);
+        assert_eq!(load_for(&path, true).unwrap().font_size, 11.5);
     }
 
     #[test]
@@ -2445,7 +2489,7 @@ mod tests {
             let raw = json!({"font_size": 15, FONT_SIZE_UNIT: unit}).to_string();
             for pixels_differ in [true, false] {
                 std::fs::write(&path, &raw).unwrap();
-                let mut loaded = Settings::load_for(&path, pixels_differ).unwrap();
+                let mut loaded = load_for(&path, pixels_differ).unwrap();
                 assert_eq!(loaded.font_size, 15., "{unit}");
                 assert_eq!(loaded.font_size_unit, FontSizeUnit::Pt);
                 assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
@@ -2463,8 +2507,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("workspace.json");
         std::fs::write(&path, br#"{"font_size":16}"#).unwrap();
-        let mut a = Settings::load_for(&path, true).unwrap();
-        let mut b = Settings::load_for(&path, true).unwrap();
+        let mut a = load_for(&path, true).unwrap();
+        let mut b = load_for(&path, true).unwrap();
         assert_eq!((a.font_size, b.font_size), (12., 12.));
 
         a.ui_scale = 1.2;
@@ -2482,7 +2526,7 @@ mod tests {
         assert_eq!(saved["font_size"], 14.);
         assert_eq!(saved[FONT_SIZE_UNIT], "pt");
         assert_eq!(saved["ui_scale"], 1.2);
-        assert_eq!(Settings::load_for(&path, true).unwrap().font_size, 14.);
+        assert_eq!(load_for(&path, true).unwrap().font_size, 14.);
     }
 
     #[test]
@@ -2494,7 +2538,7 @@ mod tests {
         // A directory where the lock file goes fails every write, even as root.
         let lock = dir.path().join("workspace.json.lock");
         std::fs::create_dir(&lock).unwrap();
-        let mut loaded = Settings::load_for(&path, true).unwrap();
+        let mut loaded = load_for(&path, true).unwrap();
         assert_eq!(loaded.font_size, 11.5);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
 
@@ -2504,8 +2548,8 @@ mod tests {
         let saved = on_disk(&path);
         assert_eq!(saved["font_size"], 11.5);
         assert_eq!(saved[FONT_SIZE_UNIT], "pt");
-        assert_eq!(saved["sidebar_open"], true);
-        assert_eq!(Settings::load_for(&path, true).unwrap().font_size, 11.5);
+        assert_eq!(state_on_disk(&path)["sidebar_open"], true);
+        assert_eq!(load_for(&path, true).unwrap().font_size, 11.5);
     }
 
     fn host(endpoint: &str, remote_control: bool) -> Host {
@@ -2686,7 +2730,7 @@ mod tests {
         let revoked = std::fs::read(&path).unwrap();
 
         let before = stale.saved_base.0.clone();
-        stale.hosts[2].collapsed = true;
+        stale.hosts[2].label = "renamed".into();
         let error = stale.save_merged(&path).unwrap_err();
         assert!(format!("{error:#}").contains("duplicate"), "{error:#}");
         assert_eq!(
@@ -2953,7 +2997,8 @@ mod tests {
         let mut settings = two_hosts();
         settings.save(&path).unwrap();
         let raw = on_disk(&path);
-        assert!(raw.get("workspaces").is_none() && raw.get("last_workspace").is_none());
+        assert!(raw.get("workspaces").is_none());
+        assert_eq!(state_on_disk(&path)["last_workspace"], Value::Null);
         settings.workspaces = vec![named(
             "a",
             "Build",
@@ -2981,8 +3026,11 @@ mod tests {
         ] {
             let mut raw = on_disk(&path);
             raw["workspaces"] = workspaces;
-            raw["last_workspace"] = last;
             std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+            let state_path = Settings::state_path_for(&path);
+            let mut state = on_disk(&state_path);
+            state["last_workspace"] = last;
+            std::fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
             let loaded = Settings::load(&path).unwrap();
             assert!(
                 loaded
@@ -3038,11 +3086,11 @@ mod tests {
         a.save_merged(&path).unwrap();
         assert_eq!(Settings::load(&path).unwrap().workspaces.len(), 2);
 
-        // A deletes Gamma; its stale last_workspace goes with it.
+        // A deletes Gamma: the state that still names it opens no workspace.
         a.workspaces.retain(|ws| ws.id != "c");
         a.save_merged(&path).unwrap();
+        assert_eq!(Settings::load(&path).unwrap().last_workspace, None);
         let raw = on_disk(&path);
-        assert!(raw.get("last_workspace").is_none());
         assert_eq!(raw["workspaces"][0]["layout"], two);
 
         // Removing a host drops its slots from every saved workspace.
@@ -3100,8 +3148,8 @@ mod tests {
         let path = dir.path().join("workspace.json");
         two_hosts().save(&path).unwrap();
         let mut raw = on_disk(&path);
-        // A future version's nested fields, an unreadable future layout, a last workspace
-        // this version would drop, and pins with an endpoint this window does not list.
+        // A future version's nested fields, an unreadable future layout, and pins with an
+        // endpoint this window does not list.
         raw["workspaces"] = json!([
             {"id":"w","name":"W","future":{"x":1},
              "layout":{"split":"right","ratio":0.5,"tilt":3,
@@ -3109,7 +3157,6 @@ mod tests {
                  "second":{"endpoint":"ssh://gone","session":"t"}}},
             {"id":"v2","name":"V2","layout":{"kind":"grid_v2","cols":3}}
         ]);
-        raw["last_workspace"] = json!("w");
         raw["pinned_tabs"] = json!([
             {"endpoint":E1,"session":"s","window":"w1","future_pin":7},
             {"endpoint":"ssh://gone","session":"s","window":"w2"}
@@ -3126,10 +3173,10 @@ mod tests {
         settings.save_merged(&path).unwrap();
         let after = on_disk(&path);
         assert_eq!(after["workspaces"], raw["workspaces"]);
-        assert_eq!(after["last_workspace"], raw["last_workspace"]);
         assert_eq!(after["pinned_tabs"], raw["pinned_tabs"]);
-        assert_eq!(after["sidebar_width"], json!(300.0));
-        assert_eq!(after["hosts"][0]["collapsed"], json!(true));
+        let state = state_on_disk(&path);
+        assert_eq!(state["sidebar_width"], json!(300.0));
+        assert_eq!(state["collapsed_hosts"], json!({E1: true}));
         assert_eq!(after["hosts"][0]["label"], json!("Renamed"));
     }
 
@@ -3367,7 +3414,7 @@ mod tests {
                 });
             }
         });
-        let saved = on_disk(&path);
+        let saved = state_on_disk(&path);
         for index in 0..8 {
             assert_eq!(
                 saved["sessions"][format!("unix:///host-{index}")],
