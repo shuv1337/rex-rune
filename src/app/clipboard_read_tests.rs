@@ -1012,20 +1012,44 @@ fn in_flight_clipboard_reply_token_is_revoked_on_deny_blur_and_context_change() 
         );
     }
 
-    // 3. Session switch revokes queued reply token on reconcile/poll.
-    {
+    // 3. Synchronous revocation BEFORE any next frame/poll on host switch, session switch,
+    // pane focus switch, copy-mode entry, and opening a panel.
+    type Transition = (&'static str, Box<dyn Fn(&mut Workspace, &mut rune::Tx)>);
+    let transitions: Vec<Transition> = vec![
+        ("host switch", Box::new(|s, tx| s.activate_host(1, tx))),
+        (
+            "session switch",
+            Box::new(|s, tx| s.select(0, "s2".into(), tx)),
+        ),
+        (
+            "pane focus switch",
+            Box::new(|s, _| {
+                s.request(
+                    "session.focus_block",
+                    serde_json::json!({"block_id": "block:b"}),
+                );
+            }),
+        ),
+        ("copy mode entry", Box::new(|s, tx| s.enter_copy_mode(tx))),
+        (
+            "open panel",
+            Box::new(|s, tx| s.perform(Intent::Settings, tx)),
+        ),
+    ];
+    for (name, trigger) in transitions {
         let mut rig = Rig::new(ClipboardReadAccess::Allow);
         rig.emit_query("block:a", Osc52Selector::Clipboard, Osc52Terminator::Bel);
         let replies = rig.take_reply_commands();
-        assert_eq!(replies.len(), 1);
+        assert_eq!(replies.len(), 1, "{name}");
         let auth = &replies[0].1;
-        assert!(auth.authorized.load(Ordering::Acquire));
+        assert!(auth.authorized.load(Ordering::Acquire), "{name}");
 
-        rig.rt.state.hosts[0].model.selected = Some("s2".into());
-        rig.rt.frame(1. / 60.);
+        // Invoke the transition directly without running another frame/poll.
+        let mut tx = rune::Tx::default();
+        trigger(&mut rig.rt.state, &mut tx);
         assert!(
             !auth.authorized.load(Ordering::Acquire),
-            "session switch must revoke in-flight reply tokens"
+            "{name} must revoke in-flight reply synchronously before any next frame/poll"
         );
     }
 }

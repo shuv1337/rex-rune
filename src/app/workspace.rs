@@ -2429,6 +2429,29 @@ impl Workspace {
     }
 
     pub fn send(&mut self, index: usize, command: HostCommand) {
+        if matches!(
+            &command,
+            HostCommand::Navigate { .. }
+                | HostCommand::Select(_)
+                | HostCommand::RestoreSelected(_)
+                | HostCommand::FocusActivityPane(_)
+                | HostCommand::ReverseFocusHistory { .. }
+                | HostCommand::Close { .. }
+                | HostCommand::Reconnect
+        ) || matches!(
+            &command,
+            HostCommand::Request { method, .. }
+                if method.starts_with("session.focus")
+                    || matches!(
+                        method.as_str(),
+                        "session.new_window"
+                            | "session.new_split"
+                            | "session.zoom_block"
+                            | "session.move_block"
+                    )
+        ) {
+            self.revoke_in_flight_clipboard_replies();
+        }
         if matches!(command, HostCommand::Reconnect) {
             // Asked to connect: from now on a failure says so.
             self.end_first_run();
@@ -2436,6 +2459,14 @@ impl Workspace {
         if self.hosts[index].connection.commands.send(command).is_err() {
             self.notify("Host worker stopped. Restart Rex to reconnect.");
         }
+    }
+
+    /// Focuses `key` on its host and revokes any in-flight clipboard replies first.
+    pub(super) fn focus_terminal(&mut self, key: &(HostId, String)) -> bool {
+        self.revoke_in_flight_clipboard_replies();
+        self.terminals
+            .get(key)
+            .is_some_and(|t| t.connection.commands.focus().is_ok())
     }
 
     pub fn request(&mut self, method: &str, mut payload: Value) {
@@ -2642,6 +2673,7 @@ impl Workspace {
     }
 
     pub fn activate_host(&mut self, host: usize, tx: &mut Tx) {
+        self.revoke_in_flight_clipboard_replies();
         self.leave_for_server(tx);
         self.clear_focus_history_walk();
         self.exit_copy_mode();
@@ -2663,6 +2695,7 @@ impl Workspace {
     /// on, so it ends here rather than at the next key: switching away and back must not bring
     /// back a mode nobody entered again.
     pub fn update_visibility(&mut self) {
+        self.revoke_in_flight_clipboard_replies();
         self.sync_presence();
         self.cancel_rearrange();
         self.revalidate_key_modes();
@@ -3146,6 +3179,7 @@ impl Workspace {
             }
             Intent::Sidebar => self.toggle_sidebar(),
             Intent::Settings => {
+                self.revoke_in_flight_clipboard_replies();
                 self.cancel_slot_drag();
                 self.exit_copy_mode();
                 self.cancel_layer_drag();
@@ -3879,6 +3913,7 @@ impl Workspace {
     pub(super) fn confirm(&mut self, title: &str, method: &str, payload: Value, description: &str) {
         self.cancel_slot_drag();
         self.clear_focus_history_walk();
+        self.revoke_in_flight_clipboard_replies();
         self.exit_copy_mode();
         self.cancel_layer_drag();
         self.cancel_rearrange();
@@ -3943,6 +3978,7 @@ impl Workspace {
     }
 
     pub fn open_panel(&mut self, kind: PanelKind, title: &str, fields: &[(&str, &str, &str)]) {
+        self.revoke_in_flight_clipboard_replies();
         self.cancel_slot_drag();
         self.clear_focus_history_walk();
         self.exit_copy_mode();
