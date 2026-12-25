@@ -1039,6 +1039,10 @@ fn in_flight_clipboard_reply_token_is_revoked_on_deny_blur_and_context_change() 
             "new tab (HostCommand::NewTerminal)",
             Box::new(|s, _| s.open_new_tab(0, "s1", Some("block:a"), None)),
         ),
+        (
+            "create session (HostCommand::CreateSession)",
+            Box::new(|s, tx| s.create_session(0, Some("fresh".into()), tx)),
+        ),
     ];
     for (name, trigger) in transitions {
         let mut rig = Rig::new(ClipboardReadAccess::Allow);

@@ -2439,6 +2439,7 @@ impl Workspace {
                 | HostCommand::Close { .. }
                 | HostCommand::Reconnect
                 | HostCommand::NewTerminal { .. }
+                | HostCommand::CreateSession { .. }
         ) || matches!(
             &command,
             HostCommand::Request { method, .. }
