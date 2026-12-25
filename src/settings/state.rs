@@ -30,6 +30,8 @@ const MOVED: [&str; 6] = [
     "last_workspace",
 ];
 const COLLAPSED: &str = "collapsed";
+/// What `state.json` calls [`COLLAPSED`]; the other keys kept their names.
+const COLLAPSED_HOSTS: &str = "collapsed_hosts";
 
 /// `state.json`. Every key is always written: a missing one falls back to what an older
 /// `workspace.json` holds, so `false`, `{}` and `null` have to be said.
@@ -121,6 +123,30 @@ pub(super) fn strip_moved(config: &mut Map<String, Value>) {
     }
 }
 
+/// Whether a `state.json` has every key, so `workspace.json` has nothing left to give it.
+fn holds_every_key(state: &Map<String, Value>) -> bool {
+    MOVED
+        .iter()
+        .chain(&[COLLAPSED_HOSTS])
+        .all(|key| state.contains_key(*key))
+}
+
+/// Takes out of a `state.json` the per-host entries this version cannot read. A merge goes
+/// entry by entry, so it would keep them, and one is enough for a launch to ignore the lot.
+fn drop_unreadable_entries(state: &mut Map<String, Value>) {
+    for key in ["sessions", COLLAPSED_HOSTS] {
+        match state.get_mut(key) {
+            Some(Value::Object(entries)) => entries.retain(|_, value| match key {
+                COLLAPSED_HOSTS => value.is_boolean(),
+                _ => value.is_string(),
+            }),
+            _ => {
+                state.remove(key);
+            }
+        }
+    }
+}
+
 impl Settings {
     /// Where the window state for the settings file `workspace` lives: the state folder for
     /// this user's own settings, and beside any other (`--config`), as `state.json` for a
@@ -197,7 +223,7 @@ impl Settings {
         if let Some(value) = read.take("sessions") {
             self.sessions = value;
         }
-        if let Some(folded) = read.take::<BTreeMap<String, bool>>("collapsed_hosts") {
+        if let Some(folded) = read.take::<BTreeMap<String, bool>>(COLLAPSED_HOSTS) {
             for host in &mut self.hosts {
                 host.collapsed = folded.get(&host.endpoint) == Some(&true);
             }
@@ -228,7 +254,8 @@ impl Settings {
     /// window has state to write.
     fn state_needs_saving(&self, path: &Path) -> bool {
         self.restore_state_changed()
-            || (self.migrated_legacy_state && !matches!(read_object(path), Ok(Some(_))))
+            || (self.migrated_legacy_state
+                && !matches!(read_object(path), Ok(Some(disk)) if holds_every_key(&disk)))
     }
 
     /// Writes the window state that changed in this process over what `state.json` holds now,
@@ -236,18 +263,21 @@ impl Settings {
     pub fn save_state_merged(&mut self, path: &Path) -> Result<()> {
         let next = self.restore_state().to_object()?;
         write_locked(path, || {
-            let mut disk = match (&self.state_base.0, read_object(path)?) {
+            let disk = match (&self.state_base.0, read_object(path)?) {
                 (Some(base), Some(mut disk)) => {
+                    drop_unreadable_entries(&mut disk);
+                    // Whole, and before the merge, which would write only what changed here
+                    // for a key the file lacks. No window ever leaves one out.
+                    for (key, value) in &next {
+                        if !disk.contains_key(key) {
+                            disk.insert(key.clone(), value.clone());
+                        }
+                    }
                     merge_object(&mut disk, base, &next);
                     disk
                 }
                 _ => next.clone(),
             };
-            for (key, value) in &next {
-                if !disk.contains_key(key) {
-                    disk.insert(key.clone(), value.clone());
-                }
-            }
             Ok(serde_json::to_vec_pretty(&disk)?)
         })
         .with_context(|| format!("Unable to save {}", path.display()))?;
@@ -557,6 +587,79 @@ mod tests {
         let folders = Folders::legacy();
         std::fs::create_dir_all(&folders.state).unwrap();
         assert_eq!(as_json(&folders.load()), legacy_state());
+    }
+
+    #[test]
+    fn unreadable_entries_leave_the_state_file_at_the_next_save_of_either_kind() {
+        const E3: &str = "ssh://elsewhere";
+        for (broken, elsewhere) in [
+            (
+                json!({"sessions": {"bad": 123}, "collapsed_hosts": {"bad": "yes"}}),
+                false,
+            ),
+            // Entries beside a bad one that can be read stay.
+            (
+                json!({"sessions": {"bad": null, E3: "c"},
+                       "collapsed_hosts": {"bad": 1, E3: true}}),
+                true,
+            ),
+            (json!({"sessions": 5, "collapsed_hosts": [E1]}), false),
+        ] {
+            let mut expected = legacy_state();
+            if elsewhere {
+                expected["sessions"][E3] = json!("c");
+                expected["collapsed_hosts"][E3] = json!(true);
+            }
+            for preference in [false, true] {
+                let folders = Folders::legacy();
+                folders.write_state(broken.to_string());
+                let mut settings = folders.load();
+                assert_eq!(as_json(&settings), legacy_state(), "{broken}");
+                if preference {
+                    settings.ui_scale = 1.3;
+                    settings
+                        .save_merged_with_state(&folders.config, &folders.state)
+                        .unwrap();
+                } else {
+                    settings.save_state_merged(&folders.state).unwrap();
+                }
+                assert_eq!(folders.state(), expected, "{broken}");
+                let again = folders.load();
+                assert_eq!(
+                    again.restore_state().sessions,
+                    serde_json::from_value(expected["sessions"].clone()).unwrap()
+                );
+                assert!(!again.hosts[0].collapsed && again.hosts[1].collapsed);
+            }
+        }
+    }
+
+    #[test]
+    fn a_partial_state_file_made_after_launch_is_filled_before_the_old_values_go() {
+        for partial in ["{}", r#"{"sidebar_open": false}"#, r#"{"sessions": 5}"#] {
+            for switched in [false, true] {
+                let folders = Folders::legacy();
+                let mut settings = folders.load();
+                folders.write_state(partial);
+                let mut expected = legacy_state();
+                if partial.contains("sidebar_open") {
+                    expected["sidebar_open"] = json!(false);
+                }
+                // A change to one session must not cost the others.
+                if switched {
+                    settings.sessions.insert(E1.into(), "c".into());
+                    expected["sessions"][E1] = json!("c");
+                }
+                settings.ui_scale = 1.3;
+                settings
+                    .save_merged_with_state(&folders.config, &folders.state)
+                    .unwrap();
+                assert_eq!(folders.state(), expected, "{partial}");
+                let saved: Value = serde_json::from_slice(&folders.config_bytes()).unwrap();
+                assert!(!holds_moved(saved.as_object().unwrap()));
+                assert_eq!(as_json(&folders.load()), expected, "{partial}");
+            }
+        }
     }
 
     #[test]
