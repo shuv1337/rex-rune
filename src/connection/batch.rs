@@ -220,7 +220,7 @@ pub(super) async fn declare_themes(
             pending.push(
                 Pending::send(
                     control,
-                    (session, block, wanted),
+                    (session, block, wanted, terminal_creator),
                     &method,
                     payload,
                     input::TIMEOUT,
@@ -229,7 +229,7 @@ pub(super) async fn declare_themes(
             );
         }
         while !pending.is_empty() {
-            let ((session, block, wanted), text) =
+            let ((session, block, wanted, terminal_creator), text) =
                 next(&mut pending, control, shared, state, events).await?;
             match text
                 .as_deref()
@@ -237,12 +237,17 @@ pub(super) async fn declare_themes(
                 .transpose()
             {
                 Ok(Some(_)) => {
-                    state.theme_set_supported = Some(true);
+                    if terminal_creator {
+                        state.theme_set_supported = Some(true);
+                    }
                     shared.update(|m| m.theme_declared = true);
                 }
                 Err(rexrs::Error::Api(
                     rexrs::ApiError::MethodNotFound { .. } | rexrs::ApiError::NotSupported { .. },
-                )) => {
+                ))
+                // Only Rex's own terminals say what the server takes. A plugin that has no
+                // themes answers for its block alone, which is remembered below.
+                if terminal_creator => {
                     state.theme_set_supported = Some(false);
                     shared.update(|m| {
                         m.themes_unsupported = true;

@@ -1,8 +1,8 @@
 use super::*;
-#[path = "clipboard_reply_tests.rs"]
-mod clipboard_reply_tests;
 #[path = "block_ui_tests.rs"]
 mod block_ui_tests;
+#[path = "clipboard_reply_tests.rs"]
+mod clipboard_reply_tests;
 #[path = "cwd_tests.rs"]
 mod cwd_tests;
 #[path = "directory_tests.rs"]
@@ -4827,7 +4827,7 @@ async fn reconnect_replays_only_owned_sizes_and_survives_refusals() {
         ("block:unowned".to_owned(), idle_worker(SESSION, size)),
         ("block:gone".to_owned(), idle_worker(SESSION, size)),
     ]);
-    replay_sizes(&mut control, &shared, &mut workers)
+    replay_sizes(&mut control, &shared, &mut workers, None)
         .await
         .expect("a refused resize does not end the connection");
     let mut sent: Vec<String> = resized.try_iter().collect();
@@ -4870,7 +4870,7 @@ async fn reconnect_size_replay_still_fails_on_a_transport_error() {
         "block:mine".to_owned(),
         idle_worker(SESSION, Some((80, 24, 9, 18))),
     )]);
-    let error = replay_sizes(&mut control, &shared, &mut workers)
+    let error = replay_sizes(&mut control, &shared, &mut workers, None)
         .await
         .expect_err("a lost socket ends the connection");
     assert!(

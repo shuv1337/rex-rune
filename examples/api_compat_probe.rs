@@ -286,19 +286,20 @@ async fn verify_wire_changes(endpoint: &str, revision: u32) -> Result<()> {
     )
     .await?;
     // A terminal is deliberately the wrong creator. At 40 the status request reaches
-    // that check, without creating an audio block or ever opening an audio stream.
+    // that check, without creating an audio block or ever opening an audio stream. Later
+    // servers check the creator before the revision, so older revisions get either answer.
     if server_max >= 40 {
         let result = control
             .call(rexrs::api::audio::Status::new().on(&sid, &block))
             .await;
         let expected = if revision < 40 {
-            "revision_too_low"
+            &["revision_too_low", "conflict"][..]
         } else {
-            "conflict"
+            &["conflict"]
         };
         ensure!(
-            matches!(result, Err(rexrs::Error::Api(ref error)) if error.code() == expected),
-            "API {revision}: expected audio.status to return {expected}"
+            matches!(result, Err(rexrs::Error::Api(ref error)) if expected.contains(&error.code())),
+            "API {revision}: expected audio.status to return {expected:?}, got {result:?}"
         );
     }
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -322,6 +323,8 @@ async fn verify_wire_changes(endpoint: &str, revision: u32) -> Result<()> {
             wrote?.bytes_written > 0,
             "API {revision}: input wrote nothing"
         );
+    } else if server_max > 41 && wrote.is_ok() {
+        // Later servers take the input at older revisions too: it was typed once above.
     } else {
         let refused = match &wrote {
             Err(rexrs::Error::Api(rexrs::ApiError::RevisionTooLow { .. })) => server_max >= 35,

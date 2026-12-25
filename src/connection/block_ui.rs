@@ -10,7 +10,7 @@
 //! (activity, ports, Program Resume, clipboard copies and titles): those methods and
 //! events are still the terminal creator's alone, while any terminal-UI block gets the
 //! same renderer and data stream.
-use super::activity;
+use super::{activity, perform::sanitize_text};
 use rexrs::api::session;
 
 /// The user-interface kind this client renders: a Ghostty terminal grid and data stream.
@@ -48,10 +48,34 @@ pub fn classify(ui: &[String], creator_name: Option<&str>) -> BlockUi {
     }
 }
 
+/// The state of a block that is on its way up: Rex holds calls to it until it has started.
+const STARTING: &str = "starting";
+
+/// Whether a block in this state refuses calls and input. Rex names `starting` and
+/// `unavailable`, and says to treat any other word as `unavailable`.
+pub fn is_unavailable(availability: &session::Availability) -> bool {
+    availability.state != STARTING
+}
+
+/// A block's availability for people: the server's sentence, else its stable reason, on one
+/// line without control or direction characters. None when the server gave neither.
+pub fn availability_detail(availability: &session::Availability) -> Option<String> {
+    [
+        availability.message.as_deref(),
+        Some(availability.reason.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|text| sanitize_text(text, 200))
+    .find(|text| !text.is_empty())
+}
+
 /// The block metadata fields that decide its interface, for view and list block types.
 pub trait BlockUiExt {
     fn ui_kinds(&self) -> &[String];
     fn creator(&self) -> Option<&str>;
+    /// Left out by the server while the block is available, and by servers before API 64.
+    fn block_availability(&self) -> Option<&session::Availability>;
 
     fn block_ui(&self) -> BlockUi {
         classify(self.ui_kinds(), self.creator())
@@ -59,6 +83,25 @@ pub trait BlockUiExt {
 
     fn is_terminal_ui(&self) -> bool {
         self.block_ui().is_terminal()
+    }
+
+    /// The block refuses calls and input for now, for example because its plugin crashed.
+    fn is_unavailable(&self) -> bool {
+        self.block_availability().is_some_and(is_unavailable)
+    }
+
+    /// The block takes calls and input now. A `starting` block does not count: Rex holds a
+    /// call to it until it has started, and the host worker waits on several of those calls
+    /// (tickets, claims, sizes), so a slow start would stall or drop the whole host. The
+    /// view changes once the block is up, and everything is sent then.
+    fn takes_calls(&self) -> bool {
+        self.block_availability().is_none()
+    }
+
+    /// Whether a pane may hold this block's terminal: it has a terminal interface, or it is
+    /// down and lists no interface until it is back. Only keeps what already exists.
+    fn may_be_terminal_ui(&self) -> bool {
+        self.is_terminal_ui() || (!self.takes_calls() && self.ui_kinds().is_empty())
     }
 
     /// Whether the block was made by the terminal creator itself.
@@ -108,6 +151,10 @@ impl BlockUiExt for session::LayerBlock {
     fn creator(&self) -> Option<&str> {
         self.creator_name.as_deref()
     }
+
+    fn block_availability(&self) -> Option<&session::Availability> {
+        self.availability.as_ref()
+    }
 }
 
 impl BlockUiExt for session::Block {
@@ -117,6 +164,10 @@ impl BlockUiExt for session::Block {
 
     fn creator(&self) -> Option<&str> {
         self.creator_name.as_deref()
+    }
+
+    fn block_availability(&self) -> Option<&session::Availability> {
+        self.availability.as_ref()
     }
 }
 
@@ -255,5 +306,58 @@ mod tests {
         };
         assert!(plugin.is_terminal_ui());
         assert!(!plugin.is_terminal_creator());
+    }
+
+    #[test]
+    fn unknown_availability_states_are_unavailable_and_none_takes_calls() {
+        let block = |state: Option<&str>, ui: &[&str]| session::LayerBlock {
+            creator_name: Some("com.superlogical.fs".into()),
+            ui: kinds(ui),
+            availability: state.map(|state| session::Availability {
+                state: state.into(),
+                reason: "plugin_crashed".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for (state, unavailable, takes_calls) in [
+            (None, false, true),
+            (Some("starting"), false, false),
+            (Some("unavailable"), true, false),
+            (Some("a_later_state"), true, false),
+            (Some(""), true, false),
+        ] {
+            let block = block(state, &["terminal"]);
+            assert_eq!(block.is_unavailable(), unavailable, "{state:?}");
+            assert_eq!(block.takes_calls(), takes_calls, "{state:?}");
+        }
+        // A plugin that is down may list no interface: its pane is kept, never opened.
+        let down = block(Some("unavailable"), &[]);
+        assert!(!down.is_terminal_ui() && down.may_be_terminal_ui());
+        assert!(!block(None, &[]).may_be_terminal_ui());
+        assert!(!block(Some("unavailable"), &["graphics"]).may_be_terminal_ui());
+    }
+
+    #[test]
+    fn availability_details_are_one_clean_bounded_line() {
+        let detail = |message: Option<&str>, reason: &str| {
+            availability_detail(&session::Availability {
+                state: "unavailable".into(),
+                reason: reason.into(),
+                message: message.map(Into::into),
+                retry_at: None,
+            })
+        };
+        assert_eq!(
+            detail(Some("the plugin\u{1b}[31m\n\u{202e}crashed"), "x").as_deref(),
+            Some("the plugin[31m crashed")
+        );
+        assert_eq!(
+            detail(Some(" \u{7}\n"), "plugin_crashed").as_deref(),
+            Some("plugin_crashed"),
+            "a message with nothing to show falls back to the reason"
+        );
+        assert_eq!(detail(None, ""), None);
+        assert!(detail(Some(&"x".repeat(5000)), "").unwrap().chars().count() <= 201);
     }
 }
