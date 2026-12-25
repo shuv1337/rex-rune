@@ -235,9 +235,7 @@ fn header(
             s.clear_focus_history_walk();
             if s.focused_key().as_ref() != Some(&key) {
                 s.exit_copy_mode();
-                if let Some(t) = s.terminals.get(&key) {
-                    let _ = t.connection.commands.focus();
-                }
+                s.focus_terminal(&key);
             }
             tx.blur();
         })
@@ -767,10 +765,10 @@ fn pane_card(
                         if d.phase == Phase::Down {
                             let same_pane = s.copy_mode_on(&k2);
                             s.exit_copy_mode();
+                            if !same_pane && !focused {
+                                s.focus_terminal(&k2);
+                            }
                             if let Some(t) = s.terminals.get_mut(&k2) {
-                                if !same_pane && !focused {
-                                    let _ = t.connection.commands.focus();
-                                }
                                 t.mouse = None;
                                 t.mouse_cell = Some(t.cell_at(d.x, d.y, cell));
                                 t.pressed_link = None;
@@ -783,6 +781,9 @@ fn pane_card(
                     let primary = super::platform::keys::primary(tx.mods());
                     let options = s.link_options(k2.0, primary);
                     let shift_pastes = s.shift_middle_click_paste();
+                    if d.phase == Phase::Down && !focused {
+                        s.focus_terminal(&k2);
+                    }
                     let Some(t) = s.terminals.get_mut(&k2) else {
                         return;
                     };
@@ -796,9 +797,6 @@ fn pane_card(
                                 over_tracking,
                                 dragged: false,
                             });
-                        if !focused {
-                            let _ = t.connection.commands.focus();
-                        }
                         // Ctrl+click opens a link, even over a program that tracks the mouse.
                         t.pressed_link = None;
                         if button == "left"
@@ -959,9 +957,7 @@ fn pane_card(
                     {
                         if !focused {
                             s.exit_copy_mode();
-                            if let Some(t) = s.terminals.get_mut(&k5) {
-                                let _ = t.connection.commands.focus();
-                            }
+                            s.focus_terminal(&k5);
                         }
                         if let Some(t) = s.terminals.get_mut(&k5) {
                             let at = t.cell_at(p.x, p.y, cell);
