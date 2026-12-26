@@ -1,4 +1,6 @@
 use super::*;
+#[path = "block_ui_tests.rs"]
+mod block_ui_tests;
 #[path = "clipboard_reply_tests.rs"]
 mod clipboard_reply_tests;
 #[path = "cwd_tests.rs"]
@@ -2324,6 +2326,7 @@ async fn a_worker_gets_its_search_whatever_the_control_connection_is_doing() {
             commands,
             task: tokio::spawn(async {}),
             size: None,
+            terminal_creator: true,
         },
     )]);
     assert!(forward_search(
@@ -2641,6 +2644,7 @@ async fn copy_mode_worker_round_trip_yank_generation_guard_and_auto_exit() {
                     commands: fw_tx,
                     task: tokio::task::spawn_local(async {}),
                     size: None,
+                    terminal_creator: true,
                 },
             )]);
             let sample = CopyModeInput {
@@ -4762,6 +4766,7 @@ fn idle_worker(session: &str, size: Option<(u16, u16, u16, u16)>) -> PaneWorker 
         commands: flume::unbounded().0,
         task: tokio::spawn(async {}),
         size,
+        terminal_creator: true,
     }
 }
 
@@ -4825,7 +4830,7 @@ async fn reconnect_replays_only_owned_sizes_and_survives_refusals() {
         ("block:unowned".to_owned(), idle_worker(SESSION, size)),
         ("block:gone".to_owned(), idle_worker(SESSION, size)),
     ]);
-    replay_sizes(&mut control, &shared, &mut workers)
+    replay_sizes(&mut control, &shared, &mut workers, None)
         .await
         .expect("a refused resize does not end the connection");
     let mut sent: Vec<String> = resized.try_iter().collect();
@@ -4868,7 +4873,7 @@ async fn reconnect_size_replay_still_fails_on_a_transport_error() {
         "block:mine".to_owned(),
         idle_worker(SESSION, Some((80, 24, 9, 18))),
     )]);
-    let error = replay_sizes(&mut control, &shared, &mut workers)
+    let error = replay_sizes(&mut control, &shared, &mut workers, None)
         .await
         .expect_err("a lost socket ends the connection");
     assert!(
@@ -5189,6 +5194,7 @@ async fn queued_terminal_commands_from_old_session_are_ignored_after_rebind() {
             size: Some((80, 24, 640, 480)),
             commands: data_tx,
             task: tokio::spawn(std::future::pending()),
+            terminal_creator: true,
         },
     )]);
     let mut state = ControlState::default();
@@ -5351,6 +5357,7 @@ async fn disconnected_terminal_commands_from_old_session_are_ignored_after_rebin
             size: Some((80, 24, 640, 480)),
             commands: data_tx,
             task: tokio::spawn(std::future::pending()),
+            terminal_creator: true,
         },
     )]);
     // Stale SESSION commands must not mutate the rebound OTHER worker in backoff or drop.
