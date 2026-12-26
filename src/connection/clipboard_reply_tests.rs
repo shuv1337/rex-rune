@@ -196,6 +196,22 @@ impl MockReplyServer {
             }
         }
     }
+
+    async fn assert_refused(&mut self, host: &HostConnection, reason: &str) {
+        // A successful sentinel clears the host notice in after_request. Check the
+        // refusal before sending it, then use it to fence the wire assertions.
+        until(host, |m| m.notice.is_some()).await;
+        let notice = host.model.lock().unwrap().notice.clone().unwrap();
+        assert!(
+            notice.contains(reason),
+            "expected refusal containing {reason:?}, got {notice:?}"
+        );
+        let seen = self.until_sentinel(host).await;
+        assert!(
+            seen.is_empty(),
+            "refusal for {reason:?} must send zero writes: {seen:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -445,20 +461,9 @@ async fn clipboard_reply_refuses_tiny_message_limit_and_excessive_chunk_count() 
 
     let auth = make_pane_live_owned(&host, "block:a", true);
     send_reply(&host, "block:a", auth, "\x1b]52;c;YQ==\x07");
-    let seen = small_server.until_sentinel(&host).await;
-    assert!(
-        seen.is_empty(),
-        "tiny max_message_bytes must send zero writes: {seen:?}"
-    );
-    assert!(
-        host.model
-            .lock()
-            .unwrap()
-            .notice
-            .as_deref()
-            .is_some_and(|n| n.contains("message limit is too small")),
-        "expected notice for too-small message limit"
-    );
+    small_server
+        .assert_refused(&host, "message limit is too small")
+        .await;
     drop(host);
 
     // 2. max_message_bytes = 1536 (chunk_limit = 1024) with payload needing > 256 chunks.
@@ -476,20 +481,7 @@ async fn clipboard_reply_refuses_tiny_message_limit_and_excessive_chunk_count() 
     );
     assert!(oversized_for_small_limit.len() > 256 * 1024);
     send_reply(&host, "block:a", auth, &oversized_for_small_limit);
-    let seen = cap_server.until_sentinel(&host).await;
-    assert!(
-        seen.is_empty(),
-        "reply exceeding MAX_CLIPBOARD_REPLY_CHUNKS must send zero writes: {seen:?}"
-    );
-    assert!(
-        host.model
-            .lock()
-            .unwrap()
-            .notice
-            .as_deref()
-            .is_some_and(|n| n.contains("chunk limit")),
-        "expected notice for exceeded chunk cap"
-    );
+    cap_server.assert_refused(&host, "chunk limit").await;
     drop(host);
 }
 
