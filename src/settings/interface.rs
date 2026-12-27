@@ -283,11 +283,16 @@ fn lenient_bool<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error
 }
 
 /// Anything but a name this version knows reads as the default, a value of another type
-/// included, so no file fails to load over this key.
+/// included, so no file fails to load over this key. Only a string is a name: the enum's own
+/// decoder also takes an object keyed by a variant (`{"hinted": null}`), which is no choice
+/// anyone saved.
 fn lenient_font_smoothing<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<FontSmoothing, D::Error> {
-    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).unwrap_or_default())
+    Ok(match serde_json::Value::deserialize(d)? {
+        name @ serde_json::Value::String(_) => serde_json::from_value(name).unwrap_or_default(),
+        _ => FontSmoothing::Default,
+    })
 }
 
 fn default_background_opacity() -> f32 {
@@ -491,6 +496,10 @@ mod tests {
             json!({"font_smoothing": 4}),
             json!({"font_smoothing": ["hinted"]}),
             json!({"font_smoothing": {"mode": "hinted"}}),
+            // Serde's own spelling of a unit variant, which the file never holds.
+            json!({"font_smoothing": {"hinted": null}}),
+            json!({"font_smoothing": {"hinted": {}}}),
+            json!({"font_smoothing": {"default": null}}),
         ] {
             let config: InterfaceConfig = serde_json::from_value(value.clone()).unwrap();
             assert_eq!(config.font_smoothing, FontSmoothing::Default, "{value}");

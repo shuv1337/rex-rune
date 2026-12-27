@@ -369,6 +369,13 @@ is then what the window draws; the row says so while the flag applies. A launch
 with any of Rune's flags takes no `rex://` session links from later launches,
 so prefer the setting to the flag.
 
+On macOS, Default follows the system's font smoothing preference
+(`AppleFontSmoothing`), also after a switch to Hinted and back. A launch with
+`--font-smoothing` is the exception: Rune stops reading that preference for the
+whole run, so Default chosen in Settings during it draws smoothed text even
+where the preference turns smoothing off. Launch again without the flag to have
+the preference followed.
+
 On Linux, **Settings → Interface → Appearance → Rounded window corners**
 uses a continuous 12 pt curve on all four corners of a floating window, so
 the window agrees with the rounded panes inside it. The corners stay square

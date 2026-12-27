@@ -8,6 +8,16 @@
 //! changes: nothing is measured again, so no terminal is resized and nothing is sent to a
 //! server. Rune's own `--font-smoothing` flag (after `--`) still wins at launch, as it always
 //! did, until a choice is made in Settings.
+//!
+//! One limit, on macOS only. Rune's default there (`On`) follows the system's
+//! `AppleFontSmoothing` preference, and neither giving Rune a mode at launch nor switching
+//! one here changes that: a window launched without the flag honours the preference again
+//! whenever Default is chosen. A launch with `--font-smoothing` is different: Rune stops
+//! reading the preference for that whole run, and has no public way to turn it back on
+//! (`Tx` only sets the mode; `respect_user_font_smoothing` is private to Rune). Default
+//! chosen in Settings during such a run is therefore Rune's `On` with smoothing, even where
+//! the preference turns smoothing off, until the next launch without the flag. Do not patch
+//! `vendor/rune` for it; a `Tx` setter for the preference belongs upstream.
 use super::{settings_kit::select_row, workspace::Workspace};
 use rex_rune::settings::interface::FontSmoothing;
 use rune::{El, Tx};
@@ -71,7 +81,8 @@ pub(super) fn row(s: &Workspace) -> El {
 impl Workspace {
     /// Draw the window's text as `choice` says from the next frame, and save it. A choice
     /// made here ends the launch's `--font-smoothing`, even one that picks what was already
-    /// saved, as choosing a family ends `--font`.
+    /// saved, as choosing a family ends `--font`. After that flag, Default on macOS does not
+    /// read the system's smoothing preference again in this run (see the module's note).
     pub fn choose_font_smoothing(&mut self, choice: FontSmoothing, tx: &mut Tx) {
         let changed = self.settings.interface.font_smoothing != choice;
         if !changed && !self.launch_font_smoothing {
