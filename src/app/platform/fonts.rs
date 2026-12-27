@@ -1,4 +1,5 @@
-//! Font families from Rune's native catalog: fontconfig, Core Text, or DirectWrite.
+//! Installed font families: from fontconfig on Linux, and from Rune's list of Core Text's
+//! or DirectWrite's elsewhere.
 
 /// The platform's own monospaced families, tried in order before bundled IBM Plex Mono.
 #[cfg(target_os = "macos")]
@@ -26,12 +27,37 @@ const SYSTEM_MONO_NAME: Option<&str> = if cfg!(target_os = "macos") {
     None
 };
 
-fn system_mono_name() -> Option<&'static str> {
-    SYSTEM_MONO_NAME.filter(|name| {
-        !rune::text::installed_families()
+/// fontconfig lists a family only by resolving it and opening its files, so there the app
+/// reads families itself: by name for a launch, all of them on the pickers' thread.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+mod fontconfig;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+use fontconfig as families;
+
+/// Core Text and DirectWrite list every family without opening its files: Rune's list of
+/// them answers both a name and the pickers.
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+mod families {
+    pub fn named(name: &str) -> Option<(&'static str, &'static [u16])> {
+        rune::text::installed_families()
             .iter()
-            .any(|family| family.name().eq_ignore_ascii_case(name))
-    })
+            .find(|family| family.name().eq_ignore_ascii_case(name))
+            .map(|family| (family.name(), family.weights()))
+    }
+
+    pub fn all() -> impl Iterator<Item = (&'static str, bool)> {
+        rune::text::installed_families()
+            .iter()
+            .map(|family| (family.name(), family.monospace()))
+    }
+}
+
+/// Whether every installed family has been read, for tests of what a launch reads.
+#[cfg(all(test, target_os = "linux"))]
+pub use fontconfig::listed_yet;
+
+fn system_mono_name() -> Option<&'static str> {
+    SYSTEM_MONO_NAME.filter(|name| families::named(name).is_none())
 }
 
 pub fn uses_system_mono(name: &str) -> bool {
@@ -41,11 +67,8 @@ pub fn uses_system_mono(name: &str) -> bool {
 
 /// The canonical display name and the name Rune should use in the terminal stack.
 pub fn resolve(name: &str) -> Option<(&'static str, &'static str)> {
-    let listed = rune::text::installed_families()
-        .iter()
-        .find(|family| family.name().eq_ignore_ascii_case(name));
-    if let Some(family) = listed {
-        Some((family.name(), family.name()))
+    if let Some((family, _)) = families::named(name) {
+        Some((family, family))
     } else if let Some(system) = system_mono_name().filter(|s| s.eq_ignore_ascii_case(name)) {
         Some((system, "ui-monospace"))
     } else {
@@ -56,26 +79,88 @@ pub fn resolve(name: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
-/// The weights the installed family `name` has, lightest first, as Rune's catalog lists
-/// them: each static face's own, and every hundred within a variable font's range. Empty
-/// when the platform does not list the family (a generic one, or the system's hidden
-/// monospaced font), so its weights are not known.
+/// The weights the installed family `name` has, lightest first: each static face's own,
+/// and every hundred within a variable font's range. Empty when the platform does not list
+/// the family (a generic one, or the system's hidden monospaced font), so its weights are
+/// not known.
 pub fn weights(name: &str) -> &'static [u16] {
-    rune::text::installed_families()
-        .iter()
-        .find(|family| family.name().eq_ignore_ascii_case(name))
-        .map_or(&[], |family| family.weights())
+    families::named(name).map_or(&[], |(_, weights)| weights)
 }
 
+/// Every installed family and whether it is monospaced, for the pickers. On Linux the
+/// first call reads them all, which takes seconds where thousands are installed (#524):
+/// the pickers' thread makes it, and a launch never does.
 pub fn installed() -> impl Iterator<Item = (&'static str, bool)> {
-    rune::text::installed_families()
-        .iter()
-        .map(|family| (family.name(), family.monospace()))
-        .chain(system_mono_name().map(|name| (name, true)))
+    families::all().chain(system_mono_name().map(|name| (name, true)))
 }
 
 #[cfg(test)]
 pub const USES_FONTCONFIG: bool = cfg!(target_os = "linux");
+
+/// Fresh test processes, started before Rune or fontconfig has read any font: what this
+/// process has read stays read, so a test of a first read runs in one of its own.
+#[cfg(all(test, target_os = "linux"))]
+pub mod fresh {
+    use std::ffi::OsStr;
+
+    /// Runs the test `test` again, alone, in a process with `child` set and `env` set or
+    /// (None) removed, and returns what it printed once it has passed.
+    pub fn rerun(test: &str, child: (&str, &str), env: &[(&str, Option<&OsStr>)]) -> String {
+        let mut again = std::process::Command::new(std::env::current_exe().unwrap());
+        again
+            .args(["--exact", test, "--include-ignored", "--nocapture"])
+            .env(child.0, child.1);
+        for (name, value) in env {
+            match value {
+                Some(value) => again.env(name, value),
+                None => again.env_remove(name),
+            };
+        }
+        let output = again.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        stdout
+    }
+
+    /// [`rerun`] with a fontconfig that lists only `fonts`, files of this checkout, under
+    /// `rules`: the same families on every machine.
+    pub fn rerun_with_fonts(test: &str, child: &str, fonts: &[&str], rules: &str) {
+        let fixture = crate::app::scratch::Folder::new("fontconfig");
+        std::fs::create_dir(fixture.join("fonts")).unwrap();
+        let checkout = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for font in fonts {
+            let font = checkout.join(font);
+            std::fs::copy(&font, fixture.join("fonts").join(font.file_name().unwrap())).unwrap();
+        }
+        let config = fixture.join("fonts.conf");
+        std::fs::write(
+            &config,
+            format!(
+                r#"<fontconfig>
+                <dir prefix="relative">fonts</dir>
+                <cachedir prefix="xdg">fontconfig</cachedir>
+                {rules}
+            </fontconfig>"#
+            ),
+        )
+        .unwrap();
+        rerun(
+            test,
+            (child, "1"),
+            &[
+                ("FONTCONFIG_FILE", Some(config.as_os_str())),
+                ("FONTCONFIG_PATH", Some(fixture.path().as_os_str())),
+                ("FONTCONFIG_SYSROOT", None),
+                ("XDG_CACHE_HOME", Some(fixture.join("cache").as_os_str())),
+                ("RUNE_SYSTEM_FONTS", Some(OsStr::new("on"))),
+            ],
+        );
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -145,52 +230,69 @@ mod tests {
             return;
         }
 
-        // Start a fresh process before Rune can cache the host's font catalog.
-        let fixture = crate::app::scratch::Folder::new("fontconfig-prepend-first");
-        std::fs::create_dir(fixture.join("fonts")).unwrap();
-        let assets =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor/rune/crates/rune/assets");
-        for font in ["IBMPlexMono-Regular.ttf", "Inter-Medium.ttf"] {
-            std::fs::copy(assets.join(font), fixture.join("fonts").join(font)).unwrap();
-        }
-        let config = fixture.join("fonts.conf");
-        // The first rule supplies the generic alias a system config can add to
-        // a named monospace family. The second mirrors Omarchy's preference.
-        std::fs::write(
-            &config,
-            r#"<fontconfig>
-                <dir prefix="relative">fonts</dir>
-                <cachedir prefix="xdg">fontconfig</cachedir>
-                <match target="pattern">
+        // Start a fresh process before Rune can cache the host's font catalog. The first
+        // rule supplies the generic alias a system config can add to a named monospace
+        // family. The second mirrors Omarchy's preference.
+        fresh::rerun_with_fonts(
+            "app::platform::fonts::tests::installed_family_survives_prepend_first",
+            CHILD,
+            &[
+                "vendor/rune/crates/rune/assets/IBMPlexMono-Regular.ttf",
+                "vendor/rune/crates/rune/assets/Inter-Medium.ttf",
+            ],
+            r#"<match target="pattern">
                     <test name="family"><string>IBM Plex Mono</string></test>
                     <edit name="family" mode="append"><string>monospace</string></edit>
                 </match>
                 <match target="pattern">
                     <test name="family" qual="any"><string>monospace</string></test>
                     <edit name="family" mode="prepend_first" binding="strong"><string>Inter</string></edit>
-                </match>
-            </fontconfig>"#,
-        )
-        .unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "app::platform::fonts::tests::installed_family_survives_prepend_first",
-            ])
-            .env(CHILD, "1")
-            .env("FONTCONFIG_FILE", config)
-            .env("FONTCONFIG_PATH", fixture.path())
-            .env_remove("FONTCONFIG_SYSROOT")
-            .env("XDG_CACHE_HOME", fixture.join("cache"))
-            .env("RUNE_SYSTEM_FONTS", "on")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "{stdout}\n{}",
-            String::from_utf8_lossy(&output.stderr)
+                </match>"#,
         );
+    }
+
+    /// The app reads fontconfig's families itself, so the pickers' read never holds the
+    /// lock Rune's font lookups take. What it lists has to stay what Rune lists: the names
+    /// Settings shows, the families a terminal picker offers, and the weights the grid's
+    /// bold is chosen from. Checked on this machine's families.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_families_listed_are_the_ones_rune_lists() {
+        let mut listed = fontconfig::list(&mut fontconfig::system());
+        listed.sort_by_key(|family| family.name.to_lowercase());
+        let runes: Vec<fontconfig::Listed> = rune::text::installed_families()
+            .iter()
+            .map(|family| fontconfig::Listed {
+                name: family.name().to_owned(),
+                mono: family.monospace(),
+                weights: family.weights().to_vec(),
+            })
+            .collect();
+        assert_eq!(listed, runes);
+    }
+
+    /// Until every family has been listed, one is asked of fontconfig by name, and the
+    /// answer has to be the list's, whatever the case asked for.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_family_asked_by_name_is_the_one_listed() {
+        let listed = fontconfig::list(&mut fontconfig::system());
+        // A collection that has resolved nothing, as a launch's.
+        let mut system = fontconfig::system();
+        for family in &listed {
+            for asked in [family.name.clone(), family.name.to_ascii_uppercase()] {
+                assert_eq!(
+                    fontconfig::ask(&mut system, &asked),
+                    Some((family.name.clone(), family.weights.clone())),
+                    "{asked}"
+                );
+            }
+        }
+        // What is not listed is not found by name either.
+        for missing in ["No Such Family 7f3a", "", " ", ".hidden"] {
+            assert_eq!(fontconfig::ask(&mut system, missing), None, "{missing:?}");
+        }
+        assert_eq!(resolve("No Such Family 7f3a"), None);
     }
 
     #[test]

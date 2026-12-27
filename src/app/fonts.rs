@@ -181,7 +181,7 @@ pub fn read_installed() -> &'static [Family] {
 
 /// [`read_installed`] once it has been read. The first call starts reading it on a thread of
 /// its own, which calls `ready` when it has: a first scan after boot takes a quarter of a
-/// second on macOS.
+/// second on macOS, and seconds on Linux with thousands of fonts (#524).
 pub fn installed(ready: impl FnOnce() + Send + 'static) -> Option<&'static [Family]> {
     if let Some(catalog) = CATALOG.get() {
         return Some(catalog);
@@ -322,29 +322,12 @@ pub fn load_with(
     }
 }
 
-/// A non-bundled launch stack must be resolved before the first terminal frame.
-/// Scan on the same named worker as the picker, before starting the UI.
+/// The launch's stack, found before the window opens so the first terminal frame is drawn
+/// in it. Each family is asked for by name ([`system::resolve`]) and nothing here reads the
+/// installed families ([`read_installed`]): where thousands are installed that takes seconds
+/// (#524), so it is left to the pickers' thread ([`installed`]), started with the workspace.
 pub fn launch(terminal_family: &str, fallbacks: &[String]) -> Fonts {
-    if bundled(terminal_family).is_some() && fallbacks.iter().all(|name| bundled(name).is_some()) {
-        return load(terminal_family, fallbacks);
-    }
-    std::thread::scope(|scope| {
-        let worker = std::thread::Builder::new()
-            .name("rex-fonts".into())
-            .spawn_scoped(scope, || {
-                read_installed();
-                load(terminal_family, fallbacks)
-            });
-        match worker {
-            Ok(worker) => worker
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-            Err(error) => {
-                eprintln!("Could not start the font worker ({error}); reading fonts now.");
-                load(terminal_family, fallbacks)
-            }
-        }
-    })
+    load(terminal_family, fallbacks)
 }
 
 #[cfg(test)]
@@ -532,6 +515,133 @@ mod tests {
         }
         let read = installed(|| unreachable!("started once")).expect("read by now");
         assert!(std::ptr::eq(read, read_installed()));
+    }
+
+    /// #524: a launch read every installed family before its window opened, seconds where
+    /// thousands are installed. It asks for its own families by name instead, and has to
+    /// find what the list would have: here against three families of this checkout.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_launch_finds_its_families_by_name_without_reading_the_installed_ones() {
+        const CHILD: &str = "REX_TEST_LAUNCH_BY_NAME_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // Static Inter (Regular, Medium, SemiBold) and Plex are installed here under
+            // the bundled names; the symbols subset is a family the app does not bundle.
+            return system::fresh::rerun_with_fonts(
+                "app::fonts::tests::a_launch_finds_its_families_by_name_without_reading_the_installed_ones",
+                CHILD,
+                &[
+                    "tests/data/scanner-symbols.ttf",
+                    "vendor/rune/crates/rune/assets/IBMPlexMono-Regular.ttf",
+                    "vendor/rune/crates/rune/assets/Inter-Regular.ttf",
+                    "vendor/rune/crates/rune/assets/Inter-Medium.ttf",
+                    "vendor/rune/crates/rune/assets/Inter-SemiBold.ttf",
+                ],
+                "",
+            );
+        }
+        let unread = || !system::listed_yet() && CATALOG.get().is_none();
+        // An installed family, in its own spelling whatever the case asked for, with its
+        // own weights, ahead of the fallbacks in their order; one that is not installed is
+        // skipped.
+        let fonts = launch(
+            "noto sans SYMBOLS 2",
+            &["Gone Sans".into(), "inter".into(), "monospace".into()],
+        );
+        assert_eq!(fonts.terminal, Some("Noto Sans Symbols 2"));
+        assert_eq!((fonts.stand_in, fonts.weights), (None, &[400][..]));
+        assert_eq!(
+            fonts.families.1,
+            "'Noto Sans Symbols 2', 'Inter', monospace, 'IBM Plex Mono', 'Symbols Nerd Font'"
+        );
+        // A primary family that is not installed leaves bundled IBM Plex Mono, as before.
+        let missing = launch("Gone Mono", &["Noto Sans Symbols 2".into()]);
+        assert_eq!((missing.terminal, missing.stand_in), (None, None));
+        assert_eq!(missing.weights, PLEX_WEIGHTS);
+        assert_eq!(
+            missing.families.1,
+            "'IBM Plex Mono', 'Noto Sans Symbols 2', 'Symbols Nerd Font'"
+        );
+        // The installed faces' weights, not the bundled variable font's; another name of
+        // one face ("Inter Medium") is no family, as the list has none by that name.
+        let asked = [
+            "Noto Sans Symbols 2",
+            "INTER",
+            "ibm plex mono",
+            "Inter Medium",
+            "Gone",
+        ];
+        let by_name = asked.map(|name| (system::resolve(name), system::weights(name)));
+        assert_eq!(by_name[1], (Some(("Inter", "Inter")), &[400, 500, 600][..]));
+        assert_eq!(by_name[3], (None, &[][..]));
+        assert!(unread(), "a launch read every installed family");
+
+        // The pickers' read lists them all, and from then on the list answers the same.
+        let catalog: Vec<&str> = read_installed().iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(
+            catalog,
+            [
+                "IBM Plex Mono",
+                "Inter",
+                "Noto Sans Symbols 2",
+                "Symbols Nerd Font"
+            ]
+        );
+        assert!(system::listed_yet());
+        let listed = asked.map(|name| (system::resolve(name), system::weights(name)));
+        assert_eq!(by_name, listed);
+        let again = launch("noto sans SYMBOLS 2", &["Gone Sans".into(), "inter".into()]);
+        assert_eq!(
+            (again.terminal, again.weights),
+            (fonts.terminal, fonts.weights)
+        );
+    }
+
+    /// What #524 measured, on this machine's fonts, each in a process of its own: reading
+    /// every installed family as Rune lists them, which a launch waited for; reading them
+    /// as the pickers' thread does now; and the launch itself, asking for its families by
+    /// name. `REX_524_FAMILY` names the terminal family (DejaVu Sans Mono).
+    #[test]
+    #[ignore = "measures this machine's fonts; run alone with --ignored --nocapture"]
+    #[cfg(target_os = "linux")]
+    fn a_launch_by_name_is_measured_against_reading_every_installed_family() {
+        const CHILD: &str = "REX_TEST_LAUNCH_LATENCY_CHILD";
+        const TEST: &str = "app::fonts::tests::a_launch_by_name_is_measured_against_reading_every_installed_family";
+        let family = std::env::var("REX_524_FAMILY").unwrap_or("DejaVu Sans Mono".into());
+        if let Some(way) = std::env::var_os(CHILD) {
+            let started = std::time::Instant::now();
+            let read = match way.to_str() {
+                Some("rune's list") => rune::text::installed_families().len(),
+                Some("the pickers' list") => read_installed().len(),
+                _ => 0,
+            };
+            let fonts = launch(&family, &[]);
+            let ms = started.elapsed().as_secs_f64() * 1000.;
+            println!(
+                "launch {ms:.1} ms | {:?} {:?} {:?} | families read: {read}",
+                fonts.terminal, fonts.weights, fonts.families.1
+            );
+            return;
+        }
+        println!("terminal family {family:?}, three launches each way");
+        let mut found = Vec::new();
+        for way in ["rune's list", "the pickers' list", "by name"] {
+            let mut fastest = f64::INFINITY;
+            for _ in 0..3 {
+                let printed = system::fresh::rerun(TEST, (CHILD, way), &[]);
+                let line = printed.lines().find(|line| line.starts_with("launch "));
+                let (ms, rest) = line.unwrap()["launch ".len()..]
+                    .split_once(" ms | ")
+                    .unwrap();
+                let (launched, read) = rest.split_once(" | ").unwrap();
+                println!("{way:>17}: {ms:>8} ms, {read}");
+                fastest = fastest.min(ms.parse().unwrap());
+                found.push(launched.to_owned());
+            }
+            println!("{way:>17}: fastest {fastest:.1} ms");
+        }
+        println!("found: {}", found[0]);
+        assert!(found.iter().all(|f| *f == found[0]), "{found:#?}");
     }
 
     #[test]
