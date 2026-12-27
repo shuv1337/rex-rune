@@ -787,7 +787,11 @@ the file cannot be read then, a notice says so, terminals show the server's
 colours, and the slot keeps its choice. At launch nothing is declared until the
 system has reported its appearance, so terminals never flash the other
 appearance's theme; a desktop that states no preference uses the light slot, as
-the interface does.
+the interface does. On Linux that report is the desktop's own answer (the
+Settings portal's, or what stands in for a desktop without one): the window may
+draw before a slow portal has answered, and terminals then keep the server's
+colours for that moment instead of being declared a dark theme first. The same
+holds for **Follow chrome** while Interface → **Match system appearance** is on.
 
 In `workspace.json` the pair is `match_system_terminal_theme` (`true` when on,
 omitted otherwise) with `light_terminal_theme` and `dark_terminal_theme`, which

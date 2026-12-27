@@ -109,6 +109,9 @@ pub struct ChromeState {
     /// What the desktop itself said. Where it states no preference Rune still answers dark;
     /// following the system then draws light instead.
     pub desktop: Desktop,
+    /// Whether the desktop is asked and will answer (`platform::appearance::answers`). Until
+    /// it has, what Rune says about light or dark is its dark stand-in, not the desktop's.
+    pub desktop_answers: bool,
     /// When the theme file in use is read again, on Rune's clock. None while nothing is
     /// followed: a built-in theme, or a window that is not on screen.
     next_read: Option<f64>,
@@ -135,6 +138,7 @@ impl ChromeState {
             palette,
             system_dark,
             desktop,
+            desktop_answers: super::platform::appearance::answers(),
             next_read: None,
         }
     }
@@ -167,9 +171,12 @@ impl ChromeState {
 
     /// Whether the terminal theme to declare is still unknown: it depends on the system's
     /// appearance, through its own switch or through a chrome that follows the system, and
-    /// the system has not said yet. Nothing provisional is declared until it has.
+    /// the system has not said yet. Nothing provisional is declared until it has. On Linux
+    /// that is the desktop's own answer, not Rune's first frame: Rune stops waiting for a
+    /// slow portal after a tenth of a second and draws dark, and a light desktop's
+    /// terminals would be declared dark, or reset to the server's colours, for that moment.
     pub fn terminal_waits_for_system(&self, settings: &Settings) -> bool {
-        self.system_dark.is_none()
+        (self.system_dark.is_none() || (self.desktop_answers && self.desktop == Desktop::Unread))
             && (settings.match_system_terminal_theme
                 || (settings.match_system_appearance
                     && settings.terminal_theme == TerminalThemeChoice::FollowChrome))
@@ -242,23 +249,27 @@ impl Workspace {
     /// change, including Linux portal updates. Rex schedules no wake or platform query.
     /// A desktop that states no preference is drawn light (see `platform::appearance`).
     pub fn system_appearance(&mut self, tx: &mut Tx) -> bool {
-        let desktop = super::platform::appearance::current();
-        let desktop_changed = desktop != Desktop::Unread && desktop != self.chrome.desktop;
-        if desktop_changed {
-            self.chrome.desktop = desktop;
-        }
-        let dark = if self.chrome.desktop == Desktop::Neither {
+        // Read before the desktop's answer is taken in: that answer may be what ends the wait.
+        let waited = self.chrome.terminal_waits_for_system(&self.settings);
+        let desktop = match super::platform::appearance::current() {
+            Desktop::Unread => self.chrome.desktop,
+            answered => answered,
+        };
+        let dark = if desktop == Desktop::Neither {
             Some(false)
         } else {
             tx.system_dark()
         };
+        // The desktop's answer is taken in with the appearance it goes with, never ahead of
+        // it: a frame that cannot say leaves both for the next.
         let Some(dark) = dark else {
             return false;
         };
+        let desktop_changed = desktop != self.chrome.desktop;
         if self.chrome.system_dark == Some(dark) && !desktop_changed {
             return false;
         }
-        let waited = self.chrome.terminal_waits_for_system(&self.settings);
+        self.chrome.desktop = desktop;
         self.chrome.system_dark = Some(dark);
         let follow = self.settings.match_system_appearance;
         // The terminal's own slot first: the chrome then finds its pair already declared.
@@ -384,7 +395,11 @@ impl Workspace {
         }
         self.settings.appearance_slots_seeded = true;
         self.settings.match_system_appearance = follow;
-        if self.settings.match_system_terminal_theme {
+        // The terminals' own slot does not move with the chrome's switch: only a first
+        // reading of the system is theirs to declare. A slot that follows the chrome is
+        // `sync_chrome`'s, and a named theme is not read again, so one whose file has gone
+        // since it was declared stays as it is.
+        if waited && self.settings.match_system_terminal_theme {
             self.sync_terminal_theme(waited, tx);
         }
         self.sync_chrome(tx);

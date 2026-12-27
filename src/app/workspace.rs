@@ -2688,13 +2688,15 @@ impl Workspace {
         self.settings.terminal_theme_chosen = true;
         self.save();
         if slot == self.current_terminal_slot() {
-            // While terminals match a system that has not said which it is, the slot in
-            // effect is a guess: the first native frame declares the right one.
-            if !(self.settings.match_system_terminal_theme
-                && self.chrome.terminal_waits_for_system(&self.settings))
-            {
-                self.term_theme = theme;
-            }
+            // While the theme in effect waits for a system that has not said which it is,
+            // through the terminals' own switch or a chrome that follows the system, the
+            // slot is a guess: nothing is held as declared, and the system's answer
+            // declares the right one.
+            self.term_theme = if self.chrome.terminal_waits_for_system(&self.settings) {
+                None
+            } else {
+                theme
+            };
             self.declare_theme();
         }
         Ok(())

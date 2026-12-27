@@ -89,10 +89,35 @@ pub fn follow(wake: impl Fn() + Send + 'static) {
     watch::follow(wake)
 }
 
-/// The desktop's latest answer; always [`Desktop::Unread`] in tests, which set the window's
-/// own copy instead.
+/// The desktop's latest answer. Tests never read the desktop: there this is
+/// [`Desktop::Unread`] until the test itself answers for it with [`answer`], and most set
+/// the window's own copy instead.
 pub fn current() -> Desktop {
+    #[cfg(test)]
+    if ANSWER.get() != Desktop::Unread {
+        return ANSWER.get();
+    }
     watch::current()
+}
+
+#[cfg(test)]
+thread_local! {
+    static ANSWER: std::cell::Cell<Desktop> = const { std::cell::Cell::new(Desktop::Unread) };
+}
+
+/// For a test: the desktop answers, as its windows on this thread hear on their next frame.
+#[cfg(test)]
+pub fn answer(desktop: Desktop) {
+    ANSWER.set(desktop);
+}
+
+/// Whether [`current`] will ever be anything but [`Desktop::Unread`]: only on Linux, where
+/// Rune asks the portal and gives [`follow`] its first answer, or what it fell back to, once
+/// the portal has had its say. Rune's first frame waits a tenth of a second for that and
+/// then draws dark, so until the answer is in, dark is a guess there. Never in tests, which
+/// say when a window is to wait.
+pub fn answers() -> bool {
+    cfg!(target_os = "linux") && !cfg!(test)
 }
 
 #[cfg(test)]
@@ -106,5 +131,8 @@ mod tests {
         assert_eq!(desktop_from(None), Desktop::Neither);
         assert_eq!(Desktop::default(), Desktop::Unread);
         assert_eq!(current(), Desktop::Unread, "tests never read the desktop");
+        assert!(!answers(), "and no test window waits for it unasked");
+        answer(Desktop::Light);
+        assert_eq!(current(), Desktop::Light, "until a test answers for it");
     }
 }

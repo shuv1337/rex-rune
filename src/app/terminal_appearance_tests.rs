@@ -3,6 +3,7 @@ use super::*;
 use crate::app::{
     appearance::{ChromeSlot, TerminalSlot},
     panel::SettingsSection,
+    platform::appearance::Desktop,
     scratch::Folder,
     settings_nav::Page,
     theme::palette,
@@ -379,7 +380,6 @@ fn nothing_is_declared_at_launch_until_the_system_says_which_it_is() {
 
 #[test]
 fn a_desktop_with_no_preference_declares_the_light_terminal_theme() {
-    use crate::app::platform::appearance::Desktop;
     let (mut ws, _themes) = day_and_night(1);
     ws.settings.match_system_terminal_theme = true;
     ws.settings.light_terminal_theme = Some(named("Day"));
@@ -391,6 +391,180 @@ fn a_desktop_with_no_preference_declares_the_light_terminal_theme() {
     system(&mut rt, true);
     assert_eq!(rt.state.current_terminal_slot(), TerminalSlot::Light);
     assert_eq!(backgrounds(&rx), [DAY]);
+}
+
+/// A second launch on what `ws` saved, on a desktop that is asked which it is and has not
+/// answered: Rune's first frames draw its dark stand-in meanwhile.
+fn launch_on_a_slow_desktop(
+    ws: &Workspace,
+    themes: &Folder,
+) -> (Runtime<Workspace>, flume::Receiver<HostCommand>) {
+    crate::app::platform::appearance::answer(Desktop::Unread);
+    let (mut again, rx) = launch_again(ws, themes);
+    again.chrome.desktop_answers = true;
+    let mut rt = polled_runtime_at(again, (640., 480.));
+    rt.update(|s, _| s.resized = None);
+    system(&mut rt, true);
+    frames(&mut rt);
+    (rt, rx)
+}
+
+/// The desktop answers, and Rune redraws with what it said.
+fn answers(rt: &mut Runtime<Workspace>, desktop: Desktop, dark: bool) {
+    crate::app::platform::appearance::answer(desktop);
+    system(rt, dark);
+}
+
+#[test]
+fn a_slow_desktop_is_declared_nothing_until_it_answers() {
+    let (mut ws, themes) = day_and_night(1);
+    ws.settings.match_system_terminal_theme = true;
+    ws.settings.light_terminal_theme = Some(named("Day"));
+    ws.settings.dark_terminal_theme = Some(named("Night"));
+    ws.settings.terminal_theme_declared = true;
+    ws.save();
+
+    // A light desktop whose portal is slow: no dark theme first, and no reset either.
+    let (mut rt, rx) = launch_on_a_slow_desktop(&ws, &themes);
+    assert!(told(&rx).is_empty(), "Rune's dark is not the desktop's");
+    assert_eq!(rt.state.term_theme, None);
+    assert_eq!(
+        rt.state.declared_theme(),
+        None,
+        "a host that connects meanwhile is declared nothing"
+    );
+    answers(&mut rt, Desktop::Light, false);
+    assert_eq!(backgrounds(&rx), [DAY], "the light theme, told once");
+    assert_eq!(rt.state.current_terminal_slot(), TerminalSlot::Light);
+    frames(&mut rt);
+    assert!(told(&rx).is_empty());
+    // From then on the system is followed as it always was.
+    system(&mut rt, true);
+    assert_eq!(backgrounds(&rx), [NIGHT]);
+    drop(rt);
+
+    // A dark desktop answers what Rune drew already, and is still declared its theme.
+    let (mut rt, rx) = launch_on_a_slow_desktop(&ws, &themes);
+    assert!(told(&rx).is_empty());
+    answers(&mut rt, Desktop::Dark, true);
+    assert_eq!(backgrounds(&rx), [NIGHT]);
+    drop(rt);
+
+    // A desktop with no preference is drawn light, while Rune goes on answering dark.
+    let (mut rt, rx) = launch_on_a_slow_desktop(&ws, &themes);
+    assert!(told(&rx).is_empty());
+    answers(&mut rt, Desktop::Neither, true);
+    assert_eq!(rt.state.current_terminal_slot(), TerminalSlot::Light);
+    assert_eq!(backgrounds(&rx), [DAY]);
+    frames(&mut rt);
+    assert!(told(&rx).is_empty());
+    drop(rt);
+
+    // The Follow server reset waits for the answer too: a light desktop whose dark slot
+    // follows the server is never reset to the server's colours on the way to its theme.
+    ws.settings.dark_terminal_theme = Some(TerminalThemeChoice::FollowServer);
+    ws.save();
+    let (mut rt, rx) = launch_on_a_slow_desktop(&ws, &themes);
+    assert!(told(&rx).is_empty());
+    answers(&mut rt, Desktop::Light, false);
+    assert_eq!(backgrounds(&rx), [DAY]);
+    drop(rt);
+    let (mut rt, rx) = launch_on_a_slow_desktop(&ws, &themes);
+    answers(&mut rt, Desktop::Dark, true);
+    assert_eq!(told(&rx), [Some(json!({}))], "Rex's own colours, once");
+}
+
+#[test]
+fn a_chrome_that_follows_a_slow_desktop_declares_its_pair_when_the_desktop_answers() {
+    let (mut ws, themes) = day_and_night(1);
+    ws.settings.match_system_appearance = true;
+    ws.settings.light_chrome_theme = ChromeTheme::from_id("catppuccin_latte");
+    ws.settings.dark_chrome_theme = ChromeTheme::from_id("s2-dark");
+    ws.settings.terminal_theme = TerminalThemeChoice::FollowChrome;
+    ws.settings.terminal_theme_chosen = true;
+    ws.save();
+
+    let (mut rt, rx) = launch_on_a_slow_desktop(&ws, &themes);
+    assert!(told(&rx).is_empty(), "not the dark chrome's pair first");
+    assert_eq!(rt.state.declared_theme(), None);
+    answers(&mut rt, Desktop::Light, false);
+    let latte = rt.state.chrome_choice(ChromeSlot::Light).1.terminal.clone();
+    assert_eq!(told(&rx), [Some(to_value(latte.args()).unwrap())]);
+    drop(rt);
+
+    let (mut rt, rx) = launch_on_a_slow_desktop(&ws, &themes);
+    answers(&mut rt, Desktop::Dark, true);
+    assert_eq!(backgrounds(&rx), ["#0c1119"], "S2Code Dark's pair");
+}
+
+#[test]
+fn a_theme_chosen_before_the_system_has_said_is_declared_when_it_does() {
+    let (mut ws, _themes) = day_and_night(1);
+    ws.settings.match_system_appearance = true;
+    ws.settings.light_chrome_theme = ChromeTheme::from_id("catppuccin_latte");
+    ws.settings.dark_chrome_theme = ChromeTheme::from_id("s2-dark");
+    let rx = capture_host(&mut ws, 0);
+    ws.apply_theme(named("Night")).unwrap();
+    assert_eq!(backgrounds(&rx), [NIGHT], "a named theme waits for nothing");
+
+    // Follow chrome under a chrome that follows the system is a guess until the system has
+    // said: no theme is held as declared, so the first frame declares the one it is.
+    ws.apply_theme(TerminalThemeChoice::FollowChrome).unwrap();
+    assert_eq!(ws.term_theme, None);
+    assert_eq!(ws.declared_theme(), None);
+    assert_eq!(told(&rx), [None]);
+    // The headless window's first frames report a dark system.
+    let mut rt = polled_runtime_at(ws, (640., 480.));
+    rt.update(|s, _| s.resized = None);
+    assert_eq!(
+        backgrounds(&rx),
+        ["#0c1119"],
+        "S2Code Dark's pair, told once"
+    );
+    system(&mut rt, false);
+    let latte = rt.state.chrome_choice(ChromeSlot::Light).1.terminal.clone();
+    assert_eq!(told(&rx), [Some(to_value(latte.args()).unwrap())]);
+}
+
+#[test]
+fn the_chromes_switch_leaves_a_named_terminal_theme_as_it_was_declared() {
+    let (mut ws, themes) = day_and_night(1);
+    ws.settings.match_system_terminal_theme = true;
+    ws.settings.light_terminal_theme = Some(named("Day"));
+    ws.settings.dark_terminal_theme = Some(named("Night"));
+    ws.settings.terminal_theme_declared = true;
+    let rx = capture_host(&mut ws, 0);
+    let mut rt = polled_runtime_at(ws, (640., 480.));
+    rt.update(|s, _| s.resized = None);
+    system(&mut rt, true);
+    assert_eq!(backgrounds(&rx), [NIGHT]);
+
+    // Its file is gone since. The chrome's own switch moves no terminal slot, so the file
+    // is not read again and the terminals keep the theme they were declared.
+    fs::remove_file(themes.join("Night")).unwrap();
+    for follows in [true, false] {
+        rt.update(|s, tx| s.toggle_system_appearance(tx));
+        frames(&mut rt);
+        assert_eq!(rt.state.settings.match_system_appearance, follows);
+        assert!(told(&rx).is_empty(), "nothing is declared again");
+        assert_eq!(
+            rt.state.term_theme.as_ref().unwrap().background,
+            Some(0x101418)
+        );
+        assert!(
+            rt.state.notices.iter().all(|n| !n.text.contains("Night")),
+            "{:?}",
+            rt.state.notices.iter().map(|n| &n.text).collect::<Vec<_>>()
+        );
+    }
+
+    // A slot that follows the chrome still takes the chrome the switch brings.
+    rt.update(|s, _| s.settings.dark_chrome_theme = ChromeTheme::from_id("s2-dark"));
+    open_themes(&mut rt, TerminalSlot::Dark);
+    choose(&mut rt, "Follow chrome");
+    assert_eq!(backgrounds(&rx), ["#001528"], "the manual chrome, Midnight");
+    rt.update(|s, tx| s.toggle_system_appearance(tx));
+    assert_eq!(backgrounds(&rx), ["#0c1119"], "S2Code Dark, told once");
 }
 
 #[test]
