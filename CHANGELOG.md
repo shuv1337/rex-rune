@@ -2,8 +2,13 @@
 
 ## Unreleased
 
+### Added
+
+- **Follow the desktop theme live ([#512](https://github.com/shuv1337/rex-rune/issues/512)).** While a custom, Ghostty or desktop theme is the one in use, Rex Rune reads its file again once a second, so editing your own theme file or switching the desktop's theme recolours the window without a restart. With **Follow chrome**, the paired terminal colours are declared to every connected server in the same step. If the file is missing, unreadable or holds no colours for a moment, as when a desktop swaps its theme folder, the window keeps the colours it had. Built-in themes read nothing, and nothing is read while the window is not on screen. On Linux the Chrome picker also lists the desktop's own theme first under **Desktop** (`desktop:<name>`): Omarchy's `~/.local/state/omarchy/current/theme/ghostty.conf` is the only one known so far. A new install on such a desktop starts with that theme and **Follow chrome**, and still writes no settings file until you change something; existing settings are not changed. The accent is derived from the theme's blue, so it can differ from the desktop's own. See [Themes](docs/configuration.md#themes). Thanks to Ilya Zarubin ([@ilyaZar](https://github.com/ilyaZar)) for the request and the implementation this is built on.
+
 ### Fixed
 
+- **The active tab's border stays opaque under Background opacity ([#411](https://github.com/shuv1337/rex-rune/issues/411), [#515](https://github.com/shuv1337/rex-rune/pull/515)).** With **Background opacity** below 100%, themes without a strong border colour of their own, such as Midnight and the Catppuccin themes, drew the active tab's border partly see-through. The border is now the same opaque colour it shows at 100%, in the toolbar and in a workspace slot, and only the tab's fill takes the window's opacity.
 - **Tab scroll arrows no longer flicker when the tabs nearly fit ([#374](https://github.com/shuv1337/rex-rune/issues/374)).** When the toolbar's tabs were a few points wider than their room (five short tabs in a 900 pt window, for example), showing the scroll arrows made the tabs fit and hiding them made the tabs overflow again, so the arrows flipped on and off and could end up hidden over tabs that did not fit. The arrows now take their room from the tab strip alone, so they appear exactly while the tabs do not fit, and the session chip no longer shifts when they do. The selected tab also stays in view when it moves after the Activity chip alone has resized the strip.
 
 ## 0.24.0 - 2026-12-25
