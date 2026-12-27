@@ -360,18 +360,21 @@ pub struct Workspace {
 }
 
 /// Each horizontal strip owns its measurements and scroll position. Compare
-/// content with the space *without* arrows so they also disappear on resize.
+/// content with the space *without* arrows so they also disappear on resize. That space
+/// must be the same whether or not the arrows are drawn, or they decide for themselves
+/// whether they are needed: see `toolbar::tab_track` (#374).
 #[derive(Clone, Debug)]
 pub struct TabStrip {
     pub room: f32,
+    /// The strip's rect from its own layout report (`TabStrip::laid_out`).
     pub viewport: [f32; 4],
     /// The selected tab as its strip last saw it (`tab_rail::follow_selected`).
     pub followed: Option<super::tab_rail::Followed>,
     pub content: f32,
     pub pos: rune::Live<[f32; 2]>,
-    /// The viewport's width as the scroller reported it the time before last and last;
-    /// `tab_rail::follow_selected` levels the two once it has read them.
-    pub told: rune::Live<[f32; 2]>,
+    /// The strip's width now: what its scroller last reported, or its own layout report
+    /// after that. A view reads it for the width the strip had before that view's layout.
+    pub told: rune::Live<f32>,
     pub fade: [rune::Live<f32>; 2],
 }
 
@@ -383,7 +386,7 @@ impl Default for TabStrip {
             followed: None,
             content: 0.,
             pos: rune::Live::new([0.; 2]),
-            told: rune::Live::new([0.; 2]),
+            told: rune::Live::new(0.),
             fade: [rune::Live::new(0.35), rune::Live::new(1.)],
         }
     }
@@ -504,7 +507,11 @@ impl Workspace {
             .ok();
         // A theme that can't be read leaves the setting alone: it applies again once its
         // file is back.
-        let theme_dirs = ThemeDirs::from_env();
+        let mut theme_dirs = ThemeDirs::from_env();
+        if cfg!(test) {
+            // A test never reads the theme of the desktop it happens to run on.
+            theme_dirs.desktop.clear();
+        }
         let chrome = ChromeState::new(&settings, &path, &theme_dirs);
         set_palette(chrome.palette.clone());
         handle.set_color_scheme(native_scheme(
@@ -2702,14 +2709,31 @@ impl Workspace {
     }
 
     /// Remember for good that a theme reached a server, so Follow server resets from now on.
+    /// It is saved at once, except while nothing has been chosen on a new install (see
+    /// [`Self::declares_unasked`]): then it is kept for this window, and the first save of
+    /// a choice writes it with the rest.
     fn note_theme_declared(&mut self) {
         if !self.settings.terminal_theme_declared {
             self.settings.terminal_theme_declared = true;
-            self.save();
+            if !self.declares_unasked() {
+                self.save();
+            }
             if self.term_theme.is_none() {
                 self.declare_theme();
             }
         }
+    }
+
+    /// A new install drawn in its desktop's theme declares that theme's terminal colours
+    /// without anybody having chosen a thing (`appearance::start_with_desktop_theme`), and
+    /// has no settings file until something is chosen. A server that takes the declaration
+    /// must not be what creates one: a launch writes no settings file. Once the file is
+    /// there, or a theme was chosen, a declaration is saved as it always was.
+    fn declares_unasked(&self) -> bool {
+        self.settings.fresh_install
+            && !self.settings.terminal_theme_chosen
+            && self.settings.terminal_theme == TerminalThemeChoice::FollowChrome
+            && !self.settings_path.exists()
     }
 
     /// The Theme setting's name for `choice`.

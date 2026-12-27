@@ -11,8 +11,14 @@ use rex_rune::{
     settings::{ChromeTheme, Settings, TerminalThemeChoice},
     terminal_theme::ThemeDirs,
 };
-use rune::Tx;
+use rune::{Tx, WakeKey};
 use std::{path::Path, sync::Arc};
+
+/// How often the file of an imported theme in use is read again, in seconds.
+const THEME_FILE_POLL: f64 = 1.;
+
+/// The one wake the theme file's next read is armed under.
+const THEME_FILE_WAKE: WakeKey = WakeKey::new(0x0074_6865_6d65);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChromeSlot {
@@ -46,6 +52,9 @@ pub struct ChromeState {
     /// What the desktop itself said. Where it states no preference Rune still answers dark;
     /// following the system then draws light instead.
     pub desktop: Desktop,
+    /// When the theme file in use is read again, on Rune's clock. None while nothing is
+    /// followed: a built-in theme, or a window that is not on screen.
+    next_read: Option<f64>,
 }
 
 impl ChromeState {
@@ -69,6 +78,7 @@ impl ChromeState {
             palette,
             system_dark,
             desktop,
+            next_read: None,
         }
     }
 
@@ -86,6 +96,29 @@ impl ChromeState {
 
     pub fn waiting_for_system(&self, settings: &Settings) -> bool {
         settings.match_system_appearance && self.system_dark.is_none()
+    }
+}
+
+/// A new install starts in the desktop's own colours, where the desktop keeps a theme file
+/// that can be read now. Every slot takes it, so the desktop's theme is followed whether or
+/// not the system's light or dark preference is, and its paired terminal theme comes with it
+/// as it does with a palette chosen in the picker. Nothing is written here: the first save
+/// writes these like any other choice. Settings that already exist are never changed.
+pub fn start_with_desktop_theme(settings: &mut Settings, dirs: &ThemeDirs) {
+    if !settings.fresh_install {
+        return;
+    }
+    let mut desktops = dirs.desktop.iter().map(|(name, _)| *name);
+    if let Some(name) = desktops.find(|name| dirs.load_desktop(name).is_some()) {
+        let theme = ChromeTheme::from_id(&format!("desktop:{name}"));
+        // A name `from_id` refuses would come back as Midnight: leave the defaults alone.
+        if theme.builtin_preset().is_some() {
+            return;
+        }
+        settings.chrome_theme = theme.clone();
+        settings.light_chrome_theme = theme.clone();
+        settings.dark_chrome_theme = theme;
+        settings.terminal_theme = TerminalThemeChoice::FollowChrome;
     }
 }
 
@@ -138,6 +171,45 @@ impl Workspace {
             ));
         }
         changed
+    }
+
+    /// Follow the file of the imported theme in use, so a desktop's theme change or an edit
+    /// shows without a restart: read it again once `clock` (seconds) reaches the next read,
+    /// and ask to be woken for the one after. Only the theme being drawn is read, never the
+    /// other slots'. A theme with no file here (a built-in one, or a desktop this computer
+    /// does not list) reads nothing and asks for no wake, and neither does a window that is
+    /// not on screen: Rune wakes this when it shows again, and the file is read then. A file
+    /// that is gone, unreadable or holds no colours keeps the colours it had
+    /// (`ThemeLibrary::reload`), and a theme that changed reaches the chrome and, under
+    /// Follow chrome, every connected host in the same frame.
+    pub(super) fn poll_theme_file(&mut self, clock: f64, tx: &mut Tx) -> bool {
+        let chosen = self.current_chrome_slot().chosen(&self.settings);
+        if !ThemeLibrary::has_file(&self.theme_dirs, chosen) || !tx.window_visible() {
+            if self.chrome.next_read.take().is_some() {
+                tx.cancel_wake(THEME_FILE_WAKE);
+            }
+            return false;
+        }
+        if let Some(next) = self.chrome.next_read.filter(|&next| clock < next) {
+            // The same deadline until it is due, so asking on every poll changes nothing.
+            tx.wake_at_key(THEME_FILE_WAKE, next);
+            return false;
+        }
+        let next = clock + THEME_FILE_POLL;
+        self.chrome.next_read = Some(next);
+        tx.wake_at_key(THEME_FILE_WAKE, next);
+        self.chrome.library.reload(
+            &themes_dir_for(&self.settings_path),
+            &self.theme_dirs,
+            chosen,
+        );
+        self.sync_chrome(tx)
+    }
+
+    /// Whether the theme file in use is being followed: a read is armed.
+    #[cfg(test)]
+    pub fn follows_theme_file(&self) -> bool {
+        self.chrome.next_read.is_some()
     }
 
     pub fn toggle_system_appearance(&mut self, tx: &mut Tx) {

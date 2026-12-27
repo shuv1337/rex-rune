@@ -98,7 +98,7 @@ mod widgets;
 mod window_controls;
 mod workspace;
 
-use rex_rune::{connection::Options, settings::Settings};
+use rex_rune::{connection::Options, settings::Settings, terminal_theme::ThemeDirs};
 use rune::{AppSpec, Cx, El, ResizeEdge, Tx, col, el, row};
 use std::time::Duration;
 use theme::*;
@@ -211,11 +211,11 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
             .pt(toolbar_reveal::row_height(s))
             .child(body),
     );
-    let bar = |s: &Workspace| {
+    let bar = |s: &Workspace, cx: &Cx<Workspace>| {
         if s.unified_title {
-            title_row::title_row(s)
+            title_row::title_row(s, cx)
         } else {
-            toolbar::toolbar(s)
+            toolbar::toolbar(s, cx)
         }
     };
     if toolbar_reveal::shows_title_strip(s)
@@ -224,8 +224,8 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
         root = root.child(title_row::title_strip(s).absolute(0., 0.));
     }
     root = match toolbar_reveal::placement(s) {
-        toolbar_reveal::Placement::Row => root.child(bar(s).absolute(0., 0.)),
-        toolbar_reveal::Placement::Floating => root.child(toolbar_reveal::floating(s, bar(s))),
+        toolbar_reveal::Placement::Row => root.child(bar(s, cx).absolute(0., 0.)),
+        toolbar_reveal::Placement::Floating => root.child(toolbar_reveal::floating(s, bar(s, cx))),
         // The title strip draws them.
         toolbar_reveal::Placement::None if toolbar_reveal::shows_title_strip(s) => root,
         toolbar_reveal::Placement::None => {
@@ -405,6 +405,7 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
 
 fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
     let appearance_changed = s.system_appearance(tx);
+    let theme_changed = s.poll_theme_file(clock, tx);
     let now = std::time::Instant::now();
     s.sync_option_layout();
     if s.option_choice && s.panel.is_none() && tx.focused().is_none() {
@@ -452,7 +453,8 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
         || activity_changed
         || terminals_changed
         || server_changed
-        || appearance_changed;
+        || appearance_changed
+        || theme_changed;
     changed |= s.sync_rearrange() | s.end_pointer_drag_outside(tx);
     if let Some(panel) = &mut s.panel
         && std::mem::take(&mut panel.reveal)
@@ -607,6 +609,7 @@ pub fn run(
         settings.match_system_appearance = false;
         settings.rebase(&["match_system_appearance"])?;
     }
+    appearance::start_with_desktop_theme(&mut settings, &ThemeDirs::from_env());
     let size = options.startup_size(&settings);
     let transparent = workspace::transparent_window(&settings, options.background_opacity);
     let (family, fallbacks) = options.fonts(&settings);
