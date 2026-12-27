@@ -97,7 +97,7 @@ mod widgets;
 mod window_controls;
 mod workspace;
 
-use rex_rune::{connection::Options, settings::Settings};
+use rex_rune::{connection::Options, settings::Settings, terminal_theme::ThemeDirs};
 use rune::{AppSpec, Cx, El, ResizeEdge, Tx, col, el, row};
 use std::time::Duration;
 use theme::*;
@@ -404,6 +404,7 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
 
 fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
     let appearance_changed = s.system_appearance(tx);
+    let theme_changed = s.poll_theme_file(clock, tx);
     let now = std::time::Instant::now();
     s.sync_option_layout();
     if s.option_choice && s.panel.is_none() && tx.focused().is_none() {
@@ -451,7 +452,8 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
         || activity_changed
         || terminals_changed
         || server_changed
-        || appearance_changed;
+        || appearance_changed
+        || theme_changed;
     changed |= s.sync_rearrange() | s.end_pointer_drag_outside(tx);
     if let Some(panel) = &mut s.panel
         && std::mem::take(&mut panel.reveal)
@@ -606,6 +608,7 @@ pub fn run(
         settings.match_system_appearance = false;
         settings.rebase(&["match_system_appearance"])?;
     }
+    appearance::start_with_desktop_theme(&mut settings, &ThemeDirs::from_env());
     let size = options.startup_size(&settings);
     let transparent = workspace::transparent_window(&settings, options.background_opacity);
     let (family, fallbacks) = options.fonts(&settings);

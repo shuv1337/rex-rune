@@ -501,7 +501,11 @@ impl Workspace {
             .ok();
         // A theme that can't be read leaves the setting alone: it applies again once its
         // file is back.
-        let theme_dirs = ThemeDirs::from_env();
+        let mut theme_dirs = ThemeDirs::from_env();
+        if cfg!(test) {
+            // A test never reads the theme of the desktop it happens to run on.
+            theme_dirs.desktop.clear();
+        }
         let chrome = ChromeState::new(&settings, &path, &theme_dirs);
         set_palette(chrome.palette.clone());
         handle.set_color_scheme(native_scheme(

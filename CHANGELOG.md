@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **Follow the desktop theme live ([#512](https://github.com/shuv1337/rex-rune/issues/512)).** While a custom, Ghostty or desktop theme is the one in use, Rex Rune reads its file again once a second, so editing your own theme file or switching the desktop's theme recolours the window without a restart. With **Follow chrome**, the paired terminal colours are declared to every connected server in the same step. If the file is missing, unreadable or holds no colours for a moment, as when a desktop swaps its theme folder, the window keeps the colours it had. Built-in themes read nothing, and nothing is read while the window is not on screen. On Linux the Chrome picker also lists the desktop's own theme first under **Desktop** (`desktop:<name>`): Omarchy's `~/.local/state/omarchy/current/theme/ghostty.conf` is the only one known so far. A new install on such a desktop starts with that theme and **Follow chrome**; existing settings are not changed. The accent is derived from the theme's blue, so it can differ from the desktop's own. See [Themes](docs/configuration.md#themes). Thanks to Ilya Zarubin ([@ilyaZar](https://github.com/ilyaZar)) for the request and the implementation this is built on.
+
 ## 0.24.0 - 2026-12-25
 
 Rex Rune 0.24.0 displays terminal-based plugins such as Rex's file browser and viewer in ordinary panes on API 64 servers. You can reorder hosts, pause automatic SSH retries, choose where new tabs start, wrap tab navigation within a session and choose whether programs can read the clipboard over OSC 52. It also adds Shift+middle-click paste and Git branch symbols, keeps window state out of `workspace.json`, verifies SSH forwards on Linux and macOS without probing the remote service, speeds up tab switches on discrete GPUs, adds window shadows on GNOME Wayland and fixes app icons on KDE Plasma.
