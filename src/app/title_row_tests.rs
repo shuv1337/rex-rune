@@ -538,6 +538,7 @@ fn the_hidden_toolbars_title_strip_fits_640_with_a_word_retry_and_every_floating
             .filter(|e| !e.exiting && e.key.as_deref() == Some("strip-action:block:a"))
             .count()
     };
+    let mut checked_floating_find = false;
     for (behavior, hidden, sidebar) in [
         (ToolbarBehavior::Hidden, false, true),
         (ToolbarBehavior::Hidden, true, true),
@@ -667,7 +668,20 @@ fn the_hidden_toolbars_title_strip_fits_640_with_a_word_retry_and_every_floating
                 strip[0] >= pane[0] && strip[0] + strip[2] <= 640.5,
                 "{note}: Retry stays in the window: {strip:?}"
             );
-            if strip[1] >= ROW {
+            let floated = strip[1] >= ROW;
+            assert_eq!(
+                floated,
+                !has(&rt, "pane-split-right:block:a"),
+                "{note}: Retry floats iff the pane's actions are compact"
+            );
+            if sidebar && sequence {
+                assert!(
+                    floated,
+                    "{note}: four chips in the 640 pt strip float Retry and compact the actions"
+                );
+            }
+            if floated {
+                checked_floating_find = true;
                 rt.update(|s, _| s.open_search());
                 settle(&mut rt);
                 let find = rect(&rt, "search:block:a");
@@ -692,6 +706,6 @@ fn the_hidden_toolbars_title_strip_fits_640_with_a_word_retry_and_every_floating
             within_row(close) && close[0] + close[2] <= 632.5,
             "{note}: {close:?}"
         );
-        std::fs::remove_file(&rt.state.settings_path).ok();
     }
+    assert!(checked_floating_find);
 }

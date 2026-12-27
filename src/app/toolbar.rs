@@ -698,8 +698,10 @@ fn workspace_split(s: &Workspace) -> Option<El> {
 /// The Activity chip's summary where this bar draws the chip: the toolbar does, and the title
 /// strip, like the chips floated over a pane, never does.
 fn activity_summary(s: &Workspace) -> Option<super::activity_chip::Summary> {
+    if super::toolbar_reveal::title_strip_alone(s) {
+        return None;
+    }
     s.activity_chip_shown()
-        .filter(|_| !super::toolbar_reveal::title_strip_alone(s))
 }
 
 /// One chip while a tab out of sight waits on the person, or failing that has errored:
