@@ -11,8 +11,8 @@ use super::{
 };
 use rex_rune::{
     connection::{
-        AutoRetry, Command, DEFAULT_TAB_LABEL, HostCommand, HostConnection, HostModel, HumanClose,
-        NewSession, Options, OwnMode,
+        AutoRetry, Command, HostCommand, HostConnection, HostModel, HumanClose, NewSession,
+        Options, OwnMode,
         block_ui::BlockUiExt,
         quiet_close::{self, Closing},
         session_close::{self, Blocks},
@@ -2632,7 +2632,9 @@ impl Workspace {
         if let Some(dir) = cwd.as_deref() {
             rex_rune::layout::with_cwd(&mut layout, dir);
         }
-        let payload = json!({"window_label": DEFAULT_TAB_LABEL, "layout": layout, "focus": true});
+        // No `window_label`: a label sent here reads as a chosen name to other Rex clients,
+        // which would then show it instead of the tab's directory or program (#523).
+        let payload = json!({"layout": layout, "focus": true});
         self.open_terminal(host, "session.new_window", payload, session, source_block);
     }
 
