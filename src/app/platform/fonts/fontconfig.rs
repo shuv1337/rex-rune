@@ -9,9 +9,10 @@
 //! without holding anything the window needs. What is listed of a family is what Rune
 //! lists (`the_families_listed_are_the_ones_rune_lists` holds the two together).
 use rune::text::parley::fontique::{
-    Collection, CollectionOptions, FamilyInfo, FontInfo, SourceKind,
+    Collection, CollectionOptions, FamilyId, FamilyInfo, FontInfo, SourceKind,
 };
 use std::{
+    collections::HashMap,
     io::{Read, Seek, SeekFrom},
     sync::{Mutex, OnceLock},
 };
@@ -48,29 +49,47 @@ pub(super) fn system() -> Collection {
     })
 }
 
+fn eq_ignore_case(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a.to_lowercase() == b.to_lowercase()
+    }
+}
+
+fn find_in_list(list: &'static [Listed], name: &str) -> Option<(&'static str, &'static [u16])> {
+    list.iter()
+        .find(|family| eq_ignore_case(&family.name, name))
+        .map(|family| (family.name.as_str(), family.weights.as_slice()))
+}
+
 /// The installed family called `name`, whatever its case: its own spelling and its
 /// weights. Until every family has been listed this resolves only the one asked for.
 pub fn named(name: &str) -> Option<(&'static str, &'static [u16])> {
     if let Some(list) = LIST.get() {
-        return list
-            .iter()
-            .find(|family| family.name.eq_ignore_ascii_case(name))
-            .map(|family| (family.name.as_str(), family.weights.as_slice()));
+        return find_in_list(list, name);
     }
     let mut asked = ASKED
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(list) = LIST.get() {
+        // Listed while waiting for the lock: drop any partial collection and answer from
+        // the published list.
+        asked.system = None;
+        return find_in_list(list, name);
+    }
     let known = asked
         .found
         .iter()
-        .find(|(known, _)| known.eq_ignore_ascii_case(name));
+        .find(|(known, _)| eq_ignore_case(known, name));
     if let Some(family) = known {
         return Some(*family);
     }
     let family = ask(asked.system.get_or_insert_with(system), name);
-    if LIST.get().is_some() {
+    if let Some(list) = LIST.get() {
         // Listed meanwhile: the list answers from now on.
         asked.system = None;
+        return find_in_list(list, name);
     }
     let (name, weights) = family?;
     let family: (&'static str, &'static [u16]) = (
@@ -85,54 +104,148 @@ pub fn named(name: &str) -> Option<(&'static str, &'static [u16])> {
 /// is resolved through fontconfig and one of its files opened, so this is for a thread
 /// that can wait. It reads through a collection of its own and keeps [`named`] answering.
 pub fn all() -> impl Iterator<Item = (&'static str, bool)> {
-    LIST.get_or_init(|| {
-        let list = list(&mut system());
+    let mut initialized = false;
+    let listed = LIST.get_or_init(|| {
+        initialized = true;
+        list(&mut system())
+    });
+    if initialized {
+        // Clear `ASKED.system` after `LIST` is published so a concurrent `named` either
+        // finishes before this lock (and is cleared here) or acquires after it and sees
+        // `LIST.get().is_some()` before creating a new collection.
         ASKED
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .system = None;
-        list
-    })
-    .iter()
-    .map(|family| (family.name.as_str(), family.mono))
+    }
+    listed
+        .iter()
+        .map(|family| (family.name.as_str(), family.mono))
 }
 
 /// Whether [`all`] has read every family, for tests of what a launch reads.
 #[cfg(all(test, target_os = "linux"))]
-pub fn listed_yet() -> bool {
+pub(super) fn listed_yet() -> bool {
     LIST.get().is_some()
 }
 
-/// The family of `system` called `name`, resolving only that one. Another name of one of a
-/// family's faces ("Inter Medium" for Inter) is not the family: no list has it.
+/// The family of `system` called `name`, resolving only the primary family IDs whose
+/// trimmed name matches `name`. Secondary or face aliases ("Inter Medium" for Inter) are
+/// never primary names and are rejected without scanning faces of unrelated families.
 pub(super) fn ask(system: &mut Collection, name: &str) -> Option<(String, Vec<u16>)> {
-    let family = system.family_id(name).and_then(|id| system.family(id))?;
-    let listed = shown(family.name()).filter(|listed| listed.eq_ignore_ascii_case(name))?;
-    Some((listed.to_owned(), weights(&family)))
+    if shown(name) != Some(name) {
+        return None;
+    }
+    let wanted_lower = (!name.is_ascii()).then(|| name.to_lowercase());
+    let ids: Vec<FamilyId> = system.family_ids().collect();
+    let matching: Vec<FamilyId> = ids
+        .into_iter()
+        .filter(|&id| {
+            system
+                .family_name(id)
+                .and_then(shown)
+                .is_some_and(|listed| match &wanted_lower {
+                    None if listed.is_ascii() => listed.eq_ignore_ascii_case(name),
+                    None => listed.to_lowercase() == name.to_ascii_lowercase(),
+                    Some(wanted) => listed.to_lowercase() == *wanted,
+                })
+        })
+        .collect();
+    if matching.is_empty() {
+        return None;
+    }
+    merge(resolve_ids(system, matching, false))
+        .into_iter()
+        .next()
+        .map(|family| (family.name, family.weights))
 }
 
-/// Every family of `system`, each resolved. fontconfig's names are one family each
-/// whatever their case, so none is listed twice.
+/// Every family of `system`, each resolved, normalized by trimmed primary name and merged
+/// identically to Rune's `installed_families()`.
 pub(super) fn list(system: &mut Collection) -> Vec<Listed> {
-    let ids: Vec<_> = system.family_ids().collect();
-    let mut families = Vec::with_capacity(ids.len());
+    let ids: Vec<FamilyId> = system.family_ids().collect();
+    let visible: Vec<FamilyId> = ids
+        .into_iter()
+        .filter(|&id| system.family_name(id).and_then(shown).is_some())
+        .collect();
+    merge(resolve_ids(system, visible, true))
+}
+
+/// Resolves only the given `FamilyId`s from `system` without touching unrelated families.
+fn resolve_ids(
+    system: &mut Collection,
+    ids: impl IntoIterator<Item = FamilyId>,
+    check_mono: bool,
+) -> Vec<Listed> {
+    let mut raw = Vec::new();
     for id in ids {
         let Some(family) = system.family(id) else {
             continue;
         };
-        let Some(name) = shown(family.name()) else {
-            continue;
-        };
-        families.push(Listed {
-            name: name.to_owned(),
-            mono: family
-                .default_font()
-                .or_else(|| family.fonts().first())
-                .is_some_and(fixed_pitch),
-            weights: weights(&family),
+        raw.push(Listed {
+            name: family.name().to_owned(),
+            mono: check_mono
+                && family
+                    .default_font()
+                    .or_else(|| family.fonts().first())
+                    .is_some_and(fixed_pitch),
+            weights: raw_weights(&family),
         });
     }
-    families
+    raw
+}
+
+/// Filters blank and hidden names, merges case-insensitive collisions after trimming
+/// (`mono` OR and clamped sorted deduplicated weight union), and sorts to match pinned
+/// Rune's `installed_families()`.
+fn merge(raw: Vec<Listed>) -> Vec<Listed> {
+    let mut by_lower: HashMap<String, usize> = HashMap::with_capacity(raw.len());
+    let mut entries: Vec<(String, Listed)> = Vec::with_capacity(raw.len());
+
+    for mut item in raw {
+        let Some(trimmed) = shown(&item.name) else {
+            continue;
+        };
+        let lower = trimmed.to_lowercase();
+        if let Some(&idx) = by_lower.get(&lower) {
+            let existing = &mut entries[idx].1;
+            existing.mono |= item.mono;
+            existing
+                .weights
+                .extend(item.weights.into_iter().map(|w| w.clamp(100, 900)));
+        } else {
+            let name = if trimmed.len() == item.name.len() {
+                item.name
+            } else {
+                trimmed.to_owned()
+            };
+            for weight in &mut item.weights {
+                *weight = (*weight).clamp(100, 900);
+            }
+            by_lower.insert(lower.clone(), entries.len());
+            entries.push((
+                lower,
+                Listed {
+                    name,
+                    mono: item.mono,
+                    weights: item.weights,
+                },
+            ));
+        }
+    }
+
+    for (_, family) in &mut entries {
+        family.weights.sort_unstable();
+        family.weights.dedup();
+        if family.weights.is_empty() {
+            family.weights.push(400);
+        }
+    }
+
+    entries.sort_unstable_by(|(a_low, a), (b_low, b)| {
+        a_low.cmp(b_low).then_with(|| a.name.cmp(&b.name))
+    });
+    entries.into_iter().map(|(_, family)| family).collect()
 }
 
 /// A family's name as it is listed, trimmed; none for a blank name or one of the system's
@@ -142,9 +255,9 @@ fn shown(family: &str) -> Option<&str> {
     (!family.is_empty() && !family.starts_with('.')).then_some(family)
 }
 
-/// The weights listed for `family`: each face's own, and every hundred a `wght` axis
-/// covers, within 100 to 900, sorted, each once.
-fn weights(family: &FamilyInfo) -> Vec<u16> {
+/// The raw weights collected from `family`: each face's own, and every hundred a `wght`
+/// axis covers, within 100 to 900. [`merge`] sorts, deduplicates and defaults empty lists.
+fn raw_weights(family: &FamilyInfo) -> Vec<u16> {
     let mut weights = Vec::with_capacity(family.fonts().len());
     for font in family.fonts() {
         let weight = font.weight().value();
@@ -168,11 +281,6 @@ fn weights(family: &FamilyInfo) -> Vec<u16> {
                     .filter(|step| (axis.min..=axis.max).contains(&f32::from(*step))),
             );
         }
-    }
-    weights.sort_unstable();
-    weights.dedup();
-    if weights.is_empty() {
-        weights.push(400);
     }
     weights
 }

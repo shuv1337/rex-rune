@@ -52,10 +52,6 @@ mod families {
     }
 }
 
-/// Whether every installed family has been read, for tests of what a launch reads.
-#[cfg(all(test, target_os = "linux"))]
-pub use fontconfig::listed_yet;
-
 fn system_mono_name() -> Option<&'static str> {
     SYSTEM_MONO_NAME.filter(|name| families::named(name).is_none())
 }
@@ -100,7 +96,7 @@ pub const USES_FONTCONFIG: bool = cfg!(target_os = "linux");
 /// Fresh test processes, started before Rune or fontconfig has read any font: what this
 /// process has read stays read, so a test of a first read runs in one of its own.
 #[cfg(all(test, target_os = "linux"))]
-pub mod fresh {
+mod fresh {
     use std::ffi::OsStr;
 
     /// Runs the test `test` again, alone, in a process with `child` set and `env` set or
@@ -258,8 +254,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn the_families_listed_are_the_ones_rune_lists() {
-        let mut listed = fontconfig::list(&mut fontconfig::system());
-        listed.sort_by_key(|family| family.name.to_lowercase());
+        let listed = fontconfig::list(&mut fontconfig::system());
         let runes: Vec<fontconfig::Listed> = rune::text::installed_families()
             .iter()
             .map(|family| fontconfig::Listed {
@@ -293,6 +288,286 @@ mod tests {
             assert_eq!(fontconfig::ask(&mut system, missing), None, "{missing:?}");
         }
         assert_eq!(resolve("No Such Family 7f3a"), None);
+    }
+
+    /// #524: a launch read every installed family before its window opened, seconds where
+    /// thousands are installed. It asks for its own families by name instead, and has to
+    /// find what the list would have: here against three families of this checkout.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_launch_finds_its_families_by_name_without_reading_the_installed_ones() {
+        use crate::app::fonts;
+
+        const CHILD: &str = "REX_TEST_LAUNCH_BY_NAME_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // Static Inter (Regular, Medium, SemiBold) and Plex are installed here under
+            // the bundled names; the symbols subset is a family the app does not bundle.
+            return fresh::rerun_with_fonts(
+                "app::platform::fonts::tests::a_launch_finds_its_families_by_name_without_reading_the_installed_ones",
+                CHILD,
+                &[
+                    "tests/data/scanner-symbols.ttf",
+                    "vendor/rune/crates/rune/assets/IBMPlexMono-Regular.ttf",
+                    "vendor/rune/crates/rune/assets/Inter-Regular.ttf",
+                    "vendor/rune/crates/rune/assets/Inter-Medium.ttf",
+                    "vendor/rune/crates/rune/assets/Inter-SemiBold.ttf",
+                ],
+                "",
+            );
+        }
+        let unread = || !fontconfig::listed_yet() && !fonts::catalog_read_yet();
+        // An installed family, in its own spelling whatever the case asked for, with its
+        // own weights, ahead of the fallbacks in their order; one that is not installed is
+        // skipped.
+        let launched = fonts::launch(
+            "noto sans SYMBOLS 2",
+            &["Gone Sans".into(), "inter".into(), "monospace".into()],
+        );
+        assert_eq!(launched.terminal, Some("Noto Sans Symbols 2"));
+        assert_eq!((launched.stand_in, launched.weights), (None, &[400][..]));
+        assert_eq!(
+            launched.families.1,
+            "'Noto Sans Symbols 2', 'Inter', monospace, 'IBM Plex Mono', 'Symbols Nerd Font'"
+        );
+        // A primary family that is not installed leaves bundled IBM Plex Mono, as before.
+        let missing = fonts::launch("Gone Mono", &["Noto Sans Symbols 2".into()]);
+        assert_eq!((missing.terminal, missing.stand_in), (None, None));
+        assert_eq!(missing.weights, fonts::PLEX_WEIGHTS);
+        assert_eq!(
+            missing.families.1,
+            "'IBM Plex Mono', 'Noto Sans Symbols 2', 'Symbols Nerd Font'"
+        );
+        // The installed faces' weights, not the bundled variable font's; another name of
+        // one face ("Inter Medium") is no family, as the list has none by that name.
+        let asked = [
+            "Noto Sans Symbols 2",
+            "INTER",
+            "ibm plex mono",
+            "Inter Medium",
+            "Gone",
+        ];
+        let by_name = asked.map(|name| (resolve(name), weights(name)));
+        assert_eq!(by_name[1], (Some(("Inter", "Inter")), &[400, 500, 600][..]));
+        assert_eq!(by_name[3], (None, &[][..]));
+        assert!(unread(), "a launch read every installed family");
+
+        // The pickers' read lists them all, and from then on the list answers the same.
+        let catalog: Vec<&str> = fonts::read_installed()
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        assert_eq!(
+            catalog,
+            [
+                "IBM Plex Mono",
+                "Inter",
+                "Noto Sans Symbols 2",
+                "Symbols Nerd Font"
+            ]
+        );
+        assert!(fontconfig::listed_yet());
+        let listed = asked.map(|name| (resolve(name), weights(name)));
+        assert_eq!(by_name, listed);
+        let again = fonts::launch("noto sans SYMBOLS 2", &["Gone Sans".into(), "inter".into()]);
+        assert_eq!(
+            (again.terminal, again.weights),
+            (launched.terminal, launched.weights)
+        );
+    }
+
+    /// A family whose fontconfig `FC_FAMILY` carries leading or trailing whitespace still
+    /// resolves by its trimmed name on launch (instead of falling back to IBM Plex Mono),
+    /// while secondary face aliases remain rejected.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_family_with_outer_whitespace_resolves_by_its_trimmed_name_on_launch() {
+        use crate::app::fonts;
+
+        const CHILD: &str = "REX_TEST_FONTCONFIG_TRIMMED_NAME_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            return fresh::rerun_with_fonts(
+                "app::platform::fonts::tests::a_family_with_outer_whitespace_resolves_by_its_trimmed_name_on_launch",
+                CHILD,
+                &[
+                    "tests/data/scanner-symbols.ttf",
+                    "vendor/rune/crates/rune/assets/Inter-Medium.ttf",
+                ],
+                r#"<match target="scan">
+                    <test name="family"><string>Noto Sans Symbols 2</string></test>
+                    <edit name="family" mode="assign_replace"><string>  Noto Sans Symbols 2  </string></edit>
+                </match>"#,
+            );
+        }
+
+        // Confirm the isolated scan rule actually gave fontconfig the untrimmed primary name.
+        let mut raw_system = fontconfig::system();
+        let raw_ids: Vec<_> = raw_system.family_ids().collect();
+        assert!(
+            raw_ids
+                .iter()
+                .any(|&id| raw_system.family_name(id) == Some("  Noto Sans Symbols 2  ")),
+            "scan rule must produce an untrimmed FC_FAMILY name"
+        );
+
+        let launched = fonts::launch("noto sans symbols 2", &[]);
+        assert_eq!(launched.terminal, Some("Noto Sans Symbols 2"));
+        assert_eq!((launched.stand_in, launched.weights), (None, &[400][..]));
+        assert_eq!(
+            launched.families.1,
+            "'Noto Sans Symbols 2', 'IBM Plex Mono', 'Symbols Nerd Font'"
+        );
+        // Secondary face aliases stay rejected even with trimmed primary matching.
+        assert_eq!(resolve("Inter Medium"), None);
+        assert!(weights("Inter Medium").is_empty());
+        assert_eq!(resolve("Inter"), Some(("Inter", "Inter")));
+        assert_eq!(weights("Inter"), &[500]);
+        assert!(
+            !fontconfig::listed_yet() && !fonts::catalog_read_yet(),
+            "launch must not read the full catalog"
+        );
+
+        let listed = fontconfig::list(&mut fontconfig::system());
+        let runes: Vec<fontconfig::Listed> = rune::text::installed_families()
+            .iter()
+            .map(|family| fontconfig::Listed {
+                name: family.name().to_owned(),
+                mono: family.monospace(),
+                weights: family.weights().to_vec(),
+            })
+            .collect();
+        assert_eq!(listed, runes);
+    }
+
+    /// Two fontconfig families that collide after trimming merge their monospace flag (OR)
+    /// and weights (sorted deduplicated union), matching `rune::text::installed_families()`,
+    /// both on a by-name launch and in the full catalog list.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn families_colliding_after_trimming_merge_mono_and_weights_like_rune() {
+        use crate::app::fonts;
+
+        const CHILD: &str = "REX_TEST_FONTCONFIG_TRIMMED_COLLISION_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            return fresh::rerun_with_fonts(
+                "app::platform::fonts::tests::families_colliding_after_trimming_merge_mono_and_weights_like_rune",
+                CHILD,
+                &[
+                    "vendor/rune/crates/rune/assets/IBMPlexMono-Regular.ttf",
+                    "vendor/rune/crates/rune/assets/Inter-SemiBold.ttf",
+                ],
+                r#"<match target="scan">
+                    <test name="family"><string>IBM Plex Mono</string></test>
+                    <edit name="family" mode="assign_replace"><string>  Collided Family</string></edit>
+                </match>
+                <match target="scan">
+                    <test name="family"><string>Inter</string></test>
+                    <edit name="family" mode="assign_replace"><string>Collided Family  </string></edit>
+                </match>"#,
+            );
+        }
+
+        // Confirm the fixture created two distinct raw fontconfig families that collide on trim.
+        let mut raw_system = fontconfig::system();
+        let raw_ids: Vec<_> = raw_system.family_ids().collect();
+        let mut raw_names: Vec<String> = raw_ids
+            .into_iter()
+            .filter_map(|id| raw_system.family_name(id).map(str::to_owned))
+            .collect();
+        raw_names.sort();
+        assert_eq!(
+            raw_names,
+            ["  Collided Family", "Collided Family  "],
+            "fixture must produce two distinct raw families before trimming"
+        );
+
+        // On launch before the full catalog is read, both matching IDs resolve and merge.
+        let launched = fonts::launch("collided family", &[]);
+        assert_eq!(launched.terminal, Some("Collided Family"));
+        assert_eq!(
+            (launched.stand_in, launched.weights),
+            (None, &[400, 600][..])
+        );
+        assert!(
+            !fontconfig::listed_yet() && !fonts::catalog_read_yet(),
+            "launch must not read the full catalog"
+        );
+
+        // Full list merges mono (true | false = true) and weights ([400, 600]), matching Rune.
+        let listed = fontconfig::list(&mut fontconfig::system());
+        let expected = vec![fontconfig::Listed {
+            name: "Collided Family".to_owned(),
+            mono: true,
+            weights: vec![400, 600],
+        }];
+        assert_eq!(listed, expected);
+        let runes: Vec<fontconfig::Listed> = rune::text::installed_families()
+            .iter()
+            .map(|family| fontconfig::Listed {
+                name: family.name().to_owned(),
+                mono: family.monospace(),
+                weights: family.weights().to_vec(),
+            })
+            .collect();
+        assert_eq!(listed, runes);
+
+        // The pickers' list and post-list lookups preserve the merged entry.
+        let installed_list: Vec<(&str, bool)> = installed().collect();
+        assert_eq!(installed_list, [("Collided Family", true)]);
+        assert!(fontconfig::listed_yet());
+        assert_eq!(
+            resolve("COLLIDED FAMILY"),
+            Some(("Collided Family", "Collided Family"))
+        );
+        assert_eq!(weights("COLLIDED FAMILY"), &[400, 600]);
+    }
+
+    /// What #524 measured, on this machine's fonts, each in a process of its own: reading
+    /// every installed family as Rune lists them, which a launch waited for; reading them
+    /// as the pickers' thread does now; and the launch itself, asking for its families by
+    /// name. `REX_524_FAMILY` names the terminal family (DejaVu Sans Mono).
+    #[test]
+    #[ignore = "measures this machine's fonts; run alone with --ignored --nocapture"]
+    #[cfg(target_os = "linux")]
+    fn a_launch_by_name_is_measured_against_reading_every_installed_family() {
+        use crate::app::fonts;
+
+        const CHILD: &str = "REX_TEST_LAUNCH_LATENCY_CHILD";
+        const TEST: &str = "app::platform::fonts::tests::a_launch_by_name_is_measured_against_reading_every_installed_family";
+        let family = std::env::var("REX_524_FAMILY").unwrap_or("DejaVu Sans Mono".into());
+        if let Some(way) = std::env::var_os(CHILD) {
+            let started = std::time::Instant::now();
+            let read = match way.to_str() {
+                Some("rune's list") => rune::text::installed_families().len(),
+                Some("the pickers' list") => fonts::read_installed().len(),
+                _ => 0,
+            };
+            let launched = fonts::launch(&family, &[]);
+            let ms = started.elapsed().as_secs_f64() * 1000.;
+            println!(
+                "launch {ms:.1} ms | {:?} {:?} {:?} | families read: {read}",
+                launched.terminal, launched.weights, launched.families.1
+            );
+            return;
+        }
+        println!("terminal family {family:?}, three launches each way");
+        let mut found = Vec::new();
+        for way in ["rune's list", "the pickers' list", "by name"] {
+            let mut fastest = f64::INFINITY;
+            for _ in 0..3 {
+                let printed = fresh::rerun(TEST, (CHILD, way), &[]);
+                let line = printed.lines().find(|line| line.starts_with("launch "));
+                let (ms, rest) = line.unwrap()["launch ".len()..]
+                    .split_once(" ms | ")
+                    .unwrap();
+                let (launched, read) = rest.split_once(" | ").unwrap();
+                println!("{way:>17}: {ms:>8} ms, {read}");
+                fastest = fastest.min(ms.parse().unwrap());
+                found.push(launched.to_owned());
+            }
+            println!("{way:>17}: fastest {fastest:.1} ms");
+        }
+        println!("found: {}", found[0]);
+        assert!(found.iter().all(|f| *f == found[0]), "{found:#?}");
     }
 
     #[test]
