@@ -354,6 +354,10 @@ async fn managed_forward_rejects_early_exit_retries_bind_and_reaps_on_host_exit(
     }
 }
 
+/// A host whose `ssh` is `ssh_program`. A test whose fake `ssh` opens the control forward
+/// passes the path of a [`crate::ssh::tunnel_fixture::TunnelDir`] as `tunnel_dir`: the
+/// forward's socket goes under it, and a folder inside the test's own would make that path
+/// too long for a Unix socket under a `TMPDIR` of 60 bytes (#413).
 pub(super) fn spawn_with_fake_ssh(
     endpoint: &str,
     ssh_program: PathBuf,
@@ -499,7 +503,8 @@ printf 'sock /run/rex/server.sock\n'
     );
 
     // Start with the wrong agent: first attempt fails with AuthFailed and enters 2s backoff.
-    let tunnel_dir = dir.path().join("tunnels");
+    let tunnels = crate::ssh::tunnel_fixture::TunnelDir::new();
+    let tunnel_dir = tunnels.path().to_path_buf();
     let host = spawn_with_fake_ssh(
         "ssh://tester@auth-test-box",
         fake_ssh.clone(),
@@ -699,11 +704,12 @@ case "$last" in
 esac
 "#,
     );
+    let tunnels = crate::ssh::tunnel_fixture::TunnelDir::new();
     let host = spawn_with_fake_ssh(
         "ssh://gateway",
         ssh,
         None,
-        dir.path().join("tunnels"),
+        tunnels.path().to_path_buf(),
         AutoRetry::On,
     );
     // Accept the control socket but never answer the client's hello.
