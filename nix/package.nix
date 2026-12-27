@@ -7,6 +7,7 @@
   pkgs,
   pkg-config,
   fontconfig,
+  icu,
   libxkbcommon,
   wayland,
   libGL,
@@ -43,6 +44,7 @@ let
   '';
   runtimeLibraries = [
     fontconfig
+    icu
     libxkbcommon
     wayland
     libGL

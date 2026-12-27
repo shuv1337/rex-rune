@@ -49,8 +49,8 @@ the others. `resvg` and `usvg` now come from Rune as `rune-resvg` and
 `rune-usvg` ([#7240](https://github.com/anomalyco/rune/pull/7240)), and
 `rune-text` asks a system `libicuuc.so` for complex-script word and line
 breaks on Linux, falling back to rule-based breaks where there is none
-([#7165](https://github.com/anomalyco/rune/pull/7165)). The Nix wrapper
-does not add ICU.
+([#7165](https://github.com/anomalyco/rune/pull/7165)). The Nix package
+includes `icu` in its `DT_RUNPATH` (`runtimeLibraries` in `nix/package.nix`).
 
 Since [#6053](https://github.com/anomalyco/rune/pull/6053), `rune-media` is
 optional. Rex drops `ogg-audio`, which previously pulled in `macos-media`
