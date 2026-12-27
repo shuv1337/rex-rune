@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- **The active tab's border stays opaque under Background opacity ([#411](https://github.com/shuv1337/rex-rune/issues/411), [#515](https://github.com/shuv1337/rex-rune/pull/515)).** With **Background opacity** below 100%, themes without a strong border colour of their own, such as Midnight and the Catppuccin themes, drew the active tab's border partly see-through. The border is now the same opaque colour it shows at 100%, in the toolbar and in a workspace slot, and only the tab's fill takes the window's opacity.
+
 ## 0.24.0 - 2026-12-25
 
 Rex Rune 0.24.0 displays terminal-based plugins such as Rex's file browser and viewer in ordinary panes on API 64 servers. You can reorder hosts, pause automatic SSH retries, choose where new tabs start, wrap tab navigation within a session and choose whether programs can read the clipboard over OSC 52. It also adds Shift+middle-click paste and Git branch symbols, keeps window state out of `workspace.json`, verifies SSH forwards on Linux and macOS without probing the remote service, speeds up tab switches on discrete GPUs, adds window shadows on GNOME Wayland and fixes app icons on KDE Plasma.
