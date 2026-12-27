@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **Font smoothing setting with hinted text ([#513](https://github.com/shuv1337/rex-rune/issues/513)).** Settings → Interface → Appearance adds **Font smoothing** (`interface.font_smoothing`), with **Default** and **Hinted**. Hinted fits letters to whole pixels, which keeps the stems of fonts drawn with hinting in mind, such as Input, sharp at fractional display scales like 150%. It applies to the chrome and every terminal, and a change is drawn at once in the open window with no restart; the terminal grid and what a server is told do not change. The choice is saved on this computer, omitted from `workspace.json` at the default, and an unknown value reads as Default. This replaces launching with `rex-rune -- --font-smoothing hinted`, which also stopped that window from taking `rex://` session links. Rune's flag still wins at launch until Font smoothing is chosen in Settings. See the [configuration guide](docs/configuration.md#interface). Thanks to Aron Griffis ([@agriffis](https://github.com/agriffis)) for the request.
+
 ## 0.24.0 - 2026-12-25
 
 Rex Rune 0.24.0 displays terminal-based plugins such as Rex's file browser and viewer in ordinary panes on API 64 servers. You can reorder hosts, pause automatic SSH retries, choose where new tabs start, wrap tab navigation within a session and choose whether programs can read the clipboard over OSC 52. It also adds Shift+middle-click paste and Git branch symbols, keeps window state out of `workspace.json`, verifies SSH forwards on Linux and macOS without probing the remote service, speeds up tab switches on discrete GPUs, adds window shadows on GNOME Wayland and fixes app icons on KDE Plasma.
