@@ -28,6 +28,7 @@ mod focus_history;
 mod font_page;
 mod font_picker;
 mod font_size;
+mod font_smoothing;
 mod fonts;
 mod help;
 mod home;
@@ -210,11 +211,11 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
             .pt(toolbar_reveal::row_height(s))
             .child(body),
     );
-    let bar = |s: &Workspace| {
+    let bar = |s: &Workspace, cx: &Cx<Workspace>| {
         if s.unified_title {
-            title_row::title_row(s)
+            title_row::title_row(s, cx)
         } else {
-            toolbar::toolbar(s)
+            toolbar::toolbar(s, cx)
         }
     };
     if toolbar_reveal::shows_title_strip(s)
@@ -223,8 +224,8 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
         root = root.child(title_row::title_strip(s).absolute(0., 0.));
     }
     root = match toolbar_reveal::placement(s) {
-        toolbar_reveal::Placement::Row => root.child(bar(s).absolute(0., 0.)),
-        toolbar_reveal::Placement::Floating => root.child(toolbar_reveal::floating(s, bar(s))),
+        toolbar_reveal::Placement::Row => root.child(bar(s, cx).absolute(0., 0.)),
+        toolbar_reveal::Placement::Floating => root.child(toolbar_reveal::floating(s, bar(s, cx))),
         // The title strip draws them.
         toolbar_reveal::Placement::None if toolbar_reveal::shows_title_strip(s) => root,
         toolbar_reveal::Placement::None => {
@@ -620,6 +621,8 @@ pub fn run(
     }
     Workspace::clean_up_download_leftovers();
     let rune_args = std::mem::take(&mut options.rune);
+    let smoothing = settings.interface.font_smoothing;
+    let smoothing_flag = font_smoothing::flagged(&rune_args);
     let app = rune::App::new(AppSpec {
         min_size: Some((640., 480.)),
         fonts: fonts.files,
@@ -672,7 +675,7 @@ pub fn run(
         restart_request.clone(),
         restart,
     );
-    let mut app = app
+    let app = app
         .init(move || {
             let mut workspace = Workspace::new(options, settings, path, handle, terminal);
             workspace.fonts.drawn_in(&fonts);
@@ -680,6 +683,7 @@ pub fn run(
             workspace.sounds = sounds;
             workspace.notify_coord = coord;
             workspace.links.registration = links;
+            workspace.launch_font_smoothing = smoothing_flag;
             workspace.sync_presence();
             workspace.font_catalog();
             workspace.check_compositing();
@@ -708,6 +712,8 @@ pub fn run(
         )
         .on_ime(input::on_ime)
         .srgb_blend(true);
+    // The saved Font smoothing; Rune's `--font-smoothing` among `rune_args` replaces it.
+    let mut app = font_smoothing::at_launch(app, smoothing);
     if let Some(titlebar) = platform::chrome::TITLEBAR {
         app = app.titlebar(titlebar);
     }

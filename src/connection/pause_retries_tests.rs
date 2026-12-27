@@ -11,6 +11,8 @@ const LIMIT: Duration = Duration::from_secs(8);
 struct Fixture {
     dir: tempfile::TempDir,
     host: HostConnection,
+    /// Where the forward's socket goes: short enough for one under a long `TMPDIR`.
+    _tunnels: crate::ssh::tunnel_fixture::TunnelDir,
 }
 
 impl Fixture {
@@ -34,14 +36,19 @@ if [ -z "$forward" ]; then echo lookup >> '{}'; fi
                 lookups.display()
             ),
         );
+        let tunnels = crate::ssh::tunnel_fixture::TunnelDir::new();
         let host = spawn_with_fake_ssh(
             "ssh://tester@touch-key",
             ssh,
             None,
-            dir.path().join("tunnels"),
+            tunnels.path().to_path_buf(),
             auto_retry,
         );
-        Self { dir, host }
+        Self {
+            dir,
+            host,
+            _tunnels: tunnels,
+        }
     }
 
     /// One attempt stops at its first failed lookup, so this counts attempts.
