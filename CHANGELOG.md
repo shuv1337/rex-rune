@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- **Tab scroll arrows no longer flicker when the tabs nearly fit ([#374](https://github.com/shuv1337/rex-rune/issues/374)).** When the toolbar's tabs were a few points wider than their room (five short tabs in a 900 pt window, for example), showing the scroll arrows made the tabs fit and hiding them made the tabs overflow again, so the arrows flipped on and off and could end up hidden over tabs that did not fit. The arrows now take their room from the tab strip alone, so they appear exactly while the tabs do not fit, and the session chip no longer shifts when they do. The selected tab also stays in view when it moves after the Activity chip alone has resized the strip.
+
 ## 0.24.0 - 2026-12-25
 
 Rex Rune 0.24.0 displays terminal-based plugins such as Rex's file browser and viewer in ordinary panes on API 64 servers. You can reorder hosts, pause automatic SSH retries, choose where new tabs start, wrap tab navigation within a session and choose whether programs can read the clipboard over OSC 52. It also adds Shift+middle-click paste and Git branch symbols, keeps window state out of `workspace.json`, verifies SSH forwards on Linux and macOS without probing the remote service, speeds up tab switches on discrete GPUs, adds window shadows on GNOME Wayland and fixes app icons on KDE Plasma.
