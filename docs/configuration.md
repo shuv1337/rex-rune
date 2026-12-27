@@ -729,6 +729,9 @@ blue and can differ from the desktop's own accent.
 A new install (no settings file yet) on such a desktop starts with the desktop theme
 in the manual, light and dark slots and with **Follow chrome** for terminals, so its
 colours are declared to servers as they are after choosing a palette in the picker.
+None of that is a choice, so it creates no settings file, and neither does a server
+taking the colours: the first thing you change in Settings saves it all, with the note
+that a theme was declared, which is what lets **Follow server** reset terminals later.
 Settings that already exist are never changed; choose the theme under **Desktop** to
 follow it. On another computer, or once the file is gone, a saved `desktop:<name>`
 draws Midnight and stays saved.

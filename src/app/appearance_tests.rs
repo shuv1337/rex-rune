@@ -751,3 +751,131 @@ fn a_new_install_starts_with_the_desktops_theme_and_existing_settings_keep_their
     start_with_desktop_theme(&mut existing, &dirs);
     assert_eq!(themes(&existing), defaults);
 }
+
+/// A new install's window: no settings file, a desktop that keeps its theme in a file in the
+/// window's own folder, and the launch's host captured.
+fn new_install_on_a_desktop() -> (Workspace, usize, flume::Receiver<HostCommand>) {
+    let scratch = crate::app::scratch::Folder::new("new-install");
+    let path = scratch.join("workspace.json");
+    let file = scratch.join("ghostty.conf");
+    fs::write(&file, DESKTOP_DARK).unwrap();
+    let dirs = || ThemeDirs {
+        user: None,
+        system: vec![],
+        desktop: vec![("Omarchy", file.clone())],
+    };
+    let mut settings = Settings::load(&path).unwrap();
+    assert!(settings.fresh_install);
+    crate::app::appearance::start_with_desktop_theme(&mut settings, &dirs());
+    let endpoint = "unix:///nonexistent/rex-test.sock";
+    let options = Options::parse_from(["rex-rune", "--endpoint", endpoint]);
+    let handle = rune::App::new(AppSpec::new("Rex", (1024., 700.), placeholder, view)).handle();
+    let mut ws = Workspace::new(options, settings, path, handle, None);
+    ws.test_folder = Some(scratch);
+    ws.window_focused = true;
+    // A test's window is built with no desktop listed; the app's has read the file by now.
+    ws.theme_dirs = dirs();
+    ws.chrome.library = rex_rune::chrome_theme::ThemeLibrary::scan(
+        &themes_dir_for(&ws.settings_path),
+        &ws.theme_dirs,
+    );
+    let index = ws.active;
+    let host = capture_host(&mut ws, index);
+    (ws, index, host)
+}
+
+/// The launch declares the desktop theme's terminal colours, and the server takes them, as
+/// the host worker reports once `set_theme` is answered.
+fn launch_and_let_the_server_take_the_theme(
+    ws: Workspace,
+    index: usize,
+    host: &flume::Receiver<HostCommand>,
+) -> Runtime<Workspace> {
+    let mut rt = polled_runtime_at(ws, (640., 480.));
+    rt.set_system_dark(true);
+    rt.frame(1. / 60.);
+    assert_eq!(rt.state.chrome.palette.ground, 0x0c1119);
+    assert_eq!(
+        theme_messages(host),
+        [json!({"background":"#0c1119","foreground":"#e6ebf2","palette":["4=#60a5fa"]})],
+        "Follow chrome declares the desktop theme's terminal colours"
+    );
+    assert!(!rt.state.settings.terminal_theme_declared);
+    let model = rt.state.hosts[index].connection.model.clone();
+    model.lock().unwrap().theme_declared = true;
+    rt.update(move |s, tx| s.sync(index, tx));
+    for _ in 0..3 {
+        rt.frame(1.1);
+    }
+    rt
+}
+
+#[test]
+fn a_server_that_takes_a_new_installs_theme_does_not_create_the_settings_file() {
+    let on_disk = |path: &std::path::Path| -> Value {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    };
+    let reset = || json!({});
+
+    let (ws, index, host) = new_install_on_a_desktop();
+    let mut rt = launch_and_let_the_server_take_the_theme(ws, index, &host);
+    assert!(
+        rt.state.settings.terminal_theme_declared,
+        "this window remembers the declaration"
+    );
+    assert!(
+        !rt.state.settings_path.exists(),
+        "a launch that connected chose nothing, and writes no settings file"
+    );
+    assert!(theme_messages(&host).is_empty(), "declared once");
+    // Neither does a new tab, whose layout carries the theme.
+    rt.update(move |s, _| {
+        s.new_terminal(index);
+    });
+    assert!(!rt.state.settings_path.exists());
+
+    // The first thing a person chooses is saved, and the declaration with it.
+    rt.update(|s, _| {
+        s.settings.interface.tab_numbers = true;
+        assert!(s.save());
+    });
+    let saved = on_disk(&rt.state.settings_path);
+    assert_eq!(saved["terminal_theme_declared"], true);
+    assert_eq!(saved["terminal_theme"], "follow_chrome");
+    assert_eq!(saved["chrome_theme"], "desktop:Omarchy");
+    // So Follow server resets what was declared, now and on every later launch.
+    rt.update(|s, _| s.apply_theme(TerminalThemeChoice::FollowServer).unwrap());
+    assert_eq!(theme_messages(&host), [reset()]);
+    assert_eq!(
+        relaunch(&rt.state).declared_theme(),
+        Some(rexrs::api::terminal::SetTheme::new())
+    );
+    drop(rt);
+
+    // Choosing a terminal theme is itself such a choice: Follow server straight after the
+    // launch is saved with the declaration, and resets at once.
+    let (ws, index, host) = new_install_on_a_desktop();
+    let mut rt = launch_and_let_the_server_take_the_theme(ws, index, &host);
+    assert!(!rt.state.settings_path.exists());
+    rt.update(|s, _| s.apply_theme(TerminalThemeChoice::FollowServer).unwrap());
+    let saved = on_disk(&rt.state.settings_path);
+    assert_eq!(saved["terminal_theme_declared"], true);
+    assert_eq!(saved["terminal_theme"], "follow_server");
+    assert_eq!(saved["terminal_theme_chosen"], true);
+    assert_eq!(theme_messages(&host), [reset()]);
+    let again = relaunch(&rt.state);
+    assert_eq!(
+        again.declared_theme(),
+        Some(rexrs::api::terminal::SetTheme::new())
+    );
+    drop(rt);
+
+    // Once a settings file is there, the first declaration is saved at once, as it was.
+    let (ws, index, host) = new_install_on_a_desktop();
+    fs::write(&ws.settings_path, "{}").unwrap();
+    let rt = launch_and_let_the_server_take_the_theme(ws, index, &host);
+    assert_eq!(
+        on_disk(&rt.state.settings_path)["terminal_theme_declared"],
+        true
+    );
+}
