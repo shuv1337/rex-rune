@@ -3,7 +3,7 @@ use super::*;
 use crate::app::{
     appearance::{ChromeSlot, TerminalSlot},
     panel::SettingsSection,
-    platform::appearance::Desktop,
+    platform::appearance::{Answer, Desktop, answer},
     scratch::Folder,
     settings_nav::Page,
     theme::palette,
@@ -399,7 +399,6 @@ fn launch_on_a_slow_desktop(
     ws: &Workspace,
     themes: &Folder,
 ) -> (Runtime<Workspace>, flume::Receiver<HostCommand>) {
-    crate::app::platform::appearance::answer(Desktop::Unread);
     let (mut again, rx) = launch_again(ws, themes);
     again.chrome.desktop_answers = true;
     let mut rt = polled_runtime_at(again, (640., 480.));
@@ -409,10 +408,13 @@ fn launch_on_a_slow_desktop(
     (rt, rx)
 }
 
-/// The desktop answers, and Rune redraws with what it said.
-fn answers(rt: &mut Runtime<Workspace>, desktop: Desktop, dark: bool) {
-    crate::app::platform::appearance::answer(desktop);
-    system(rt, dark);
+/// The desktop answers and the window is polled before Rune has redrawn, as an idle window
+/// is: what Rune says about light or dark is still the dark it drew with. The answer lasts
+/// as long as what is returned.
+fn answers(rt: &mut Runtime<Workspace>, desktop: Desktop) -> Answer {
+    let answered = answer(desktop);
+    rt.frame(1. / 60.);
+    answered
 }
 
 #[test]
@@ -425,53 +427,71 @@ fn a_slow_desktop_is_declared_nothing_until_it_answers() {
     ws.save();
 
     // A light desktop whose portal is slow: no dark theme first, and no reset either.
-    let (mut rt, rx) = launch_on_a_slow_desktop(&ws, &themes);
-    assert!(told(&rx).is_empty(), "Rune's dark is not the desktop's");
-    assert_eq!(rt.state.term_theme, None);
-    assert_eq!(
-        rt.state.declared_theme(),
-        None,
-        "a host that connects meanwhile is declared nothing"
-    );
-    answers(&mut rt, Desktop::Light, false);
-    assert_eq!(backgrounds(&rx), [DAY], "the light theme, told once");
-    assert_eq!(rt.state.current_terminal_slot(), TerminalSlot::Light);
-    frames(&mut rt);
-    assert!(told(&rx).is_empty());
-    // From then on the system is followed as it always was.
-    system(&mut rt, true);
-    assert_eq!(backgrounds(&rx), [NIGHT]);
-    drop(rt);
+    {
+        let (mut rt, rx) = launch_on_a_slow_desktop(&ws, &themes);
+        assert!(told(&rx).is_empty(), "Rune's dark is not the desktop's");
+        assert_eq!(rt.state.term_theme, None);
+        assert_eq!(
+            rt.state.declared_theme(),
+            None,
+            "a host that connects meanwhile is declared nothing"
+        );
+        // The answer is heard on a poll that comes before Rune repaints, so Rune still says
+        // dark. The desktop said light, and light is what is declared.
+        let _light = answers(&mut rt, Desktop::Light);
+        assert_eq!(
+            backgrounds(&rx),
+            [DAY],
+            "the light theme, told once, and never the dark one Rune still reports"
+        );
+        assert_eq!(rt.state.current_terminal_slot(), TerminalSlot::Light);
+        frames(&mut rt);
+        assert!(told(&rx).is_empty(), "Rune's stale dark changes nothing");
+        // Rune repaints light: nothing new.
+        system(&mut rt, false);
+        frames(&mut rt);
+        assert!(told(&rx).is_empty());
+        // From then on the desktop is followed as it always was.
+        let _dark = answers(&mut rt, Desktop::Dark);
+        assert_eq!(backgrounds(&rx), [NIGHT]);
+        system(&mut rt, true);
+        assert!(told(&rx).is_empty());
+    }
 
     // A dark desktop answers what Rune drew already, and is still declared its theme.
-    let (mut rt, rx) = launch_on_a_slow_desktop(&ws, &themes);
-    assert!(told(&rx).is_empty());
-    answers(&mut rt, Desktop::Dark, true);
-    assert_eq!(backgrounds(&rx), [NIGHT]);
-    drop(rt);
+    {
+        let (mut rt, rx) = launch_on_a_slow_desktop(&ws, &themes);
+        assert!(told(&rx).is_empty());
+        let _dark = answers(&mut rt, Desktop::Dark);
+        assert_eq!(backgrounds(&rx), [NIGHT]);
+    }
 
     // A desktop with no preference is drawn light, while Rune goes on answering dark.
-    let (mut rt, rx) = launch_on_a_slow_desktop(&ws, &themes);
-    assert!(told(&rx).is_empty());
-    answers(&mut rt, Desktop::Neither, true);
-    assert_eq!(rt.state.current_terminal_slot(), TerminalSlot::Light);
-    assert_eq!(backgrounds(&rx), [DAY]);
-    frames(&mut rt);
-    assert!(told(&rx).is_empty());
-    drop(rt);
+    {
+        let (mut rt, rx) = launch_on_a_slow_desktop(&ws, &themes);
+        assert!(told(&rx).is_empty());
+        let _neither = answers(&mut rt, Desktop::Neither);
+        assert_eq!(rt.state.current_terminal_slot(), TerminalSlot::Light);
+        assert_eq!(backgrounds(&rx), [DAY]);
+        frames(&mut rt);
+        assert!(told(&rx).is_empty());
+    }
 
     // The Follow server reset waits for the answer too: a light desktop whose dark slot
     // follows the server is never reset to the server's colours on the way to its theme.
     ws.settings.dark_terminal_theme = Some(TerminalThemeChoice::FollowServer);
     ws.save();
-    let (mut rt, rx) = launch_on_a_slow_desktop(&ws, &themes);
-    assert!(told(&rx).is_empty());
-    answers(&mut rt, Desktop::Light, false);
-    assert_eq!(backgrounds(&rx), [DAY]);
-    drop(rt);
-    let (mut rt, rx) = launch_on_a_slow_desktop(&ws, &themes);
-    answers(&mut rt, Desktop::Dark, true);
-    assert_eq!(told(&rx), [Some(json!({}))], "Rex's own colours, once");
+    {
+        let (mut rt, rx) = launch_on_a_slow_desktop(&ws, &themes);
+        assert!(told(&rx).is_empty());
+        let _light = answers(&mut rt, Desktop::Light);
+        assert_eq!(backgrounds(&rx), [DAY]);
+    }
+    {
+        let (mut rt, rx) = launch_on_a_slow_desktop(&ws, &themes);
+        let _dark = answers(&mut rt, Desktop::Dark);
+        assert_eq!(told(&rx), [Some(json!({}))], "Rex's own colours, once");
+    }
 }
 
 #[test]
@@ -484,16 +504,23 @@ fn a_chrome_that_follows_a_slow_desktop_declares_its_pair_when_the_desktop_answe
     ws.settings.terminal_theme_chosen = true;
     ws.save();
 
-    let (mut rt, rx) = launch_on_a_slow_desktop(&ws, &themes);
-    assert!(told(&rx).is_empty(), "not the dark chrome's pair first");
-    assert_eq!(rt.state.declared_theme(), None);
-    answers(&mut rt, Desktop::Light, false);
-    let latte = rt.state.chrome_choice(ChromeSlot::Light).1.terminal.clone();
-    assert_eq!(told(&rx), [Some(to_value(latte.args()).unwrap())]);
-    drop(rt);
+    {
+        let (mut rt, rx) = launch_on_a_slow_desktop(&ws, &themes);
+        assert!(told(&rx).is_empty(), "not the dark chrome's pair first");
+        assert_eq!(rt.state.declared_theme(), None);
+        // Heard before Rune repaints, while it still says dark.
+        let _light = answers(&mut rt, Desktop::Light);
+        assert_eq!(rt.state.current_chrome_slot(), ChromeSlot::Light);
+        assert!(!palette().dark, "the chrome goes light with the answer");
+        let latte = rt.state.chrome_choice(ChromeSlot::Light).1.terminal.clone();
+        assert_eq!(told(&rx), [Some(to_value(latte.args()).unwrap())]);
+        system(&mut rt, false);
+        frames(&mut rt);
+        assert!(told(&rx).is_empty());
+    }
 
     let (mut rt, rx) = launch_on_a_slow_desktop(&ws, &themes);
-    answers(&mut rt, Desktop::Dark, true);
+    let _dark = answers(&mut rt, Desktop::Dark);
     assert_eq!(backgrounds(&rx), ["#0c1119"], "S2Code Dark's pair");
 }
 

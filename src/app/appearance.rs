@@ -206,6 +206,20 @@ pub fn start_with_desktop_theme(settings: &mut Settings, dirs: &ThemeDirs) {
     }
 }
 
+/// Whether the system is dark, where that is known. A desktop that answered is taken at
+/// its word: dark, or light, which is also how one with no preference is drawn. Rune's own
+/// reading stands in only until then, and where no desktop is asked. It is the same answer
+/// a frame later: Rune takes it in when it paints, and polls an idle window before that, so
+/// on the poll that brings a light desktop's first answer Rune still says the dark it drew
+/// with, and that must not be declared.
+fn system_is_dark(desktop: Desktop, tx: &Tx) -> Option<bool> {
+    match desktop {
+        Desktop::Dark => Some(true),
+        Desktop::Light | Desktop::Neither => Some(false),
+        Desktop::Unread => tx.system_dark(),
+    }
+}
+
 fn active_slot(settings: &Settings, system_dark: bool) -> ChromeSlot {
     if !settings.match_system_appearance {
         ChromeSlot::Manual
@@ -255,14 +269,9 @@ impl Workspace {
             Desktop::Unread => self.chrome.desktop,
             answered => answered,
         };
-        let dark = if desktop == Desktop::Neither {
-            Some(false)
-        } else {
-            tx.system_dark()
-        };
         // The desktop's answer is taken in with the appearance it goes with, never ahead of
         // it: a frame that cannot say leaves both for the next.
-        let Some(dark) = dark else {
+        let Some(dark) = system_is_dark(desktop, tx) else {
             return false;
         };
         let desktop_changed = desktop != self.chrome.desktop;
@@ -328,9 +337,7 @@ impl Workspace {
     /// following it. Returns whether the terminal theme was still waiting to hear it.
     fn read_system_appearance(&mut self, tx: &Tx) -> bool {
         let waited = self.chrome.terminal_waits_for_system(&self.settings);
-        if self.chrome.desktop == Desktop::Neither {
-            self.chrome.system_dark = Some(false);
-        } else if let Some(dark) = tx.system_dark() {
+        if let Some(dark) = system_is_dark(self.chrome.desktop, tx) {
             self.chrome.system_dark = Some(dark);
         }
         waited

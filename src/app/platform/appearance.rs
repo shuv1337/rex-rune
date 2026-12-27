@@ -105,10 +105,25 @@ thread_local! {
     static ANSWER: std::cell::Cell<Desktop> = const { std::cell::Cell::new(Desktop::Unread) };
 }
 
-/// For a test: the desktop answers, as its windows on this thread hear on their next frame.
+/// For a test: the desktop answers, as its windows on this thread hear on their next frame,
+/// for as long as what is returned is held. Dropping it leaves the desktop unread again, so
+/// one test's answer never reaches the next test run on the same thread.
 #[cfg(test)]
-pub fn answer(desktop: Desktop) {
+pub fn answer(desktop: Desktop) -> Answer {
     ANSWER.set(desktop);
+    Answer(())
+}
+
+/// A test's answer for the desktop (see [`answer`]).
+#[cfg(test)]
+#[must_use = "the desktop is unread again once this is dropped"]
+pub struct Answer(());
+
+#[cfg(test)]
+impl Drop for Answer {
+    fn drop(&mut self) {
+        ANSWER.set(Desktop::Unread);
+    }
 }
 
 /// Whether [`current`] will ever be anything but [`Desktop::Unread`]: only on Linux, where
@@ -132,7 +147,13 @@ mod tests {
         assert_eq!(Desktop::default(), Desktop::Unread);
         assert_eq!(current(), Desktop::Unread, "tests never read the desktop");
         assert!(!answers(), "and no test window waits for it unasked");
-        answer(Desktop::Light);
+        let light = answer(Desktop::Light);
         assert_eq!(current(), Desktop::Light, "until a test answers for it");
+        drop(light);
+        assert_eq!(
+            current(),
+            Desktop::Unread,
+            "and only for as long as it does"
+        );
     }
 }
