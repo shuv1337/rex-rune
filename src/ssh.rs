@@ -1521,7 +1521,9 @@ exec sh -c 'cat() {{ held=$(command cat); printf "%s" "$held"; }}; eval "$1"' lo
         let sixty = tunnel_fixture::folder_of_length(60);
         let base = sixty
             .as_ref()
-            .map_or_else(std::env::temp_dir, |folder| folder.path().to_path_buf());
+            .map_or_else(tunnel_fixture::temp_base, |folder| {
+                folder.path().to_path_buf()
+            });
         let dir = tempfile::tempdir_in(&base).unwrap();
         let server = dir.path().join("server.sock");
         let _listener = tokio::net::UnixListener::bind(&server).unwrap();

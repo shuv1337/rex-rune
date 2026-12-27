@@ -64,7 +64,9 @@ The path of a Unix socket is kept in `sockaddr_un.sun_path`, which has a fixed s
 bytes on Linux and 104 bytes on macOS and the BSDs, the terminating NUL included. A path may
 therefore be 107 bytes on Linux and 103 on macOS. The whole path counts as it is given to
 `bind` or `connect`, the run's `TMPDIR` in front of it included, and a link to a socket has
-to fit just as the socket does. A longer path is refused before the system looks at it (Rust
+to fit just as the socket does. A relative `TMPDIR` (`.`, say) counts as the absolute path it
+names from the working directory, because that is where `tempfile` makes a fixture's folder;
+`TunnelDir` resolves it the same way before it measures or makes anything. A longer path is refused before the system looks at it (Rust
 says `path must be shorter than SUN_LEN`), so a client that waits for such a socket to
 answer never sees it, however long it waits.
 
@@ -136,7 +138,8 @@ the folder is still their own exclusive one.
   removes it while its sibling stays. A 60-byte temporary directory leaves room for a
   forward, the longest one that does is accepted, and one byte more is refused before
   anything is made, in words that name `sun_path`, both lengths and the longest `TMPDIR`
-  that works. `a_forward_opens_under_a_sixty_byte_temporary_directory` opens a real forward
+  that works. A relative base is measured at the absolute path it names from the working
+  directory, so a short relative name that is too long from there is refused as too long. `a_forward_opens_under_a_sixty_byte_temporary_directory` opens a real forward
   through a fake `ssh` with everything under a folder whose path is 60 bytes.
 - A relaunched window leaves the first window's file alone, and the window that made the folder
   removes it when it drops.
