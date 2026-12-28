@@ -282,6 +282,36 @@ fn multi_key_paste_override_stays_in_the_focused_find_field() {
 }
 
 #[test]
+fn paste_override_does_not_shadow_commands_ctrl_enter() {
+    let (mut ws, _host) = tabbed_workspace("split");
+    overrides(
+        &mut ws,
+        json!([{"keys":"ctrl+enter","action":"pane.paste"}]),
+    );
+    let mut rt = runtime(ws);
+    rt.update(|s, tx| {
+        actions::run(s, "client.palette.toggle", &serde_json::Value::Null, tx);
+        let selected = s
+            .entries()
+            .iter()
+            .position(|entry| entry.label == "Split down")
+            .expect("Split down in Commands");
+        s.panel.as_mut().unwrap().selected = selected;
+    });
+    rt.frame(1. / 60.);
+    rt.key(ctrl(Key::Enter));
+    rt.frame(1. / 60.);
+    assert!(matches!(
+        rt.state.panel.as_ref().map(|p| &p.kind),
+        Some(PanelKind::Settings)
+    ));
+    assert_eq!(
+        rt.state.recorder.as_ref().map(|r| r.row.as_str()),
+        Some("pane.split:down")
+    );
+}
+
+#[test]
 fn prompt_shortcuts_consume_presses_repeats_and_releases_but_are_removable() {
     let (mut ws, rx) = tabbed_workspace("single");
     let (sender, sent) = flume::unbounded();
