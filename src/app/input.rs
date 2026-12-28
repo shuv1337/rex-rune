@@ -199,6 +199,11 @@ fn dispatch(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, global_only: bool) ->
                     s.bindings
                         .consumed
                         .insert(identity, suppress_repeat || !spec.repeats());
+                    // A paste shortcut the text editor passed on still belongs to the find field.
+                    if spec.name == "pane.paste" && searching && tx.text_focused() {
+                        tx.request_paste();
+                        return true;
+                    }
                     actions::run(
                         s,
                         &binding.action,

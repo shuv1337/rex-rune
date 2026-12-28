@@ -140,6 +140,50 @@ fn terminal_paste_shortcuts_follow_platform_defaults_and_overrides() {
 }
 
 #[test]
+fn paste_shortcuts_follow_keyboard_focus_while_the_find_bar_is_open() {
+    let (mut ws, host) = tabbed_workspace("single");
+    overrides(
+        &mut ws,
+        json!([{"keys":"ctrl+shift+j","action":"pane.paste"}]),
+    );
+    let (sender, sent) = flume::unbounded();
+    super::pane_verb_tests::framed_terminal(&mut ws, "block:a", &sender, b"ssh");
+    let mut rt = runtime(ws);
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+
+    ctrl_shift(&mut rt, 'f');
+    for (key, text, query) in [('v', "ss", "ss"), ('j', "h", "ssh")] {
+        clipboard.set_text(text);
+        ctrl_shift(&mut rt, key);
+        assert!(pty_input(&sent).is_empty(), "paste reached the program");
+        let field = rt.state.active_terminal().unwrap().search.as_ref().unwrap();
+        assert!(field.focused);
+        assert_eq!(field.text, query);
+    }
+    assert!(rt.state.last_terminal_input.is_none());
+
+    let image = rune::ClipboardImage::from_rgba(1, 1, &[255; 4]).unwrap();
+    clipboard.set_content(rune::ClipboardContent::new("").with_image(image));
+    ctrl_shift(&mut rt, 'v');
+    assert!(
+        !host
+            .try_iter()
+            .any(|c| matches!(c, HostCommand::Upload { .. }))
+    );
+
+    // Clicking the grid leaves the bar open but returns the keyboard to the program.
+    click(&mut rt, "grid:block:a");
+    assert!(has(&rt, "search:block:a"));
+    clipboard.set_text("pwd");
+    ctrl_shift(&mut rt, 'v');
+    assert!(matches!(
+        pty_input(&sent).as_slice(),
+        [HostCommand::Terminal { command: Command::Paste(text), .. }] if text == "pwd"
+    ));
+}
+
+#[test]
 fn prompt_shortcuts_consume_presses_repeats_and_releases_but_are_removable() {
     let (mut ws, rx) = tabbed_workspace("single");
     let (sender, sent) = flume::unbounded();
