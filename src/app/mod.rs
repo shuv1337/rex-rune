@@ -13,6 +13,7 @@ mod commands;
 mod compatibility;
 mod copy_mode;
 mod cursor_blink;
+mod cursor_glide;
 mod dialogs;
 mod directory;
 mod discover;
@@ -152,7 +153,7 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
     let insets = cx.chrome_insets();
     s.window_state
         .set(window_controls::WindowState::of(cx, maximized));
-    // Only the desktop preference suppresses cursor blinking. Animation style is for chrome.
+    // Only the desktop preference suppresses cursor blinking and gliding. Animation style is for chrome.
     let reduced = cx.system_reduced_motion();
     s.cursor_blink.reduced_motion.set(reduced);
     let animation = s.settings.interface.animation;
@@ -544,6 +545,8 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
             }
         }
     }
+    // Last, so the glide follows the focus, frame and local-echo changes this poll made.
+    changed |= s.poll_cursor_glide(clock, tx);
     changed
 }
 

@@ -1805,6 +1805,7 @@ fn terminal_controls_are_indexed_and_reachable_at_minimum_size() {
             ("cursor style", "Cursor style", "cursor-style"),
             ("force style", "Force style", "cursor-force"),
             ("blink", "Blink speed", "cursor-blink"),
+            ("smooth", "Smooth movement", "cursor-glide"),
             (
                 "copy on selection",
                 "Copy on selection",

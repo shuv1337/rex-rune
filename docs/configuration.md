@@ -863,7 +863,13 @@ moves and when its row changes. A program that asks for a steady cursor
 mode's cursor and hidden cursors never blink, and nothing blinks in an unfocused
 or covered window or while the system asks for reduced motion. Rex saves `terminal.cursor_blink`
 (`slow`, `normal`, `fast` or `custom`) only when it is not Off, and
-`terminal.cursor_blink_ms` only when it is not 1200. **Scroll speed** (Settings → Terminal → Scrolling,
+`terminal.cursor_blink_ms` only when it is not 1200. **Smooth movement**
+(`terminal.cursor_glide`, off by default and saved only when on) makes the cursor of
+the pane with the keyboard glide to its new cell. Text appears in place at once, and
+typing goes to the new cell from the first frame. The cursor lands without a glide when
+another pane takes the keyboard, a program switches between the main and alternate
+screen, or the pane or font changes size, and always while the system asks for reduced
+motion. It does not depend on **Animation style**. **Scroll speed** (Settings → Terminal → Scrolling,
 `terminal.scroll_multiplier`, default 1 and omitted at the default) scales terminal
 mouse-wheel and touchpad scrolling from 0.25× to 5×. On every platform a notched
 mouse wheel moves 3 lines per notch at 1×, independent of font size and OS wheel-line

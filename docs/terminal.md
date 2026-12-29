@@ -17,8 +17,9 @@ options are [not built yet](parity-rules.md#soften).
   is steady unless **Blink speed** is set
   ([Configuration](configuration.md#terminal-display-selection-and-fonts)); a
   program that asks for a steady cursor (DECSCUSR 2, 4 or 6) keeps it unless
-  Force style is on, and a program cannot turn blinking on. No other terminal
-  content animates.
+  Force style is on, and a program cannot turn blinking on. **Smooth movement**,
+  off by default, makes that cursor glide between cells. No other terminal content
+  animates.
 - **Underline styles** (single, double, curly, dotted and dashed) and colours that
   programs set with SGR 4:x and 58, and overlines (SGR 53).
 - **Box-drawing and block elements** (U+2500–U+259F), Powerline separators

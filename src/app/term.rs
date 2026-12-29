@@ -1,6 +1,7 @@
 //! One terminal pane: its stream, local view state (selection, preedit, retained-frame offset)
 //! and the cell grid, drawn on a fixed column grid.
 use super::{
+    cursor_glide::Ground,
     keys,
     sprites::Sprite,
     theme::{
@@ -19,7 +20,7 @@ use rex_rune::{
     terminal::{
         Cell, CopyModeOp, CopyYank, CursorShape, Frame, SelectionUnit,
         graphics::{Image as TermImage, ImagePixels},
-        local_echo,
+        local_echo::{self, Overlay},
     },
     terminal_theme::{TerminalTheme, is_light},
 };
@@ -752,6 +753,60 @@ impl Term {
                 });
                 frame.copy.is_none() && drawn && (forced || !frame.cursor_steady)
             })
+    }
+
+    /// The cell this pane, while it has the keyboard, draws its program's cursor on, predicted
+    /// local echo included, as a column and a row from the pane's top, and what that is
+    /// measured in, plus whether it is a pending prediction. None for a cursor that does not
+    /// glide: copy mode's, a hidden one, one out of view, one in scrolled-back history, or any
+    /// while the find field has the keys.
+    pub fn gliding_cursor(&self, cell: (f32, f32)) -> Option<((u16, u16), Ground, bool)> {
+        if self.copy_mode_active.is_some() || self.search.as_ref().is_some_and(|edit| edit.focused)
+        {
+            return None;
+        }
+        let frame = self
+            .display_frame()
+            .filter(|frame| frame.copy.is_none() && frame.viewport_active)?;
+        let shown = (self.visible_cols(cell), self.visible_rows(cell));
+        let start = frame.display_row_start(shown.1);
+        let echo = self.echo_overlay(frame, true);
+        let predicted = echo.is_some();
+        let (x, y) = echo.map(|echo| echo.cursor).or(frame.cursor)?;
+        let row = usize::from(y).checked_sub(start)?;
+        (usize::from(x) < shown.0 && row < shown.1).then_some((
+            (x, row as u16),
+            Ground {
+                cell,
+                shown,
+                screen: (frame.cols, frame.rows),
+                alt_screen: frame.alt_screen,
+                start,
+            },
+            predicted,
+        ))
+    }
+
+    /// The pending keystrokes drawn ahead of the server's echo, in the pane that has the
+    /// keyboard.
+    fn echo_overlay(&self, frame: &Frame, keyboard: bool) -> Option<Overlay> {
+        (self.local_echo_mode != LocalEcho::Off
+            && self.local_echo.has_pending()
+            && !self.panel_blocks_input
+            && self.search.is_none()
+            && keyboard
+            && frame.copy.is_none()
+            && self.preedit.is_empty()
+            && self.selection.is_none())
+        .then(|| {
+            self.local_echo.overlay(
+                frame,
+                self.local_echo_mode,
+                self.echo_latency()?,
+                self.echo_now(),
+            )
+        })
+        .flatten()
     }
 
     /// Where the cursor is and what its row holds. A change to either is activity at the
@@ -2318,6 +2373,9 @@ pub struct GridLook {
     /// The off half of a blink: the program's cursor and the character on it are left out of
     /// this frame. Copy mode's cursor and the input method's anchor are not.
     pub blink_off: bool,
+    /// Where the program's cursor is drawn while it glides to its cell, in cells from the
+    /// pane's top left corner (Smooth movement); none draws it on its cell.
+    pub glide: Option<(f32, f32)>,
     /// The terminal owns the input method when this is set, even without a visible cursor.
     pub ime: Option<rune::OptionAsAlt>,
     pub colors: TermColors,
@@ -2464,23 +2522,7 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook) -> El {
     let start = frame.display_row_start(visible);
     let colors = &look.colors;
     let body = colors.body(frame.bg, frame.bg_from_program);
-    let echo_overlay = (term.local_echo_mode != LocalEcho::Off
-        && term.local_echo.has_pending()
-        && !term.panel_blocks_input
-        && term.search.is_none()
-        && look.cursor == Some(CursorLook::Block)
-        && frame.copy.is_none()
-        && term.preedit.is_empty()
-        && term.selection.is_none())
-    .then(|| {
-        term.local_echo.overlay(
-            frame,
-            term.local_echo_mode,
-            term.echo_latency()?,
-            term.echo_now(),
-        )
-    })
-    .flatten();
+    let echo_overlay = term.echo_overlay(frame, look.cursor == Some(CursorLook::Block));
     let visible_cursor = look.cursor.and_then(|_| {
         frame
             .copy
@@ -2719,29 +2761,27 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook) -> El {
         && (y as usize) < start + visible
         && !look.blink_off
     {
-        let (px, py) = (x as f32 * cw, (y as usize - start) as f32 * ch);
-        let cell = echo_overlay
-            .as_ref()
-            .zip(echo_cells.as_ref())
-            .and_then(|(ov, cells)| {
-                (ov.row == y)
-                    .then(|| x.checked_sub(ov.start_col))
-                    .flatten()
-                    .and_then(|col| cells.get(usize::from(col)))
-            })
-            .or_else(|| frame.cells.get(y as usize).and_then(|r| r.get(x as usize)));
+        let place = (f32::from(x), (usize::from(y) - start) as f32);
+        let (left, top) = look.glide.unwrap_or(place);
         let color = rgb(frame.cursor_color);
         // A pane without the keyboard always shows a hollow block, whatever the program asked.
         let shape = match cursor_look {
             CursorLook::Block => look.cursor_force.unwrap_or(frame.cursor_shape),
             CursorLook::Hollow => CursorShape::Hollow,
         };
-        let cursor = cursor_el(shape, (px, py), m.cell, color).key(format!("{key}/cursor"));
-        grid = grid.child(cursor);
-        if shape == CursorShape::Block
-            && let Some(cell) =
-                cell.filter(|c| !c.text.is_empty() && !c.text.starts_with('\u{10eeee}'))
-        {
+        let cursor =
+            cursor_el(shape, (left * cw, top * ch), m.cell, color).key(format!("{key}/cursor"));
+        // The character of a cell under a block cursor, drawn again in its text colour.
+        let glyph = |x: usize, y: usize, (px, py): (f32, f32)| {
+            let row = frame.cells.get(y)?;
+            let echoed = echo_overlay
+                .as_ref()
+                .zip(echo_cells.as_ref())
+                .filter(|(ov, _)| usize::from(ov.row) == y)
+                .and_then(|(ov, cells)| cells.get(x.checked_sub(usize::from(ov.start_col))?));
+            let cell = echoed
+                .or_else(|| row.get(x))
+                .filter(|c| !c.text.is_empty() && !c.text.starts_with('\u{10eeee}'))?;
             let style = RunStyle {
                 fg: colors
                     .cursor_text
@@ -2749,12 +2789,29 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook) -> El {
                     .unwrap_or(body),
                 ..RunStyle::of(cell, frame.bg, body)
             };
-            let wide = frame
-                .cells
-                .get(y as usize)
-                .and_then(|row| row.get(x as usize + 1))
-                .is_some_and(|next| next.spacer_tail);
-            grid = grid.child(glyph_run(cell.text.clone(), style, px, py, wide, m));
+            let wide = row.get(x + 1).is_some_and(|next| next.spacer_tail);
+            Some(glyph_run(cell.text.clone(), style, px, py, wide, m))
+        };
+        if shape != CursorShape::Block {
+            grid = grid.child(cursor);
+        } else if (left, top) == place {
+            grid = grid.child(cursor).children(glyph(
+                x.into(),
+                y.into(),
+                (place.0 * cw, place.1 * ch),
+            ));
+        } else {
+            // Between cells a block lies over parts of up to four characters. Each keeps its
+            // place and changes colour only where the block covers it. The column before may
+            // hold a wide character that reaches under the block.
+            let (col, row) = (left.max(0.).floor() as usize, top.max(0.).floor() as usize);
+            let under = (row..=row + 1)
+                .flat_map(|row| (col.saturating_sub(1)..=col + 1).map(move |col| (col, row)))
+                .filter_map(|(col, row)| {
+                    let at = ((col as f32 - left) * cw, (row as f32 - top) * ch);
+                    glyph(col, row + start, at)
+                });
+            grid = grid.child(cursor.clip_rounded(0.).children(under));
         }
     }
     if let Some(option_as_alt) = look.ime {
@@ -2948,6 +3005,7 @@ mod tests {
                 cursor: None,
                 cursor_force: None,
                 blink_off: false,
+                glide: None,
                 ime: None,
                 colors: TermColors::default(),
             };
@@ -3499,6 +3557,7 @@ mod tests {
             cursor: None,
             cursor_force: None,
             blink_off: false,
+            glide: None,
             ime: None,
             colors: TermColors::default(),
         };
@@ -3765,6 +3824,7 @@ mod tests {
                 cursor: None,
                 cursor_force: None,
                 blink_off: false,
+                glide: None,
                 ime: None,
                 colors: TermColors::default(),
             };
@@ -3920,6 +3980,7 @@ mod tests {
                 cursor: None,
                 cursor_force: None,
                 blink_off: false,
+                glide: None,
                 ime: None,
                 colors: TermColors::default(),
             };
@@ -4040,6 +4101,7 @@ mod tests {
                 cursor: Some(CursorLook::Block),
                 cursor_force: None,
                 blink_off: s.off,
+                glide: None,
                 ime: None,
                 colors: TermColors::default(),
             };
@@ -4119,6 +4181,79 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    /// Between cells a block cursor is one whole block in its own colour, clipped to where it
+    /// is, and every character it lies over is drawn again in the cursor's text colour. The
+    /// row under it is not drawn differently.
+    #[test]
+    fn a_gliding_block_keeps_every_character_under_it_readable() {
+        use rex_rune::connection::{Connection, TerminalSender};
+        const CURSOR: u32 = 0x40d0a0;
+        let mut terminal = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions {
+            cols: 20,
+            rows: 2,
+            ..Default::default()
+        })
+        .unwrap();
+        terminal.vt_write(b"\x1b]12;#40d0a0\x07\x1b[38;2;240;192;96mabcde\r\nfghij\x1b[1;5H");
+        let frame = rex_rune::terminal::Renderer::new()
+            .unwrap()
+            .frame(&terminal)
+            .unwrap();
+        let body = TermColors::default().body(frame.bg, frame.bg_from_program);
+        let mut term = Term::new(Connection {
+            model: Default::default(),
+            commands: TerminalSender::new(flume::unbounded().0, "s".into(), "b".into()),
+            wake: flume::unbounded().1,
+        });
+        term.frame = Some(Arc::new(frame));
+        let m = clipped_metrics();
+        term.rect = [0., 0., 200., 2. * m.cell.1];
+        let mut rt = crate::app::fonts::test_runtime(
+            (term, None),
+            |(term, glide): &(Term, Option<(f32, f32)>), _: &mut Cx<_>| {
+                let look = GridLook {
+                    cursor: Some(CursorLook::Block),
+                    cursor_force: None,
+                    blink_off: false,
+                    glide: *glide,
+                    ime: None,
+                    colors: TermColors::default(),
+                };
+                grid("g", term, &clipped_metrics(), look)
+            },
+            (200., 40.),
+            Env::default(),
+        );
+        let premul = |c: u32| rgb(c).premul_srgb(1.);
+        // (where, characters the block lies over or beside)
+        for (glide, under) in [
+            (None, 1..=1),
+            (Some((4., 0.)), 1..=1),
+            (Some((1.5, 0.)), 2..=3),
+            (Some((1.5, 0.5)), 4..=6),
+            (Some((9.5, 0.5)), 0..=0),
+        ] {
+            rt.update(|s, _| s.1 = glide);
+            for dt in [0., 1. / 60.] {
+                rt.frame(dt);
+                let fills = |glyphs: bool| -> Vec<[f32; 4]> {
+                    rt.instances
+                        .iter()
+                        .filter(|q| rune::compose::is_glyph(q) == glyphs)
+                        .map(|q| q.fill)
+                        .collect()
+                };
+                assert_eq!(fills(false), [premul(CURSOR)], "{glide:?}: one whole block");
+                let inks = fills(true);
+                let (over, text): (Vec<_>, Vec<_>) =
+                    inks.into_iter().partition(|&f| f == premul(body));
+                assert!(under.contains(&over.len()), "{glide:?}: {}", over.len());
+                assert_eq!(text.len(), 10, "{glide:?}: the rows are untouched");
+                assert!(text.iter().all(|&f| f == premul(0xf0c060)), "{glide:?}");
             }
         }
     }
@@ -4228,6 +4363,7 @@ mod tests {
                 cursor: Some(CursorLook::Block),
                 cursor_force: None,
                 blink_off: false,
+                glide: None,
                 ime: None,
                 colors: s.colors,
             };
@@ -4330,6 +4466,7 @@ mod tests {
                 cursor: s.cursor,
                 cursor_force: None,
                 blink_off: false,
+                glide: None,
                 ime: s.ime.then_some(rune::OptionAsAlt::None),
                 colors: TermColors::default(),
             };

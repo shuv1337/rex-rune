@@ -207,12 +207,22 @@ fn cursor(s: &Workspace, inks: &Inks) -> El {
                     ),
                 ]
                 .into_iter()
-                .chain(custom),
+                .chain(custom)
+                .chain([setting(
+                    "Smooth movement",
+                    "The cursor of the pane you type in glides to its new place.",
+                    toggle(
+                        "cursor-glide",
+                        "Smooth movement",
+                        config.cursor_glide,
+                        |c| &mut c.cursor_glide,
+                    ),
+                )]),
             ),
             footnote(
                 "A program that asks for a steady cursor keeps it unless Force style is on. A \
-                 pane without the keyboard shows a hollow block, which never blinks. Nothing \
-                 blinks while the system asks for reduced motion.",
+                 pane without the keyboard shows a hollow block, which never blinks or glides. \
+                 Nothing blinks or glides while the system asks for reduced motion.",
             ),
         ],
     )

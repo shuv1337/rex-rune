@@ -335,6 +335,9 @@ pub struct TerminalConfig {
     /// One whole blink, on and off, in milliseconds, under [`CursorBlink::Custom`].
     #[serde(skip_serializing_if = "is_normal_blink")]
     pub cursor_blink_ms: u32,
+    /// The cursor glides to its new cell instead of appearing there (Smooth movement).
+    #[serde(skip_serializing_if = "is_default")]
+    pub cursor_glide: bool,
     /// Show the keys pressed so far of a multi-key shortcut in the toolbar.
     pub key_sequence_hints: bool,
     #[serde(skip_serializing_if = "is_default")]
@@ -455,6 +458,7 @@ impl Default for TerminalConfig {
             cursor_force: false,
             cursor_blink: CursorBlink::default(),
             cursor_blink_ms: CursorBlink::NORMAL_MS,
+            cursor_glide: false,
             key_sequence_hints: true,
             option_key: OptionKey::default(),
             local_echo: LocalEcho::default(),
@@ -561,6 +565,7 @@ mod tests {
                     cursor_force: true,
                     cursor_blink: CursorBlink::Custom,
                     cursor_blink_ms: 1500,
+                    cursor_glide: true,
                     key_sequence_hints: false,
                     option_key: OptionKey::Alt,
                     local_echo: LocalEcho::Adaptive,
@@ -803,6 +808,20 @@ mod tests {
             let saved = serde_json::to_value(&terminal).unwrap();
             assert_eq!(saved["cursor_blink_ms"], ms);
         }
+    }
+
+    #[test]
+    fn cursor_glide_defaults_off_and_is_saved_only_when_on() {
+        let mut settings: Settings =
+            serde_json::from_str(r#"{"terminal": {"cursor_style": "bar"}}"#).unwrap();
+        assert!(!settings.terminal.cursor_glide);
+        let saved = serde_json::to_value(&settings).unwrap();
+        assert!(saved["terminal"].get("cursor_glide").is_none());
+        settings.terminal.cursor_glide = true;
+        let saved = serde_json::to_value(&settings).unwrap();
+        assert_eq!(saved["terminal"]["cursor_glide"], true);
+        let read: Settings = serde_json::from_value(saved).unwrap();
+        assert!(read.terminal.cursor_glide);
     }
 
     #[test]

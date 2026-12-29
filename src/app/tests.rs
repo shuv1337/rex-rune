@@ -30,6 +30,8 @@ mod compatibility_tests;
 mod copy_mode_tests;
 #[path = "cursor_blink_tests.rs"]
 mod cursor_blink_tests;
+#[path = "cursor_glide_tests.rs"]
+mod cursor_glide_tests;
 #[path = "directory_tests.rs"]
 mod directory_tests;
 #[path = "hot_path_bench_tests.rs"]

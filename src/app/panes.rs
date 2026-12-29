@@ -736,6 +736,11 @@ fn pane_card(
                     .cursor_force
                     .then(|| s.settings.terminal.cursor_style.shape()),
                 blink_off: keyboard && s.cursor_blink.hides(&key),
+                glide: s.cursor_glide.at(&key).filter(|_| {
+                    keyboard
+                        && !s.cursor_blink.reduced_motion.get()
+                        && s.settings.terminal.cursor_glide
+                }),
                 ime: (keyboard && !s.copy_mode_on(&key)).then(|| s.terminal_option_as_alt()),
                 colors,
             };
