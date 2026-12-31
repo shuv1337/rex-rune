@@ -34,6 +34,7 @@ Standard library only; runs on Linux, macOS and Windows (from Git Bash or PowerS
 `--fresh-cache` refuses a Zig cache that already has anything in it, for release builds.
 """
 import argparse
+import gzip
 import hashlib
 import http.client
 import json
@@ -330,7 +331,7 @@ def scan_arocc_dependencies(pkg_dir):
                         with source:
                             text = source.read().decode('utf-8', errors='replace')
                         found.extend(arocc_dependencies(text))
-            except (tarfile.TarError, OSError, EOFError, zlib.error):
+            except (tarfile.TarError, OSError, EOFError, zlib.error, gzip.BadGzipFile):
                 continue
         elif entry.is_dir():
             zon = entry / 'build.zig.zon'
@@ -384,7 +385,7 @@ def zig_fetch_directory(zig, path, zig_cache, run=subprocess.run):
 
 
 def seed_arocc_mirrors(zig, zig_cache, attempts, delay, fetch=download, run=subprocess.run,
-                       sleep=time.sleep, log=print):
+                       sleep=time.sleep, log=print, fallback=False):
     """Populate missing codeberg ziglang/arocc packages from the GitHub mirror.
 
     Returns the number of packages seeded. A mirror package whose Zig package hash is not
@@ -413,15 +414,15 @@ def seed_arocc_mirrors(zig, zig_cache, attempts, delay, fetch=download, run=subp
                     raise
 
             try:
-                retry(download_attempt, attempts, delay, f'downloading {url}',
-                      sleep=sleep, log=log)
+                retry(download_attempt, 1 if fallback else attempts, delay,
+                      f'downloading {url}', sleep=sleep, log=log)
             except Fatal as error:
                 log(f'arocc mirror: {error}; leaving Zig retries to continue', flush=True)
                 continue
             os.replace(partial, tarball)
             try:
                 extract(tarball, f'arocc-{commit}', extracted)
-            except (tarfile.TarError, EOFError, zlib.error) as error:
+            except (tarfile.TarError, EOFError, zlib.error, gzip.BadGzipFile) as error:
                 log(f'arocc mirror: could not extract {url}: {error}; '
                     'leaving Zig retries to continue', flush=True)
                 continue
@@ -544,7 +545,8 @@ def main(argv=None):
               flush=True)
 
         def prefetch_fallback():
-            count = seed_arocc_mirrors(zig, zig_cache, args.attempts, args.retry_delay)
+            count = seed_arocc_mirrors(zig, zig_cache, args.attempts, args.retry_delay,
+                                       fallback=True)
             if count:
                 print(f'arocc mirror: seeded {count} package(s); retrying Zig', flush=True)
             return count > 0

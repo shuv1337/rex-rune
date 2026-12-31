@@ -6,6 +6,7 @@ the retry and backoff policy, sha256 checking, archive extraction and the `$GITH
 output on any platform in well under a second. Every file is made inside this process's own
 `TemporaryDirectory`, which is removed before exit.
 """
+import gzip
 import hashlib
 import http.client
 import importlib.util
@@ -487,14 +488,17 @@ def arocc_mirror_transient_failure(temp):
     def log(message, **kwargs):
         logs.append(message)
 
+    fetch_calls = []
+
     def failing_fetch(url, destination):
+        fetch_calls.append(url)
         destination.write_bytes(b'partial')
         raise prefetch.Transient('connection reset')
 
     seeded = prefetch.seed_arocc_mirrors(
         'zig', zig_cache, 2, 0, fetch=failing_fetch, run=lambda *a, **k: None,
         sleep=lambda _: None, log=log)
-    assert seeded == 0
+    assert seeded == 0 and len(fetch_calls) == 2
     assert any('arocc mirror:' in message for message in logs)
     assert not any(p.name.startswith('arocc-mirror-') for p in zig_cache.iterdir())
     assert not (pkg_dir / f'{AROCC_HASH}.tar.gz').exists()
@@ -512,7 +516,15 @@ def arocc_mirror_transient_failure(temp):
     assert not any(p.name.startswith('arocc-mirror-') for p in zig_cache.iterdir())
     assert not (pkg_dir / f'{AROCC_HASH}.tar.gz').exists()
 
-    # A transient mirror failure returns control to the outer Zig retry loop.
+    # Single-bit gzip CRC corruption returns control to the outer Zig retry loop.
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode='w', format=tarfile.USTAR_FORMAT) as tar:
+        data = b'const std = @import("std");\n'
+        info = tarfile.TarInfo(f'arocc-{AROCC_COMMIT}/build.zig')
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+    packed = bytearray(gzip.compress(raw.getvalue().rstrip(b'\0')))
+    packed[-8] ^= 1
     outer_cache = temp / 'outer-zig-cache'
     outer_pkg = outer_cache / 'p'
     outer_pkg.mkdir(parents=True)
@@ -525,16 +537,23 @@ def arocc_mirror_transient_failure(temp):
         zig_calls.append(command)
         return subprocess.CompletedProcess(command, 1 if len(zig_calls) == 1 else 0)
 
+    fetch_calls.clear()
+
+    def crc_fetch(url, destination):
+        fetch_calls.append(url)
+        destination.write_bytes(packed)
+
     def fallback():
         return prefetch.seed_arocc_mirrors(
-            'zig', outer_cache, 2, 0, fetch=failing_fetch, run=lambda *a, **k: None,
+            'zig', outer_cache, 3, 2, fetch=crc_fetch, run=lambda *a, **k: None,
             sleep=lambda _: None,
-            log=lambda message, **kwargs: outer_logs.append(message)) > 0
+            log=lambda message, **kwargs: outer_logs.append(message), fallback=True) > 0
 
     prefetch.fetch_packages(['zig', 'build'], temp, outer_cache, 3, 2, run=run,
                             sleep=sleeps.append, on_failure=fallback)
-    assert len(zig_calls) == 2 and sleeps == [2]
-    assert any('arocc mirror:' in message for message in outer_logs)
+    assert len(zig_calls) == 2 and sleeps == [2] and len(fetch_calls) == 1
+    assert any('could not extract' in message for message in outer_logs)
+    assert not any(p.name.startswith('arocc-mirror-') for p in outer_cache.iterdir())
 
 
 def zig_fetch_fallback(temp):
