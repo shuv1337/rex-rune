@@ -65,6 +65,20 @@ SOURCE = archive([
 ])
 SHA256 = hashlib.sha256(SOURCE).hexdigest()
 LOCK = prefetch.parse_lock(LOCK_TEXT.format(sha256=SHA256))
+AROCC_COMMIT = 'd0c8c4d9c55daa7ef6e40cf0f630a5b5e900989b'
+AROCC_HASH = 'aro-0.0.0-JSD1QtuBNwCASyBtNF3pqTl_W3oAJQGEVyFAtrBSE_Pa'
+AROCC_ZON = f'''.{{
+    .name = .translate_c,
+    .version = "2.0.0",
+    .dependencies = .{{
+        .aro = .{{
+            .url = "git+https://codeberg.org/ziglang/arocc#{AROCC_COMMIT}",
+            .hash = "{AROCC_HASH}",
+        }},
+    }},
+    .paths = .{{}},
+}}
+'''.encode()
 
 
 def lock_parsing():
@@ -309,6 +323,124 @@ def zig_fetch(temp):
         ['zig'], temp, temp, 2, 0, run=failing, sleep=sleeps.append), 'after 2 attempts')
 
 
+def arocc_manifest_parsing():
+    assert prefetch.arocc_dependencies(AROCC_ZON.decode()) == [(AROCC_COMMIT, AROCC_HASH)]
+    reversed_fields = f'''
+    .{{
+        .dependencies = .{{
+            .aro = .{{
+                .hash = "{AROCC_HASH}",
+                .url = "git+https://codeberg.org/ziglang/arocc#{AROCC_COMMIT}",
+            }},
+        }},
+    }}
+    '''
+    assert prefetch.arocc_dependencies(reversed_fields) == [(AROCC_COMMIT, AROCC_HASH)]
+    assert prefetch.arocc_dependencies('''
+    .{
+        .dependencies = .{
+            .other = .{
+                .url = "https://example.com/archive.tar.gz",
+                .hash = "other-0.0.0-hash",
+            },
+            .missing_hash = .{
+                .url = "git+https://codeberg.org/ziglang/arocc#d0c8c4d9c55daa7ef6e40cf0f630a5b5e900989b",
+            },
+            .bad_commit = .{
+                .url = "git+https://codeberg.org/ziglang/arocc#not-a-commit",
+                .hash = "aro-0.0.0-hash",
+            },
+        },
+    }
+    ''') == []
+
+
+def arocc_mirror(temp):
+    zig_cache = temp / 'zig-cache'
+    pkg_dir = zig_cache / 'p'
+    pkg_dir.mkdir(parents=True)
+    (pkg_dir / 'translate_c-test.tar.gz').write_bytes(archive([
+        ('translate_c-test/build.zig.zon', AROCC_ZON, tarfile.REGTYPE),
+    ]))
+    fetched, runs = [], []
+    mirror_tarball = archive([
+        (f'arocc-{AROCC_COMMIT}', None, tarfile.DIRTYPE),
+        (f'arocc-{AROCC_COMMIT}/build.zig',
+         b'const std = @import("std");\n', tarfile.REGTYPE),
+        (f'arocc-{AROCC_COMMIT}/build.zig.zon', AROCC_ZON, tarfile.REGTYPE),
+    ])
+
+    def fetch(url, destination):
+        fetched.append(url)
+        destination.write_bytes(mirror_tarball)
+
+    def run(command, **kwargs):
+        runs.append(command)
+        assert command[:2] == ['zig', 'fetch']
+        assert Path(command[2]).name == f'arocc-mirror-{AROCC_COMMIT}'
+        assert kwargs['env']['ZIG_GLOBAL_CACHE_DIR'] == str(zig_cache)
+        (pkg_dir / f'{AROCC_HASH}.tar.gz').write_bytes(b'cached')
+        return subprocess.CompletedProcess(command, 0, stdout=f'{AROCC_HASH}\n', stderr='')
+
+    quiet = lambda *args, **kwargs: None
+    seeded = prefetch.seed_arocc_mirrors(
+        'zig', zig_cache, 2, 0, fetch=fetch, run=run, sleep=lambda _: None, log=quiet)
+    assert seeded == 1 and len(runs) == 1
+    assert fetched == [f'https://github.com/Vexu/arocc/archive/{AROCC_COMMIT}.tar.gz']
+    assert (pkg_dir / f'{AROCC_HASH}.tar.gz').is_file()
+    assert not any(p.name.startswith('arocc-mirror-') for p in zig_cache.iterdir())
+
+    # A populated cache needs no mirror fetch.
+    assert prefetch.seed_arocc_mirrors(
+        'zig', zig_cache, 2, 0, fetch=fetch, run=run, sleep=lambda _: None, log=quiet) == 0
+    assert len(fetched) == 1 and len(runs) == 1
+
+
+def arocc_mirror_mismatch(temp):
+    zig_cache = temp / 'zig-cache'
+    pkg_dir = zig_cache / 'p'
+    pkg_dir.mkdir(parents=True)
+    (pkg_dir / 'translate_c-test.tar.gz').write_bytes(archive([
+        ('translate_c-test/build.zig.zon', AROCC_ZON, tarfile.REGTYPE),
+    ]))
+    wrong = 'aro-0.0.0-WrongHash'
+    mirror_tarball = archive([
+        (f'arocc-{AROCC_COMMIT}', None, tarfile.DIRTYPE),
+        (f'arocc-{AROCC_COMMIT}/build.zig',
+         b'const std = @import("std");\n', tarfile.REGTYPE),
+    ])
+
+    def fetch(url, destination):
+        destination.write_bytes(mirror_tarball)
+
+    def run(command, **kwargs):
+        (pkg_dir / f'{wrong}.tar.gz').write_bytes(b'bad package')
+        return subprocess.CompletedProcess(command, 0, stdout=f'{wrong}\n', stderr='')
+
+    raises(prefetch.Fatal, lambda: prefetch.seed_arocc_mirrors(
+        'zig', zig_cache, 2, 0, fetch=fetch, run=run, sleep=lambda _: None,
+        log=lambda *args, **kwargs: None), 'has Zig package hash')
+    assert not (pkg_dir / f'{wrong}.tar.gz').exists()
+    assert not (pkg_dir / f'{AROCC_HASH}.tar.gz').exists()
+    assert not any(p.name.startswith('arocc-mirror-') for p in zig_cache.iterdir())
+
+
+def zig_fetch_fallback(temp):
+    calls, fallbacks, sleeps = [], [], []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 1 if len(calls) == 1 else 0)
+
+    def fallback():
+        fallbacks.append(1)
+        return True
+
+    prefetch.fetch_packages(['zig', 'build'], temp, temp / 'zig', 3, 2, run=run,
+                            sleep=sleeps.append, on_failure=fallback)
+    assert len(calls) == 2 and fallbacks == [1] and sleeps == []
+
+
 def github_env(temp):
     path = temp / 'github_env'
     path.write_text('EARLIER=1\n')
@@ -331,8 +463,10 @@ def main():
     lock_parsing()
     zig_options()
     retries_and_backoff()
+    arocc_manifest_parsing()
     with tempfile.TemporaryDirectory() as temp:
-        for check in (tarball_download, urllib_errors, extraction, zig_fetch, github_env):
+        for check in (tarball_download, urllib_errors, extraction, zig_fetch,
+                      arocc_mirror, arocc_mirror_mismatch, zig_fetch_fallback, github_env):
             folder = Path(temp) / check.__name__
             folder.mkdir()
             check(folder)
