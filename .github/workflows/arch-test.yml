@@ -3,10 +3,9 @@ on:
   pull_request:
     paths:
       - '.github/workflows/arch-test.yml'
+      - 'LICENSE'
       - 'packaging/**'
-      - 'resources/pacman/**'
-      - 'resources/dev.shuv.rex-rune.desktop'
-      - 'resources/icons/**'
+      - 'resources/**'
       - 'nix/package.nix'
       - 'scripts/test-arch-*.py'
       - 'scripts/test-install-receipt.py'
