@@ -1078,7 +1078,6 @@ fn inner_outer_padding_and_split_divider_geometry_in_compact_and_comfortable() {
             assert_eq!(grid_r[0] - right[0], 8.);
             assert_eq!((right[0] + right[2]) - (grid_r[0] + grid_r[2]), 8.);
         }
-        std::fs::remove_file(&rt.state.settings_path).ok();
     }
 
     // 2. Zero outer padding + positive inner gap (T-junction) puts gap ONLY on internal split
@@ -1194,7 +1193,6 @@ fn inner_outer_padding_and_split_divider_geometry_in_compact_and_comfortable() {
         assert_eq!(gb[1] + gb[3], h_line[1] - inner_y);
         assert_eq!(gc[1], h_line[1] + h_line[3] + inner_y);
     }
-    std::fs::remove_file(&rt.state.settings_path).ok();
 
     // 5. Single-pane tab uses ONLY outer padding and zero inner gap / divider.
     let (mut ws, _host) = tabbed_workspace("single");
@@ -1215,7 +1213,145 @@ fn inner_outer_padding_and_split_divider_geometry_in_compact_and_comfortable() {
             .all(|e| e.key.as_deref() != Some("divider-line")),
         "single-pane tab draws no divider"
     );
-    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn headed_vertical_flat_split_keeps_full_inner_y_when_divider_is_off() {
+    let _families = rune::text::with_families("Inter", "Inter");
+    let (mut ws, _host) = tabbed_workspace("split");
+    ws.hosts[0].model.views.get_mut("s").unwrap().windows[1].layers[0]
+        .layout
+        .as_mut()
+        .unwrap()
+        .split
+        .as_mut()
+        .unwrap()
+        .direction = rexrs::api::Direction::Vertical;
+    ws.settings.pane_density = PaneDensity::Compact;
+    ws.settings.pane_header = PaneHeader::Always;
+    ws.settings.pane_padding = 0.;
+    ws.settings.interface.pane_padding_vertical = Some(0.);
+    ws.settings.interface.pane_inner_gap_vertical = Some(12.);
+    ws.settings.interface.split_divider_width = Some(0);
+    let (sender, _sent) = flume::unbounded();
+    for block in ["block:b", "block:c"] {
+        framed_terminal(&mut ws, block, &sender, b"$ headed");
+    }
+    let mut rt = runtime(ws);
+    settle(&mut rt);
+    let top_grid = rect(&rt, "grid:block:b");
+    let lower_header = rect(&rt, "pane-header:block:c");
+    assert_eq!(
+        lower_header[1] - (top_grid[1] + top_grid[3]),
+        12.,
+        "headed lower pane starts at seam so upper pane keeps full 12 pt inner_y"
+    );
+}
+
+#[test]
+fn compact_header_glyph_aligns_with_inner_split_left_inset() {
+    let _families = rune::text::with_families("Inter", "Inter");
+    let (mut ws, _host) = tabbed_workspace("split");
+    ws.settings.pane_density = PaneDensity::Compact;
+    ws.settings.pane_header = PaneHeader::Always;
+    ws.settings.pane_padding = 0.;
+    ws.settings.interface.pane_padding_vertical = Some(0.);
+    ws.settings.interface.pane_inner_gap = Some(12.);
+    let (sender, _sent) = flume::unbounded();
+    for block in ["block:b", "block:c"] {
+        framed_terminal(&mut ws, block, &sender, b"$ aligned");
+    }
+    let mut rt = runtime(ws);
+    settle(&mut rt);
+    let right_grid = rect(&rt, "grid:block:c");
+    let right_icon = rect(&rt, "pane-icon:block:c");
+    assert_eq!(
+        right_icon[0], right_grid[0],
+        "right pane header glyph aligns with its inner split left inset (12 pt)"
+    );
+    // Larger inner gap and divider Off (halved) both stay aligned with the grid.
+    rt.update(|s, _| {
+        s.settings.interface.pane_inner_gap = Some(24.);
+        s.settings.interface.split_divider_width = Some(0);
+    });
+    settle(&mut rt);
+    let right_grid = rect(&rt, "grid:block:c");
+    let right_icon = rect(&rt, "pane-icon:block:c");
+    assert_eq!(right_grid[0] - rect(&rt, "pane:block:c")[0], 12.);
+    assert_eq!(
+        right_icon[0], right_grid[0],
+        "right pane header glyph tracks halved inner split left inset when divider is off"
+    );
+}
+
+#[test]
+fn floating_layer_splits_ignore_compact_divider_width_and_halving() {
+    let _families = rune::text::with_families("Inter", "Inter");
+    let (mut ws, _host) = tabbed_workspace("single");
+    ws.settings.pane_density = PaneDensity::Compact;
+    ws.settings.pane_padding = 0.;
+    ws.settings.interface.pane_padding_vertical = Some(0.);
+    ws.settings.interface.pane_inner_gap = Some(10.);
+    ws.settings.interface.pane_inner_gap_vertical = Some(8.);
+    ws.hosts[0].model.views.get_mut("s").unwrap().windows[0]
+        .layers
+        .push(
+            serde_json::from_value(serde_json::json!({
+                "layer_id": "float",
+                "kind": "floating",
+                "bounds": [0.1, 0.1, 0.8, 0.8],
+                "layout": {
+                    "split": {
+                        "direction": "horizontal",
+                        "ratio": 0.5,
+                        "before": {"block_id": "block:f1"},
+                        "after": {"block_id": "block:f2"}
+                    }
+                },
+                "blocks": [{"block_id": "block:f1"}, {"block_id": "block:f2"}]
+            }))
+            .unwrap(),
+        );
+    let (sender, _sent) = flume::unbounded();
+    for block in ["block:a", "block:f1", "block:f2"] {
+        framed_terminal(&mut ws, block, &sender, b"$ float");
+    }
+    let mut rt = runtime(ws);
+    for divider_width in [0u8, 4u8] {
+        rt.update(|s, _| s.settings.interface.split_divider_width = Some(divider_width));
+        settle(&mut rt);
+        let p1 = rect(&rt, "pane:block:f1");
+        let p2 = rect(&rt, "pane:block:f2");
+        let g1 = rect(&rt, "grid:block:f1");
+        let g2 = rect(&rt, "grid:block:f2");
+        // Floating cards are never pushed apart by compact divider_clearance.
+        assert_eq!(
+            p1[0] + p1[2],
+            p2[0],
+            "floating split cards stay flush at divider_width={divider_width}"
+        );
+        // Floating cards keep their full inner gap (10 pt) even when split_divider_width == 0.
+        assert_eq!(
+            (p1[0] + p1[2]) - (g1[0] + g1[2]),
+            10.,
+            "left floating card keeps full inner gap at divider_width={divider_width}"
+        );
+        assert_eq!(
+            g2[0] - p2[0],
+            10.,
+            "right floating card keeps full inner gap at divider_width={divider_width}"
+        );
+        // Floating divider stays hover-only (opacity 0 at rest), never a permanent bar.
+        let line = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("divider-line"))
+            .expect("floating hover-only divider line");
+        assert_eq!(
+            line.opacity, 0.,
+            "floating split divider is hover-only at divider_width={divider_width}"
+        );
+    }
 }
 
 #[test]
@@ -1286,7 +1422,6 @@ fn split_gap_and_divider_settings_controls_search_save_and_fit() {
             assert_eq!(hits[0].label, label);
             assert_eq!(hits[0].page, SettingsSection::Interface);
         }
-        std::fs::remove_file(&rt.state.settings_path).ok();
     }
 }
 
@@ -1370,10 +1505,8 @@ fn inner_outer_padding_and_split_divider_draw() {
     settle(&mut rt);
     camera.snap(&mut rt, "527-settings-interface-panes");
 
-    // 6. Settings -> Terminal at 1280x800 (Layout + Cursor above the fold).
+    // 6. Settings -> Terminal at 1280x800 (Layout + Colours).
     tap(&mut rt, "settings-section:terminal");
     settle(&mut rt);
     camera.snap(&mut rt, "527-settings-terminal-layout");
-
-    std::fs::remove_file(&rt.state.settings_path).ok();
 }

@@ -390,9 +390,14 @@ fn interface(s: &Workspace) -> El {
                     },
                     {
                         let (inner_x, _) = s.settings.inner_gap();
+                        let help = if s.settings.split_divider_width() == 0 {
+                            "Total inner gap between side-by-side compact panes (divider off)."
+                        } else {
+                            "Inner gap between side-by-side panes (each side of a divider)."
+                        };
                         setting(
                             "Horizontal split gap",
-                            "Inner gap between side-by-side panes (each side of a divider).",
+                            help,
                             stepper(
                                 "pane-inner-gap",
                                 format!("{inner_x} pt"),
@@ -412,9 +417,14 @@ fn interface(s: &Workspace) -> El {
                     },
                     {
                         let (_, inner_y) = s.settings.inner_gap();
+                        let help = if s.settings.split_divider_width() == 0 {
+                            "Total inner gap between stacked compact panes (divider off)."
+                        } else {
+                            "Inner gap between stacked panes (each side of a divider)."
+                        };
                         setting(
                             "Vertical split gap",
-                            "Inner gap between stacked panes (each side of a divider).",
+                            help,
                             stepper(
                                 "pane-inner-gap-y",
                                 format!("{inner_y} pt"),

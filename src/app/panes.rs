@@ -157,7 +157,9 @@ pub(super) fn divider_clearance(width: u8) -> (f32, f32) {
 /// Outer edges of the layer use `(outer_x, outer_y)` from `settings.padding()`. Internal split
 /// edges use `settings.inner_gap()`: on each side of an enabled divider (classic graphic
 /// design rule) or card border, or halved on each side when a flat split divider is turned off
-/// (`0` pt) so the total gap between grids equals `inner_gap`.
+/// (`0` pt) so the total gap between grids equals `inner_gap`. On a headed stacked split, the
+/// lower pane's header row sits flush with the seam so only the upper pane's bottom edge
+/// carries the vertical split gap and stays full `inner_y`.
 pub(super) fn pane_insets(
     s: &Workspace,
     edges: SplitEdges,
@@ -168,7 +170,9 @@ pub(super) fn pane_insets(
     let (mut inner_x, mut inner_y) = s.settings.inner_gap();
     if flat_split && s.settings.split_divider_width() == 0 {
         inner_x /= 2.;
-        inner_y /= 2.;
+        if !headed {
+            inner_y /= 2.;
+        }
     }
     [
         if edges.left { inner_x } else { outer_x },
@@ -180,6 +184,32 @@ pub(super) fn pane_insets(
         if edges.right { inner_x } else { outer_x },
         if edges.bottom { inner_y } else { outer_y },
     ]
+}
+
+/// Leading inset of a pane's header row so flat/Compact/workspace headers align with the
+/// terminal's actual left inset (including horizontal inner split gap).
+pub(super) fn header_lead(
+    s: &Workspace,
+    cx: SlotCtx<'_>,
+    window: &Window,
+    placement: &layout::Placement,
+    card_bleed: bool,
+    headed: bool,
+) -> f32 {
+    let floating = window
+        .layers
+        .get(placement.layer_index)
+        .is_some_and(layers::floating);
+    let compact = s.settings.pane_density == PaneDensity::Compact;
+    let flat_split = !floating && (cx.id.is_some() || compact);
+    let bleed = !floating && (card_bleed || cx.id.is_some() || compact);
+    let edges = if card_bleed {
+        SplitEdges::default()
+    } else {
+        SplitEdges::of(placement.rect, layer_bounds(window, placement))
+    };
+    let left_inset = pane_insets(s, edges, flat_split, headed)[0];
+    pane_header::lead(bleed, left_inset)
 }
 
 /// A workspace slot already supplies the outer frame. Only its tiled layer
@@ -194,6 +224,10 @@ pub(super) fn placement_rect(
     window: &Window,
     placement: &layout::Placement,
 ) -> [f32; 4] {
+    let floating = window
+        .layers
+        .get(placement.layer_index)
+        .is_some_and(layers::floating);
     let docked = flush(s, window, placement.layer_index);
     let mut c = if docked {
         let [x, y, w, h] = placement.rect;
@@ -206,7 +240,7 @@ pub(super) fn placement_rect(
     } else {
         card_rect_in(s, area, placement.rect)
     };
-    let flat = docked || s.settings.pane_density == PaneDensity::Compact;
+    let flat = docked || (!floating && s.settings.pane_density == PaneDensity::Compact);
     if flat {
         let (before, after) = divider_clearance(s.settings.split_divider_width());
         if before > 0. || after > 0. {
@@ -669,7 +703,7 @@ fn pane_card(
     let translucent = s.background_opacity() < 1.0 && !floating;
     let flat = card_bleed || cx.id.is_some() && !floating;
     let compact = s.settings.pane_density == PaneDensity::Compact;
-    let flat_split = (cx.id.is_some() && !floating) || compact;
+    let flat_split = !floating && (cx.id.is_some() || compact);
     let bleed = !floating && (flat || compact);
     let radius = if bleed { 0. } else { floating_drag::radius(s) };
     let height = if cx.id.is_some() && !floating {
@@ -677,7 +711,6 @@ fn pane_card(
     } else {
         CARD_HEADER
     };
-    let lead = pane_header::lead(s, flat);
     let key = cx.key(block);
     let slot = cx.id;
     // The search field has the terminal's top-right corner, so nothing floats over it.
@@ -689,6 +722,8 @@ fn pane_card(
         placement => placement,
     };
     let headed = placement == Placement::Row;
+    let [pad_l, pad_t, pad_r, pad_b] = pane_insets(s, edges, flat_split, headed);
+    let lead = pane_header::lead(bleed, pad_l);
     if let Some(stack) = toasts
         && matches!(placement, Placement::Row | Placement::Floating)
     {
@@ -892,7 +927,6 @@ fn pane_card(
             if t.tracking() || s.primary_selection() {
                 grid = grid.pointer_buttons([PointerButton::Middle]);
             }
-            let [pad_l, pad_t, pad_r, pad_b] = pane_insets(s, edges, flat_split, headed);
             if reveal && !s.in_copy_mode() {
                 // Rune delivers the existing grid drag through Up first, then
                 // reports a tap on the same target only if it was not a drag.
@@ -2387,6 +2421,10 @@ fn slot_area(
     };
 
     let emit_divider = |divider: &layout::Divider, controls: &[(String, [f32; 3])]| {
+        let floating = current
+            .layers
+            .get(divider.layer_index)
+            .is_some_and(layers::floating);
         let docked = flush(s, current, divider.layer_index);
         let [ix, iy, iw, ih] = if docked {
             [0., 0., cx.area[2], cx.area[3]]
@@ -2399,7 +2437,7 @@ fn slot_area(
             .drag
             .as_ref()
             .is_some_and(|d| d.divider.key() == divider.key());
-        let flat = docked || s.settings.pane_density == PaneDensity::Compact;
+        let flat = docked || (!floating && s.settings.pane_density == PaneDensity::Compact);
         let resting_width = flat.then(|| s.settings.split_divider_width());
         let band = resting_width.map_or(10., divider_band);
         let half_band = band / 2.;
