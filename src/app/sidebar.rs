@@ -676,6 +676,8 @@ fn window_row(
         .flatten();
     let show_close = model.connected;
     let trailing_pad = if show_close { 2. } else { 8. };
+    let hover_key = (host_id, session.to_owned(), id.to_owned());
+    let hovered = s.hovered_sidebar_tab.as_ref() == Some(&hover_key);
     let mut row = row()
         .key(format!("sidebar-tab:{index}:{session}:{id}"))
         .role("tab")
@@ -699,6 +701,13 @@ fn window_row(
         .help_when_truncated(label.clone())
         .tab_index(-1)
         .pointer_buttons([PointerButton::Middle])
+        .on_hover_change(move |s: &mut Workspace, inside, _| {
+            if inside {
+                s.hovered_sidebar_tab = Some(hover_key.clone());
+            } else if s.hovered_sidebar_tab.as_ref() == Some(&hover_key) {
+                s.hovered_sidebar_tab = None;
+            }
+        })
         .on_press(move |s: &mut Workspace, tx: &mut Tx| {
             // Middle-click closes, behind the same confirmation as Close tab.
             if tx.button() == PointerButton::Middle {
@@ -809,17 +818,15 @@ fn window_row(
             .grow(1.)
             .min_w(0.),
     );
+    let always_visible = !overlay_close && (active || targeted);
+    let close_revealed = always_visible || hovered;
     let close = show_close.then(|| {
-        tab_close_button(
-            s,
-            index,
-            session,
-            id,
-            &label,
-            active,
-            !overlay_close && (active || targeted),
-            if overlay_close { 24. } else { close_size },
-        )
+        let size = if overlay_close { 24. } else { close_size };
+        if close_revealed {
+            tab_close_button(s, index, session, id, &label, active, always_visible, size)
+        } else {
+            el().size(size, size).inert()
+        }
     });
     if word.is_some() || quiet {
         let mut trailing = rune::row().gap(if compact { 2. } else { 4. }).center_y();
@@ -829,21 +836,21 @@ fn window_row(
             } else {
                 secondary
             }));
-            if overlay_close {
-                w = w.group_opacity(1., 0.);
+            if overlay_close && hovered {
+                w = w.opacity(0.);
             }
             trailing = trailing.child(w);
         }
         if quiet {
             let mut mark = muted_mark(id);
-            if overlay_close {
-                mark = mark.group_opacity(1., 0.);
+            if overlay_close && hovered {
+                mark = mark.opacity(0.);
             }
             trailing = trailing.child(mark);
         }
         if overlay_close {
             row = row.child(trailing);
-            if let Some(close) = close {
+            if hovered && let Some(close) = close {
                 row = row.child(close.pin(None, Some(4.), Some(2.), Some(4.)));
             }
         } else {
@@ -871,7 +878,7 @@ fn window_row(
 }
 
 /// The inline close (`×`) button on the right edge of a vertical tab row: always visible on the
-/// active or targeted tab and revealed on hover for inactive tabs without shifting layout.
+/// active or targeted tab and mounted on hover for inactive tabs without shifting layout.
 #[allow(clippy::too_many_arguments)]
 fn tab_close_button(
     s: &Workspace,
@@ -880,7 +887,7 @@ fn tab_close_button(
     window: &str,
     label: &str,
     active: bool,
-    visible: bool,
+    always_visible: bool,
     size: f32,
 ) -> El {
     let host_id = s.hosts[index].id;
@@ -894,7 +901,7 @@ fn tab_close_button(
     };
     let inner = (size - 2.).max(14.);
     let icon_size = if size < 24. { 12. } else { 15. };
-    let button = row()
+    row()
         .key(format!("sidebar-tab-close:{index}:{session}:{window}"))
         .role("button")
         .label(close_label)
@@ -915,6 +922,13 @@ fn tab_close_button(
             if !s.hosts[host].model.connected {
                 return;
             }
+            // First-contact touch on an unrevealed close area selects the tab instead of closing it.
+            if !always_visible && tx.touch_tap() {
+                s.leave_for_server(tx);
+                s.select_window(host, session_id.clone(), window_id.clone(), tx);
+                tx.blur();
+                return;
+            }
             if let Some(target) = s.tab_target(host, &session_id, &window_id) {
                 s.perform(Intent::Window(target, TabAction::Close), tx);
             }
@@ -929,15 +943,7 @@ fn tab_close_button(
                 .center()
                 .group_fill(rgb(danger()).alpha(0.22))
                 .child(glyph(&CLOSE, icon_size, rgb(muted_on_rail())).group_color(rgb(ink()))),
-        );
-    if visible {
-        button
-    } else {
-        el().size(size, size)
-            .center()
-            .group_opacity(0., 1.)
-            .child(button)
-    }
+        )
 }
 
 fn note(text_: &str, color: u32) -> El {

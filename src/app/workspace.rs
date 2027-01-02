@@ -306,6 +306,9 @@ pub struct Workspace {
     /// The Shortcuts row that is taking a new key.
     pub recorder: Option<super::recorder::Recorder>,
     pub sidebar_drag_start: Option<f32>,
+    /// The vertical sidebar tab row currently under the pointer, so its inline close button
+    /// is only mounted as an interactive target while revealed.
+    pub hovered_sidebar_tab: Option<(HostId, String, String)>,
     scratch: TextEdit,
     next_host: u64,
     pub settings_section: SettingsSection,
@@ -634,6 +637,7 @@ impl Workspace {
             shortcut_filter: TextEdit::new(""),
             recorder: None,
             sidebar_drag_start: None,
+            hovered_sidebar_tab: None,
             scratch: TextEdit::new(""),
             next_host: 0,
             settings_section: SettingsSection::default(),
@@ -3015,6 +3019,7 @@ impl Workspace {
 
     pub fn set_tab_position(&mut self, position: TabPosition) {
         self.cancel_rearrange();
+        self.hovered_sidebar_tab = None;
         self.settings.set_tab_position(position);
         if position != TabPosition::Top {
             self.sidebar.set_open(true);
@@ -3026,6 +3031,7 @@ impl Workspace {
     pub fn toggle_sidebar(&mut self) {
         self.clear_focus_history_walk();
         self.cancel_rearrange();
+        self.hovered_sidebar_tab = None;
         self.sidebar.toggle();
         self.layout_sidebar();
         self.save_state();
