@@ -816,6 +816,7 @@ fn window_row(
             session,
             id,
             &label,
+            active,
             !overlay_close && (active || targeted),
             if overlay_close { 24. } else { close_size },
         )
@@ -871,12 +872,14 @@ fn window_row(
 
 /// The inline close (`×`) button on the right edge of a vertical tab row: always visible on the
 /// active or targeted tab and revealed on hover for inactive tabs without shifting layout.
+#[allow(clippy::too_many_arguments)]
 fn tab_close_button(
     s: &Workspace,
     index: usize,
     session: &str,
     window: &str,
     label: &str,
+    active: bool,
     visible: bool,
     size: f32,
 ) -> El {
@@ -884,7 +887,7 @@ fn tab_close_button(
     let session_id = session.to_owned();
     let window_id = window.to_owned();
     let close_label = format!("Close {label}");
-    let help = if visible && !s.tab_targeted(index, window) {
+    let help = if active {
         s.shortcut_help(&close_label, "client.tab.close")
     } else {
         close_label.clone()

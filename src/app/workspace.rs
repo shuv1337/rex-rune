@@ -2652,8 +2652,9 @@ impl Workspace {
     }
 
     /// Open a new tab in `session` on `host_id` from a sidebar session row's inline `+` button.
-    /// Acts on the active session via [`Self::new_tab_on_screen`] when that session is on screen,
-    /// and otherwise creates a tab in that session without switching away from the active one.
+    /// Acts on the active session via [`Self::new_tab_on_screen`] when that session is on screen
+    /// (including the focused slot in a multi-server workspace), and otherwise creates a tab in
+    /// that session without switching away from the active one or leaving copy mode.
     pub(super) fn open_new_tab_for_session(&mut self, host_id: HostId, session: &str, tx: &mut Tx) {
         let Some(index) = self.host_index(host_id) else {
             return;
@@ -2663,16 +2664,23 @@ impl Workspace {
             if !model.connected || !model.sessions.iter().any(|s| s.session_id == session) {
                 return;
             }
-            let on_screen = !self.slots.in_workspace()
-                && index == self.active
-                && model.selected.as_deref() == Some(session);
+            let on_screen = index == self.active && model.selected.as_deref() == Some(session);
             let from = (!on_screen)
                 .then(|| {
+                    let slot_window = self.slots.in_workspace().then(|| {
+                        self.slots.leaves.iter().find_map(|slot| {
+                            (slot.host == host_id && slot.session.as_deref() == Some(session))
+                                .then_some(slot.window.as_deref())
+                                .flatten()
+                        })
+                    });
                     model.views.get(session).and_then(|view| {
-                        let active_id = model.active_window_id(session);
+                        let preferred = slot_window
+                            .flatten()
+                            .or_else(|| model.active_window_id(session));
                         view.windows
                             .iter()
-                            .find(|w| w.window_id.as_deref() == active_id)
+                            .find(|w| w.window_id.as_deref() == preferred)
                             .or_else(|| view.windows.first())
                             .and_then(|w| w.focused_block_id.clone())
                     })
@@ -2685,7 +2693,6 @@ impl Workspace {
             self.new_tab_on_screen(None, tx);
             return;
         }
-        self.exit_copy_mode();
         self.open_new_tab(index, session, from.as_deref(), None);
     }
 

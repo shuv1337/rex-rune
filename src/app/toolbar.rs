@@ -84,13 +84,20 @@ pub(super) fn ordinary_tabs(s: &Workspace) -> bool {
 /// Whether the toolbar draws its own New tab (`+`) button. When vertical tabs are shown
 /// exclusively in the open sidebar (outside By state, which has no session rows, and outside a
 /// multi-server workspace, whose slots carry their own tab strips), each session row carries an
-/// inline `+` button adjacent to its tabs instead.
+/// inline `+` button adjacent to its tabs instead, unless the active host is collapsed in the
+/// sidebar and hides its session rows.
 pub(super) fn shows_new_tab(s: &Workspace) -> bool {
+    let active_host_collapsed = s
+        .settings
+        .hosts
+        .get(s.active)
+        .is_some_and(|host| host.collapsed);
     !s.settings.interface.hide_toolbar_buttons
         && (s.slots.in_workspace()
             || !s.sidebar_tabs()
             || s.by_state()
-            || s.settings.interface.keep_tabs_in_toolbar)
+            || s.settings.interface.keep_tabs_in_toolbar
+            || active_host_collapsed)
 }
 
 fn item_count(s: &Workspace) -> usize {

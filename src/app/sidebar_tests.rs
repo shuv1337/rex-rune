@@ -427,6 +427,18 @@ fn new_tab_moves_to_sidebar_session_rows_only_when_tabs_are_sidebar_exclusive() 
         assert!(!has(&rt, "new-tab"), "unified={unified}");
         assert!(has(&rt, "session-new-tab:0:s"), "unified={unified}");
 
+        // Collapsing the active host hides its session rows, so toolbar `+` returns until expanded.
+        click(&mut rt, "host-disclosure:0");
+        settle(&mut rt);
+        assert!(rt.state.settings.hosts[0].collapsed, "unified={unified}");
+        assert!(has(&rt, "new-tab"), "unified={unified}");
+        assert!(!has(&rt, "session-new-tab:0:s"), "unified={unified}");
+        click(&mut rt, "host-disclosure:0");
+        settle(&mut rt);
+        assert!(!rt.state.settings.hosts[0].collapsed, "unified={unified}");
+        assert!(!has(&rt, "new-tab"), "unified={unified}");
+        assert!(has(&rt, "session-new-tab:0:s"), "unified={unified}");
+
         // Horizontal tabs keep `+` in the toolbar and omit it on session rows.
         rt.update(|s, _| s.set_tab_position(TabPosition::Top));
         settle(&mut rt);
@@ -450,7 +462,6 @@ fn new_tab_moves_to_sidebar_session_rows_only_when_tabs_are_sidebar_exclusive() 
             !has(&rt, "sidebar-tab-close:0:s:single"),
             "unified={unified}"
         );
-        std::fs::remove_file(&rt.state.settings_path).ok();
     }
 }
 
@@ -482,7 +493,96 @@ fn clicking_sidebar_session_new_tab_creates_tab_in_that_session() {
         Some("s"),
         "clicking + on another session does not switch away from the active session"
     );
-    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn clicking_sidebar_session_new_tab_preserves_copy_mode_for_background_session() {
+    use super::pane_verb_tests::framed_terminal;
+
+    let (mut ws, rx) = vertical_tabs_two_sessions();
+    let (sender, _sent) = flume::unbounded();
+    framed_terminal(&mut ws, "block:a", &sender, b"$ hello world\r\n$ ");
+    let mut rt = runtime_at(ws, (1024., 700.));
+    settle(&mut rt);
+    rt.update(|s, tx| s.enter_copy_mode(tx));
+    settle(&mut rt);
+    assert!(rt.state.in_copy_mode());
+    requests(&rx);
+
+    // Background session `+` keeps copy mode alive on the foreground pane.
+    click(&mut rt, "session-new-tab:0:other");
+    settle(&mut rt);
+    assert!(
+        rt.state.in_copy_mode(),
+        "creating a tab in a background session must not leave copy mode"
+    );
+    let sent = requests(&rx);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].0, "session.new_window");
+    assert_eq!(sent[0].1, "other");
+
+    // Active session `+` routes through new_tab_on_screen and exits copy mode.
+    click(&mut rt, "session-new-tab:0:s");
+    settle(&mut rt);
+    assert!(!rt.state.in_copy_mode());
+    let sent = requests(&rx);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].0, "session.new_window");
+    assert_eq!(sent[0].1, "s");
+}
+
+#[test]
+fn clicking_sidebar_session_new_tab_in_workspace_uses_bound_slot_window() {
+    use crate::app::navigation::Visit;
+    use rex_rune::slots::SplitAxis;
+
+    let (mut ws, rx) = vertical_tabs_two_sessions();
+    ws.settings.experimental.multi_server_workspaces = true;
+    let host_id = ws.hosts[0].id;
+    let mut rt = runtime_at(ws, (1024., 700.));
+    settle(&mut rt);
+    // Split into two workspace slots: slot 0 shows `other` on `other-second` (while
+    // `model.active_window_id("other")` is `other-first`), and slot 1 is focused on `s`.
+    rt.update(|s, tx| {
+        s.open_in_split(
+            Visit {
+                host: host_id,
+                session: "other".into(),
+                window: Some("other-second".into()),
+            },
+            SplitAxis::Horizontal,
+            tx,
+        );
+        let s_slot = s
+            .slots
+            .leaves
+            .iter()
+            .find(|slot| slot.session.as_deref() == Some("s"))
+            .unwrap()
+            .id;
+        s.focus_slot(s_slot, tx);
+    });
+    settle(&mut rt);
+    assert!(rt.state.slots.in_workspace());
+    assert!(has(&rt, "new-tab"));
+    requests(&rx);
+
+    // Non-focused bound slot's session uses that slot's window (`other-second` -> `block:o2`),
+    // not the server's default active window (`other-first` -> `block:o1`).
+    click(&mut rt, "session-new-tab:0:other");
+    let sent = requests(&rx);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].0, "session.new_window");
+    assert_eq!(sent[0].1, "other");
+    assert_eq!(sent[0].2["cwd_from"], "block:o2");
+
+    // Focused slot's session routes through new_tab_on_screen using the focused slot's pane.
+    click(&mut rt, "session-new-tab:0:s");
+    let sent = requests(&rx);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].0, "session.new_window");
+    assert_eq!(sent[0].1, "s");
+    assert_eq!(sent[0].2["cwd_from"], "block:a");
 }
 
 #[test]
@@ -584,7 +684,6 @@ fn clicking_vertical_tab_close_closes_inactive_tab_without_switching_to_it() {
             if method == "session.close_window" && payload["window_id"] == "single"
     ));
     assert!(rt.state.window_presses.is_empty());
-    std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
 #[test]
@@ -654,7 +753,60 @@ fn narrow_vertical_tabs_truncate_titles_without_clipping_activity_or_close_butto
         muted[0] + muted[2] <= muted_close[0] + 0.5,
         "muted={muted:?} close={muted_close:?}"
     );
-    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn narrow_five_icon_status_row_uses_hover_swap_close_and_keeps_shortcut_help() {
+    use rex_rune::{connection::activity::TerminalProgress, keymap::Overrides};
+    use serde_json::json;
+
+    let _families = rune::text::with_families("Inter", "Inter");
+    let (mut ws, _rx) = tabbed_workspace("split");
+    super::tab_icon_tests::five_programs(&mut ws);
+    ws.settings.interface.tab_icon_count = 5;
+    ws.set_tab_position(TabPosition::Sidebar);
+    ws.hosts[0]
+        .model
+        .progress
+        .insert("block:c".into(), TerminalProgress::Paused(Some(42)));
+    ws.settings.shortcut_file.overrides =
+        Overrides::parse(&json!([{"keys": "ctrl+b>x", "action": "client.tab.close"}]));
+    ws.local_keymap = crate::app::actions::resolve(&ws.settings.shortcut_file.overrides);
+    ws.keymap_generation += 1;
+
+    let mut rt = runtime_at(ws, (640., 480.));
+    settle(&mut rt);
+    assert_eq!(rect(&rt, "sidebar")[2], 200.);
+
+    // All 5 icons and the status word stay whole inside the 200 pt rail.
+    for i in 0..5 {
+        let key = if i == 0 {
+            "sidebar-tab-icon:0:s:split".to_owned()
+        } else {
+            format!("sidebar-tab-icon:0:s:split:{i}")
+        };
+        assert!(has(&rt, &key), "missing {key}");
+    }
+    let row = rect(&rt, "sidebar-tab:0:s:split");
+    let word = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.text.as_deref() == Some("Paused 42%"))
+        .unwrap();
+    assert!(
+        word.rect[0] >= row[0] && word.rect[0] + word.rect[2] <= row[0] + row[2],
+        "word={:?} row={row:?}",
+        word.rect
+    );
+    // Close button stays pinned at the trailing edge inside the row and preserves the active
+    // tab's `client.tab.close` shortcut hint in its tooltip even in hover-swap mode.
+    let close = element(&rt, "sidebar-tab-close:0:s:split");
+    assert!(
+        close.rect[0] >= row[0] && close.rect[0] + close.rect[2] <= row[0] + row[2] + 0.5,
+        "close={:?} row={row:?}",
+        close.rect
+    );
+    assert_eq!(close.help.as_deref(), Some("Close dev · Ctrl B, X"));
 }
 
 #[test]
@@ -707,7 +859,6 @@ fn toolbar_budget_reclaims_new_tab_width_when_tabs_move_to_sidebar() {
             );
             end = x + w;
         }
-        std::fs::remove_file(&rt.state.settings_path).ok();
     }
 }
 
@@ -806,6 +957,4 @@ fn vertical_tabs_sidebar_controls_draw() {
     );
     settle(&mut rt);
     camera.snap(&mut rt, "vertical-tabs-light-hover-close");
-
-    std::fs::remove_file(&rt.state.settings_path).ok();
 }
