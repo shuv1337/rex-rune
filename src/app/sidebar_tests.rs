@@ -325,3 +325,487 @@ fn only_the_sidebar_search_anchors_to_the_rail_and_dismissal_returns_all_termina
         }
     }
 }
+
+fn vertical_tabs_two_sessions() -> (Workspace, flume::Receiver<HostCommand>) {
+    let (mut ws, rx) = tabbed_workspace("single");
+    let mut other = ws.hosts[0].model.views["s"].clone();
+    other.session_id = Some("other".into());
+    other.active_window_id = Some("other-first".into());
+    for (window, (id, label, block)) in other.windows.iter_mut().zip([
+        ("other-first", "editor", "block:o1"),
+        ("other-second", "server-logs", "block:o2"),
+    ]) {
+        window.window_id = Some(id.into());
+        window.label = Some(label.into());
+        window.focused_block_id = Some(block.into());
+    }
+    ws.hosts[0].model.sessions.push(session("other"));
+    ws.hosts[0].model.views.insert("other".into(), other);
+    ws.set_tab_position(TabPosition::Sidebar);
+    (ws, rx)
+}
+
+#[test]
+fn new_tab_moves_to_sidebar_session_rows_only_when_tabs_are_sidebar_exclusive() {
+    for unified in [false, true] {
+        let (mut ws, _rx) = vertical_tabs_two_sessions();
+        ws.unified_title = unified;
+        let mut rt = runtime_at(ws, (1024., 700.));
+        if unified {
+            rt.set_chrome_insets(super::title_row_tests::lights(76.));
+        }
+        settle(&mut rt);
+
+        // Sidebar tab position with open sidebar and keep_tabs_in_toolbar off:
+        // `+` lives on connected session rows and is removed from the toolbar.
+        assert!(!has(&rt, "new-tab"), "unified={unified}");
+        assert!(has(&rt, "session-new-tab:0:s"), "unified={unified}");
+        assert!(has(&rt, "session-new-tab:0:other"), "unified={unified}");
+
+        // Every inline `+` and vertical-tab `x` aligns on the same vertical center axis.
+        let center_x = |key: &str| {
+            let [x, _, w, _] = rect(&rt, key);
+            x + w / 2.
+        };
+        let rail_axis = center_x("new-session");
+        for key in [
+            "host-new-session:0",
+            "session-new-tab:0:s",
+            "session-new-tab:0:other",
+            "sidebar-tab-close:0:s:single",
+            "sidebar-tab-close:0:s:split",
+        ] {
+            assert!(
+                (center_x(key) - rail_axis).abs() < 0.5,
+                "unified={unified}: {key} center {} != rail axis {rail_axis}",
+                center_x(key)
+            );
+        }
+
+        // Labels name the target session; only the active session includes the global shortcut.
+        let active_btn = element(&rt, "session-new-tab:0:s");
+        assert_eq!(active_btn.label.as_deref(), Some("New tab in s-label"));
+        assert!(
+            active_btn
+                .help
+                .as_deref()
+                .is_some_and(|h| h.starts_with("New tab in s-label · ")),
+            "active session tooltip includes shortcut: {:?}",
+            active_btn.help
+        );
+        let other_btn = element(&rt, "session-new-tab:0:other");
+        assert_eq!(other_btn.label.as_deref(), Some("New tab in other-label"));
+        assert_eq!(other_btn.help.as_deref(), Some("New tab in other-label"));
+
+        // Toolbar commands and settings sit directly adjacent with no dead 34 pt gap.
+        let commands = rect(&rt, "commands");
+        let settings = rect(&rt, "settings");
+        let expected_gap = if unified { 6. } else { 0. };
+        assert!(
+            (settings[0] - (commands[0] + commands[2]) - expected_gap).abs() < 0.5,
+            "unified={unified}: commands={commands:?} settings={settings:?}"
+        );
+
+        // keep_tabs_in_toolbar restores toolbar `+` while session rows keep theirs.
+        rt.update(|s, _| s.settings.interface.keep_tabs_in_toolbar = true);
+        settle(&mut rt);
+        assert!(has(&rt, "new-tab"), "unified={unified}");
+        assert!(has(&rt, "session-new-tab:0:s"), "unified={unified}");
+
+        // Collapsing the sidebar brings tabs and `+` back to the toolbar.
+        rt.update(|s, _| {
+            s.settings.interface.keep_tabs_in_toolbar = false;
+            s.toggle_sidebar();
+        });
+        settle(&mut rt);
+        assert!(has(&rt, "new-tab"), "unified={unified}");
+        assert!(!has(&rt, "session-new-tab:0:s"), "unified={unified}");
+
+        // Reopening sidebar hides toolbar `+` again.
+        rt.update(|s, _| s.toggle_sidebar());
+        settle(&mut rt);
+        assert!(!has(&rt, "new-tab"), "unified={unified}");
+        assert!(has(&rt, "session-new-tab:0:s"), "unified={unified}");
+
+        // Horizontal tabs keep `+` in the toolbar and omit it on session rows.
+        rt.update(|s, _| s.set_tab_position(TabPosition::Top));
+        settle(&mut rt);
+        assert!(has(&rt, "new-tab"), "unified={unified}");
+        assert!(!has(&rt, "session-new-tab:0:s"), "unified={unified}");
+
+        // By state has no session rows, so `+` stays in the toolbar.
+        rt.update(|s, _| s.set_tab_position(TabPosition::ByState));
+        settle(&mut rt);
+        assert!(has(&rt, "new-tab"), "unified={unified}");
+        assert!(!has(&rt, "session-new-tab:0:s"), "unified={unified}");
+
+        // Disconnected hosts omit session `+` and tab close buttons.
+        rt.update(|s, _| {
+            s.set_tab_position(TabPosition::Sidebar);
+            s.hosts[0].model.connected = false;
+        });
+        settle(&mut rt);
+        assert!(!has(&rt, "session-new-tab:0:s"), "unified={unified}");
+        assert!(
+            !has(&rt, "sidebar-tab-close:0:s:single"),
+            "unified={unified}"
+        );
+        std::fs::remove_file(&rt.state.settings_path).ok();
+    }
+}
+
+#[test]
+fn clicking_sidebar_session_new_tab_creates_tab_in_that_session() {
+    let (ws, rx) = vertical_tabs_two_sessions();
+    let mut rt = runtime_at(ws, (1024., 700.));
+    settle(&mut rt);
+    requests(&rx);
+
+    // Active session: opens a new tab inheriting the focused pane's cwd.
+    click(&mut rt, "session-new-tab:0:s");
+    let sent = requests(&rx);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].0, "session.new_window");
+    assert_eq!(sent[0].1, "s");
+    assert_eq!(sent[0].2["cwd_from"], "block:a");
+    assert_eq!(rt.state.model().selected.as_deref(), Some("s"));
+
+    // Inactive session: opens a new tab in `other` without switching active session.
+    click(&mut rt, "session-new-tab:0:other");
+    let sent = requests(&rx);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].0, "session.new_window");
+    assert_eq!(sent[0].1, "other");
+    assert_eq!(sent[0].2["cwd_from"], "block:o1");
+    assert_eq!(
+        rt.state.model().selected.as_deref(),
+        Some("s"),
+        "clicking + on another session does not switch away from the active session"
+    );
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn clicking_vertical_tab_close_closes_inactive_tab_without_switching_to_it() {
+    use rex_rune::settings::interface::CloseConfirm;
+
+    let (ws, rx) = vertical_tabs_two_sessions();
+    let mut rt = runtime_at(ws, (1024., 700.));
+    settle(&mut rt);
+    requests(&rx);
+
+    // Hovering an inactive tab row does not shift its name, icon, or close button.
+    let name_before = rect(&rt, "sidebar-tab-name:0:s:split");
+    let icon_before = rect(&rt, "sidebar-tab-icon:0:s:split");
+    let close_before = rect(&rt, "sidebar-tab-close:0:s:split");
+    let row_rect = rect(&rt, "sidebar-tab:0:s:split");
+    rt.pointer_move(row_rect[0] + 20., row_rect[1] + row_rect[3] / 2.);
+    settle(&mut rt);
+    assert_eq!(rect(&rt, "sidebar-tab-name:0:s:split"), name_before);
+    assert_eq!(rect(&rt, "sidebar-tab-icon:0:s:split"), icon_before);
+    assert_eq!(rect(&rt, "sidebar-tab-close:0:s:split"), close_before);
+
+    // Accessible name identifies the tab being closed.
+    let close_el = element(&rt, "sidebar-tab-close:0:s:split");
+    assert_eq!(close_el.label.as_deref(), Some("Close dev"));
+
+    // Clicking close on inactive tab `split` opens confirmation without switching away from `single`.
+    click(&mut rt, "sidebar-tab-close:0:s:split");
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.model().active_window_id("s"),
+        Some("single"),
+        "active tab stayed on single"
+    );
+    assert!(
+        rx.try_iter().next().is_none(),
+        "no Navigate or close sent before confirmation"
+    );
+    let panel = rt.state.panel.as_ref().expect("close confirmation");
+    assert!(matches!(
+        &panel.kind,
+        PanelKind::Confirm { method, payload, .. }
+            if method == "session.close_window" && payload["window_id"] == "split"
+    ));
+    assert!(has(&rt, "tab-target:split"));
+    assert!(
+        focused(&rt).is_some_and(|path| path.ends_with("cancel-close")),
+        "Keep running keeps focus by default"
+    );
+    click(&mut rt, "confirm-close");
+    let sent = requests(&rx);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].0, "session.close_window");
+    assert_eq!(sent[0].1, "s");
+    assert_eq!(sent[0].2["window_id"], "split");
+
+    // Closing a tab on another session keeps the active session and tab untouched.
+    click(&mut rt, "sidebar-tab-close:0:other:other-second");
+    settle(&mut rt);
+    assert_eq!(rt.state.model().selected.as_deref(), Some("s"));
+    assert_eq!(rt.state.model().active_window_id("s"), Some("single"));
+    click(&mut rt, "confirm-close");
+    let sent = requests(&rx);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].0, "session.close_window");
+    assert_eq!(sent[0].1, "other");
+    assert_eq!(sent[0].2["window_id"], "other-second");
+
+    // With CloseConfirm::Never, clicking close on an inactive tab closes directly via HumanClose::Tab.
+    rt.update(|s, _| s.settings.interface.close_confirm = CloseConfirm::Never);
+    settle(&mut rt);
+    click(&mut rt, "sidebar-tab-close:0:other:other-first");
+    settle(&mut rt);
+    assert!(rt.state.panel.is_none());
+    assert_eq!(rt.state.model().selected.as_deref(), Some("s"));
+    let sent = requests(&rx);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].0, "session.close_window");
+    assert_eq!(sent[0].1, "other");
+    assert_eq!(sent[0].2["window_id"], "other-first");
+
+    // Single-tab session still uses the normal tab-close confirmation and never closes the window.
+    rt.update(|s, _| {
+        s.settings.interface.close_confirm = CloseConfirm::Always;
+        s.hosts[0]
+            .model
+            .views
+            .get_mut("s")
+            .unwrap()
+            .windows
+            .truncate(1);
+    });
+    settle(&mut rt);
+    click(&mut rt, "sidebar-tab-close:0:s:single");
+    settle(&mut rt);
+    assert!(matches!(
+        rt.state.panel.as_ref().map(|p| &p.kind),
+        Some(PanelKind::Confirm { method, payload, .. })
+            if method == "session.close_window" && payload["window_id"] == "single"
+    ));
+    assert!(rt.state.window_presses.is_empty());
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn narrow_vertical_tabs_truncate_titles_without_clipping_activity_or_close_button() {
+    use rex_rune::connection::activity::{BlockedKind, ProgramState, StatusRecord};
+
+    let (mut ws, _rx) = vertical_tabs_two_sessions();
+    ws.hosts[0].model.views.get_mut("s").unwrap().windows[0].label =
+        Some("extremely-long-tab-title-for-narrow-sidebar-truncation".into());
+    ws.hosts[0].model.views.get_mut("s").unwrap().windows[1].label =
+        Some("deployment-pipeline-monitor".into());
+    ws.hosts[0].model.activity.insert(
+        "block:b".into(),
+        [(
+            String::new(),
+            StatusRecord {
+                state: ProgramState::Blocked,
+                kind: Some(BlockedKind::Permission),
+                live: true,
+                ..Default::default()
+            },
+        )]
+        .into(),
+    );
+    ws.settings.muted_tabs.push(MutedTab {
+        endpoint: ws.settings.hosts[0].endpoint.clone(),
+        session: "other".into(),
+        window: "other-first".into(),
+    });
+    let mut rt = runtime_at(ws, (640., 480.));
+    settle(&mut rt);
+    assert_eq!(rect(&rt, "sidebar")[2], 200.);
+
+    for (session, id) in [
+        ("s", "single"),
+        ("s", "split"),
+        ("other", "other-first"),
+        ("other", "other-second"),
+    ] {
+        let row = rect(&rt, &format!("sidebar-tab:0:{session}:{id}"));
+        let name = rect(&rt, &format!("sidebar-tab-name:0:{session}:{id}"));
+        let close = rect(&rt, &format!("sidebar-tab-close:0:{session}:{id}"));
+        assert!(
+            name[0] >= row[0] && name[0] + name[2] <= close[0] + 0.5,
+            "{session}:{id}: name={name:?} close={close:?}"
+        );
+        assert!(
+            close[0] >= row[0] && close[0] + close[2] <= row[0] + row[2] + 0.5,
+            "{session}:{id}: close={close:?} row={row:?}"
+        );
+    }
+    let word = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.text.as_deref() == Some("Needs approval"))
+        .unwrap();
+    let split_row = rect(&rt, "sidebar-tab:0:s:split");
+    let split_close = rect(&rt, "sidebar-tab-close:0:s:split");
+    assert!(
+        word.rect[0] >= split_row[0] && word.rect[0] + word.rect[2] <= split_close[0] + 0.5,
+        "word={:?} close={split_close:?}",
+        word.rect
+    );
+    let muted = rect(&rt, "tab-muted:other-first");
+    let muted_close = rect(&rt, "sidebar-tab-close:0:other:other-first");
+    assert!(
+        muted[0] + muted[2] <= muted_close[0] + 0.5,
+        "muted={muted:?} close={muted_close:?}"
+    );
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn toolbar_budget_reclaims_new_tab_width_when_tabs_move_to_sidebar() {
+    use super::key_mode_tests::{ctrl, with_download, with_modes};
+    use rune::PhysicalKeyCode as Code;
+
+    for unified in [false, true] {
+        let (mut ws, _rx) = vertical_tabs_two_sessions();
+        ws.unified_title = unified;
+        ws.settings.experimental.multi_server_workspaces = true;
+        with_modes(&mut ws, false);
+        with_download(&mut ws);
+        let mut rt = runtime_at(ws, (640., 480.));
+        if unified {
+            rt.set_chrome_insets(super::title_row_tests::lights(76.));
+        }
+        settle(&mut rt);
+        ctrl(&mut rt, Code::KeyL, 'l');
+        ctrl(&mut rt, Code::KeyB, 'b');
+        settle(&mut rt);
+
+        assert!(!has(&rt, "new-tab"), "unified={unified}");
+        assert!(rect(&rt, "title-drag")[2] >= 47.5, "unified={unified}");
+        let mut keys: Vec<_> = [
+            "toggle-sidebar",
+            "identity",
+            "title",
+            "mode-chip",
+            "pending-sequence",
+            "download-chip",
+            "title-drag",
+            "workspace-split",
+            "commands",
+            "settings",
+            "close-app",
+            "pane-actions:block:a",
+        ]
+        .into_iter()
+        .filter(|k| has(&rt, k))
+        .map(|k| (k, rect(&rt, k)))
+        .filter(|(_, r)| r[1] < 40.)
+        .collect();
+        keys.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
+        let mut end = if unified { 84. } else { 0. };
+        for (k, [x, y, w, h]) in &keys {
+            assert!(
+                *x >= end - 0.5 && *w > 0. && x + w <= 640.5 && *y >= 0. && y + h <= 40.5,
+                "unified={unified} {k} overlaps or clips: {keys:?}"
+            );
+            end = x + w;
+        }
+        std::fs::remove_file(&rt.state.settings_path).ok();
+    }
+}
+
+#[test]
+#[ignore = "real-font capture"]
+fn vertical_tabs_sidebar_controls_draw() {
+    use super::pane_verb_tests::{Camera, framed_terminal, studio};
+    use rex_rune::connection::activity::{BlockedKind, ProgramState, StatusRecord};
+
+    let Some(mut camera) = Camera::new() else {
+        return;
+    };
+    let (mut ws, _rx) = vertical_tabs_two_sessions();
+    ws.hosts[0].model.sessions[0].label = "kylver-de".into();
+    ws.hosts[0].model.sessions[1].label = "staging-api".into();
+    ws.hosts[0].model.views.get_mut("s").unwrap().label = Some("kylver-de".into());
+    ws.hosts[0].model.views.get_mut("s").unwrap().windows[0].label = Some("Shell".into());
+    ws.hosts[0].model.views.get_mut("s").unwrap().windows[1].label =
+        Some("build-and-deploy-release".into());
+    ws.hosts[0].model.activity.insert(
+        "block:b".into(),
+        [(
+            String::new(),
+            StatusRecord {
+                state: ProgramState::Blocked,
+                kind: Some(BlockedKind::Permission),
+                live: true,
+                ..Default::default()
+            },
+        )]
+        .into(),
+    );
+    ws.unseen_done
+        .insert((ws.hosts[0].id, "other-first".into()));
+    ws.settings.muted_tabs.push(MutedTab {
+        endpoint: ws.settings.hosts[0].endpoint.clone(),
+        session: "other".into(),
+        window: "other-second".into(),
+    });
+    let (sender, _sent) = flume::unbounded();
+    framed_terminal(
+        &mut ws,
+        "block:a",
+        &sender,
+        b"$ cargo test --locked\r\nrunning 42 tests\r\ntest result: ok.\r\n\r\n$ ",
+    );
+
+    let mut rt = studio(ws, (1024., 700.), Env::new(true, 1.), true);
+    rt.poll = Some(crate::app::poll);
+    settle(&mut rt);
+    camera.snap(&mut rt, "vertical-tabs-default");
+
+    // Hover an inactive tab row (not yet over its close button).
+    let split_row = rect(&rt, "sidebar-tab:0:s:split");
+    rt.pointer_move(split_row[0] + 24., split_row[1] + split_row[3] / 2.);
+    settle(&mut rt);
+    camera.snap(&mut rt, "vertical-tabs-hover-row");
+
+    // Hover directly over the inactive tab's close button.
+    let split_close = rect(&rt, "sidebar-tab-close:0:s:split");
+    rt.pointer_move(
+        split_close[0] + split_close[2] / 2.,
+        split_close[1] + split_close[3] / 2.,
+    );
+    settle(&mut rt);
+    camera.snap(&mut rt, "vertical-tabs-hover-close");
+
+    // Hover over the session row's `+` button.
+    let plus = rect(&rt, "session-new-tab:0:s");
+    rt.pointer_move(plus[0] + plus[2] / 2., plus[1] + plus[3] / 2.);
+    settle(&mut rt);
+    camera.snap(&mut rt, "vertical-tabs-hover-new-tab");
+
+    // Narrow 640x480 viewport (200 pt sidebar).
+    rt.pointer_move(500., 300.);
+    rt.set_viewport((640., 480.), 1.);
+    settle(&mut rt);
+    camera.snap(&mut rt, "vertical-tabs-narrow-640");
+
+    // Keep tabs in toolbar restores `+` in toolbar alongside horizontal tabs.
+    rt.set_viewport((1024., 700.), 1.);
+    rt.update(|s, _| s.settings.interface.keep_tabs_in_toolbar = true);
+    settle(&mut rt);
+    camera.snap(&mut rt, "vertical-tabs-keep-in-toolbar");
+
+    // Light theme check (Catppuccin Latte).
+    rt.update(|s, _| {
+        s.settings.interface.keep_tabs_in_toolbar = false;
+        s.chrome.palette = theme::palette_of(&ChromeTheme::from_id("catppuccin_latte"));
+    });
+    settle(&mut rt);
+    let other_close = rect(&rt, "sidebar-tab-close:0:other:other-first");
+    rt.pointer_move(
+        other_close[0] + other_close[2] / 2.,
+        other_close[1] + other_close[3] / 2.,
+    );
+    settle(&mut rt);
+    camera.snap(&mut rt, "vertical-tabs-light-hover-close");
+
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}

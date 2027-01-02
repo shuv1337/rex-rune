@@ -2651,6 +2651,44 @@ impl Workspace {
         }
     }
 
+    /// Open a new tab in `session` on `host_id` from a sidebar session row's inline `+` button.
+    /// Acts on the active session via [`Self::new_tab_on_screen`] when that session is on screen,
+    /// and otherwise creates a tab in that session without switching away from the active one.
+    pub(super) fn open_new_tab_for_session(&mut self, host_id: HostId, session: &str, tx: &mut Tx) {
+        let Some(index) = self.host_index(host_id) else {
+            return;
+        };
+        let (on_screen, from) = {
+            let model = &self.hosts[index].model;
+            if !model.connected || !model.sessions.iter().any(|s| s.session_id == session) {
+                return;
+            }
+            let on_screen = !self.slots.in_workspace()
+                && index == self.active
+                && model.selected.as_deref() == Some(session);
+            let from = (!on_screen)
+                .then(|| {
+                    model.views.get(session).and_then(|view| {
+                        let active_id = model.active_window_id(session);
+                        view.windows
+                            .iter()
+                            .find(|w| w.window_id.as_deref() == active_id)
+                            .or_else(|| view.windows.first())
+                            .and_then(|w| w.focused_block_id.clone())
+                    })
+                })
+                .flatten();
+            (on_screen, from)
+        };
+        self.clear_focus_history_walk();
+        if on_screen {
+            self.new_tab_on_screen(None, tx);
+            return;
+        }
+        self.exit_copy_mode();
+        self.open_new_tab(index, session, from.as_deref(), None);
+    }
+
     /// One new terminal for `host`: its default shell, with the declared theme unless the
     /// host refused themes.
     pub fn new_terminal(&mut self, host: usize) -> Value {
