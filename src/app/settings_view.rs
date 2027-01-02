@@ -361,6 +361,77 @@ fn interface(s: &Workspace) -> El {
                             },
                         ),
                     ),
+                    {
+                        let width = s.settings.split_divider_width();
+                        let label = if width == 0 {
+                            "Off".to_owned()
+                        } else {
+                            format!("{width} pt")
+                        };
+                        setting(
+                            "Split divider width",
+                            "Line between compact split panes. Off hides it; drag still resizes.",
+                            stepper(
+                                "split-divider-width",
+                                label,
+                                |s, tx| {
+                                    s.settings.step_split_divider_width(-1);
+                                    s.save();
+                                    tx.instant();
+                                },
+                                |s, tx| {
+                                    s.settings.step_split_divider_width(1);
+                                    s.save();
+                                    tx.instant();
+                                },
+                            )
+                            .label("Split divider width"),
+                        )
+                    },
+                    {
+                        let (inner_x, _) = s.settings.inner_gap();
+                        setting(
+                            "Horizontal split gap",
+                            "Inner gap between side-by-side panes (each side of a divider).",
+                            stepper(
+                                "pane-inner-gap",
+                                format!("{inner_x} pt"),
+                                |s, tx| {
+                                    s.settings.step_inner_gap(false, -1.);
+                                    s.save();
+                                    tx.instant();
+                                },
+                                |s, tx| {
+                                    s.settings.step_inner_gap(false, 1.);
+                                    s.save();
+                                    tx.instant();
+                                },
+                            )
+                            .label("Horizontal split gap"),
+                        )
+                    },
+                    {
+                        let (_, inner_y) = s.settings.inner_gap();
+                        setting(
+                            "Vertical split gap",
+                            "Inner gap between stacked panes (each side of a divider).",
+                            stepper(
+                                "pane-inner-gap-y",
+                                format!("{inner_y} pt"),
+                                |s, tx| {
+                                    s.settings.step_inner_gap(true, -1.);
+                                    s.save();
+                                    tx.instant();
+                                },
+                                |s, tx| {
+                                    s.settings.step_inner_gap(true, 1.);
+                                    s.save();
+                                    tx.instant();
+                                },
+                            )
+                            .label("Vertical split gap"),
+                        )
+                    },
                     select_row(
                         "pane-header",
                         "Pane headers",

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **Separate inner split gaps and configurable split divider width ([#527](https://github.com/shuv1337/rex-rune/issues/527)).** Settings → Interface → Panes adds **Split divider width** (`interface.split_divider_width`, 0 to 8 pt, omitted from `workspace.json` at the default 1 pt; **Off** hides the resting separator while keeping drag-resize active) and independent **Horizontal split gap** (`interface.pane_inner_gap`) and **Vertical split gap** (`interface.pane_inner_gap_vertical`, each 0 to 32 pt and omitted until set). Outer edges and single-pane tabs continue using Terminal → Layout padding (`pane_padding` and `interface.pane_padding_vertical`), while internal split boundaries use the inner gap (placed on each side of an enabled divider, or halved per side when the divider is Off for a clean total gap between grids). Wider dividers reserve their exact span between pane cards and trim T-junctions so terminal grids and headers are never overlapped. Existing configs without the new fields render identically, and split geometry remains server-owned. Thanks to Aron Griffis ([@agriffis](https://github.com/agriffis)) for the request and layout design.
+
 ### Fixed
 
 - **Shortcuts on Escape now match server-normalized `esc` bindings ([#540](https://github.com/shuv1337/rex-rune/issues/540)).** Rex server's `client.keymap` normalizes `"escape"` to `"esc"` (for example, `shift+escape` becomes `shift+esc`), which Rex Rune previously rejected as an unknown key and dropped from matching. `Chord::parse` now accepts `esc` as a case-insensitive alias for `escape`, so server-returned Escape shortcuts resolve, display and trigger as expected. Thanks to [@bartoszmagier](https://github.com/bartoszmagier) for the report.
